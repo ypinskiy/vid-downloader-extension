@@ -1,0 +1,164 @@
+:root {
+	color-scheme: dark;
+}
+html,
+body {
+	margin: 0;
+}
+body {
+	width: 440px;
+	max-height: 580px;
+	overflow-y: auto;
+	font:
+		14px/1.45 system-ui,
+		-apple-system,
+		"Segoe UI",
+		Roboto,
+		sans-serif;
+	background: #15171c;
+	color: #e8eaed;
+}
+header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 14px 16px 10px;
+	position: sticky;
+	top: 0;
+	background: #15171c;
+	z-index: 1;
+}
+h1 {
+	margin: 0;
+	font-size: 15px;
+	font-weight: 600;
+}
+.status {
+	margin: 2px 0 0;
+	font-size: 12px;
+	color: #9aa0a6;
+}
+button {
+	font: inherit;
+	cursor: pointer;
+}
+#refresh {
+	width: 30px;
+	height: 30px;
+	border-radius: 8px;
+	border: 1px solid #303540;
+	background: #1e222a;
+	color: #cfd4dc;
+	font-size: 15px;
+	line-height: 1;
+}
+#refresh:hover {
+	background: #262b35;
+}
+
+.list {
+	list-style: none;
+	margin: 0;
+	padding: 4px 12px 12px;
+}
+.row {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	padding: 9px 8px;
+}
+.row + .row {
+	border-top: 1px solid #232733;
+}
+
+.thumb {
+	flex: 0 0 auto;
+	width: 64px;
+	height: 40px;
+	border-radius: 6px;
+	overflow: hidden;
+	background: #0d0f13;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	font-size: 18px;
+}
+.thumb img {
+	width: 100%;
+	height: 100%;
+	object-fit: cover;
+	display: block;
+}
+
+.meta {
+	flex: 1;
+	min-width: 0;
+}
+.title {
+	font-weight: 500;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.badges {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 5px;
+	margin-top: 4px;
+}
+.badge {
+	font-size: 11px;
+	color: #aab1bc;
+	background: #1e222a;
+	border: 1px solid #2b303c;
+	border-radius: 999px;
+	padding: 1px 8px;
+	max-width: 220px;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.badge.filename {
+	color: #8ab4f8;
+}
+
+.download {
+	flex: 0 0 auto;
+	padding: 6px 12px;
+	border-radius: 8px;
+	font-weight: 600;
+	font-size: 13px;
+	border: 1px solid #2f6f4f;
+	background: #1d3a2a;
+	color: #7ee2a8;
+}
+.download:hover:not(:disabled) {
+	background: #234a33;
+}
+.download:disabled {
+	opacity: 0.7;
+	cursor: default;
+}
+.download.done {
+	background: #173525;
+}
+.download.error {
+	background: #3a2020;
+	border-color: #7a3b3b;
+	color: #f2a0a0;
+}
+
+.empty {
+	padding: 26px 18px 34px;
+	color: #9aa0a6;
+	text-align: center;
+}
+.empty button {
+	margin-top: 10px;
+	padding: 7px 14px;
+	border-radius: 8px;
+	border: 1px solid #303540;
+	background: #1e222a;
+	color: #e8eaed;
+}

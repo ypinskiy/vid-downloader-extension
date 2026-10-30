@@ -1,0 +1,56 @@
+{
+	"manifest_version": 3,
+	"name": "Page Video Downloader",
+	"version": "1.1.0",
+	"description": "Lists videos on the current page and downloads them, including blob: and MediaSource (MSE) streams.",
+	"minimum_chrome_version": "111",
+	"permissions": [
+		"downloads",
+		"tabs",
+		"webNavigation"
+	],
+	"background": {
+		"service_worker": "background.js"
+	},
+	"action": {
+		"default_title": "Page Video Downloader",
+		"default_popup": "popup/popup.html",
+		"default_icon": {
+			"16": "icons/icon-off-16.png",
+			"32": "icons/icon-off-32.png",
+			"48": "icons/icon-off-48.png",
+			"128": "icons/icon-off-128.png"
+		}
+	},
+	"icons": {
+		"16": "icons/icon-on-16.png",
+		"32": "icons/icon-on-32.png",
+		"48": "icons/icon-on-48.png",
+		"128": "icons/icon-on-128.png"
+	},
+	"content_scripts": [
+		{
+			"matches": [
+				"http://*/*",
+				"https://*/*"
+			],
+			"js": [
+				"content/mse-hook.js"
+			],
+			"run_at": "document_start",
+			"world": "MAIN",
+			"all_frames": true
+		},
+		{
+			"matches": [
+				"http://*/*",
+				"https://*/*"
+			],
+			"js": [
+				"content/content.js"
+			],
+			"run_at": "document_idle",
+			"all_frames": true
+		}
+	]
+}
