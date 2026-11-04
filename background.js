@@ -17,6 +17,37 @@ const frameCounts = new Map();
 const isWebUrl = (url) => typeof url === 'string' && /^https?:/i.test(url);
 const errMsg = (e) => (e && e.message) || String(e);
 
+/* ---------------- keep-alive while a transfer is in flight ----------------
+   MV3 can terminate a service worker ~30 s after its last event. An open
+   chunk-stream port normally keeps it alive, but a long stall (throttled
+   page, huge chunk read) can drop the port mid-download and kill big files.
+   A periodic alarm that fires while any transfer is active keeps the worker
+   alive for the whole transfer. If the worker is killed anyway (browser
+   restart, extension reload), it restarts with no active transfers and the
+   alarm clears itself on the next fire. */
+
+const KEEPALIVE_ALARM = 'page-video-downloader-keepalive';
+let activeTransfers = 0;
+
+function syncKeepalive() {
+	try {
+		if (activeTransfers > 0) {
+			chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
+		} else {
+			chrome.alarms.clear(KEEPALIVE_ALARM);
+		}
+	} catch { /* alarms API unavailable */ }
+}
+
+function beginTransfer() { activeTransfers += 1; syncKeepalive(); }
+function endTransfer() { activeTransfers = Math.max(0, activeTransfers - 1); syncKeepalive(); }
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+	if (!alarm || alarm.name !== KEEPALIVE_ALARM) return;
+	// Firing is the point: it wakes the worker and extends its lifetime.
+	if (activeTransfers === 0) chrome.alarms.clear(KEEPALIVE_ALARM);
+});
+
 /* ---------------- tab icon / badge ---------------- */
 
 async function applyState(tab, hasVideos, count) {
@@ -30,13 +61,18 @@ async function applyState(tab, hasVideos, count) {
 	} catch { /* tab may have closed */ }
 }
 
+function refreshTabState(tabId) {
+	let total = 0;
+	const m = frameCounts.get(tabId);
+	if (m) for (const c of m.values()) total += c;
+	chrome.tabs.get(tabId).then((tab) => applyState(tab, total > 0, total)).catch(() => { });
+}
+
 function recordFrameCount(tabId, frameId, count) {
 	let m = frameCounts.get(tabId);
 	if (!m) { m = new Map(); frameCounts.set(tabId, m); }
 	m.set(frameId, count | 0);
-	let total = 0;
-	for (const c of m.values()) total += c;
-	chrome.tabs.get(tabId).then((tab) => applyState(tab, total > 0, total)).catch(() => { });
+	refreshTabState(tabId);
 }
 
 chrome.runtime.onInstalled.addListener(async () => {
@@ -53,7 +89,42 @@ chrome.tabs.onUpdated.addListener((_tabId, change, tab) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => frameCounts.delete(tabId));
 
+/* Reset a frame's count as soon as it commits a new document (e.g. an
+   iframe navigating away), so the badge never reports videos from a frame
+   that no longer shows them. */
+chrome.webNavigation.onCommitted.addListener((details) => {
+	if (typeof details.tabId !== 'number' || typeof details.frameId !== 'number') return;
+	const m = frameCounts.get(details.tabId);
+	if (!m || !m.has(details.frameId)) return;
+	m.delete(details.frameId);
+	if (m.size === 0) frameCounts.delete(details.tabId);
+	refreshTabState(details.tabId);
+});
+
 /* ---------------- messages ---------------- */
+
+const HOST_ORIGINS = ['http://*/*', 'https://*/*'];
+
+/** True if the optional host permission is already granted. (No prompt
+    here: the popup asks, since it holds the user gesture.) */
+async function hasHostPermission() {
+	try {
+		return await chrome.permissions.contains({ origins: HOST_ORIGINS });
+	} catch {
+		return false;
+	}
+}
+
+/** True if we may fetch cross-origin URLs from the worker. The host
+    permission is optional: if the user has not granted it yet, ask once. */
+async function ensureHostPermission() {
+	try {
+		if (await hasHostPermission()) return true;
+		return await chrome.permissions.request({ origins: HOST_ORIGINS });
+	} catch {
+		return false;
+	}
+}
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 	if (!msg || typeof msg.type !== 'string') return;
@@ -66,10 +137,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 	if (msg.type === 'downloadDirect') {
 		const wanted = String(msg.filename || '').split(/[\\/]/).pop() || '';
 
-		// The server's Content-Disposition header can override the filename we
-		// proposed. If so, force the requested name back on (best-effort).
+		// Last-resort path: the browser downloads the URL itself, so the
+		// server's Content-Disposition header can override our filename.
+		// Force the requested name back on (best-effort; some Chromium
+		// browsers such as Edge don't implement downloads.fetch/update).
 		const enforceName = async (id) => {
 			if (!wanted) return;
+			if (typeof chrome.downloads?.fetch !== 'function' || typeof chrome.downloads?.update !== 'function') {
+				console.log('[video-dl bg] downloads.fetch/update unavailable in this browser; skipping filename enforcement');
+				return;
+			}
 			try {
 				const item = await chrome.downloads.fetch(id);
 				const actual = String((item && item.filename) || '').split(/[\\/]/).pop() || '';
@@ -101,7 +178,54 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 			total: Number(msg.total) || 0,
 			received: 0,
 		});
+		beginTransfer();
 		sendResponse({ ok: true });
+	}
+
+	if (msg.type === 'downloadViaBackground') {
+		// Name-guaranteed fetch: the worker fetches the URL in the extension
+		// context (bypasses CORS, keeps the profile's cookies) and saves it
+		// through an object URL, so our filename always wins and
+		// Content-Disposition cannot override it.
+		(async () => {
+			beginTransfer();
+			try {
+				if (!(await ensureHostPermission())) {
+					sendResponse({ ok: false, error: 'No permission to fetch the video from the extension.' });
+					return;
+				}
+				sendResponse(await backgroundFetchDownload(String(msg.url || ''), String(msg.filename || 'video')));
+			} catch (e) {
+				sendResponse({ ok: false, error: errMsg(e) });
+			} finally {
+				endTransfer();
+			}
+		})();
+		return true; // async response
+	}
+
+	if (msg.type === 'videoThumbnail') {
+		// Fetch a small byte prefix of a cross-origin video so the popup can
+		// decode a first frame. The page's canvas is tainted for such videos
+		// (they load without CORS), but an extension-context fetch is not,
+		// and the popup draws from its own blob — which never taints.
+		(async () => {
+			try {
+				const url = String(msg.url || '');
+				if (!/^https?:/i.test(url)) {
+					sendResponse({ ok: false, error: 'Only http(s) URLs are supported.' });
+					return;
+				}
+				if (!(await hasHostPermission())) {
+					sendResponse({ ok: false, error: 'no-host-permission' });
+					return;
+				}
+				sendResponse(await fetchThumbnailPrefix(url, msg.maxBytes, msg.tailBytes));
+			} catch (e) {
+				sendResponse({ ok: false, error: errMsg(e) });
+			}
+		})();
+		return true; // async response
 	}
 });
 
@@ -114,32 +238,248 @@ chrome.runtime.onConnect.addListener((port) => {
 	}
 	const job = jobs.get(port.jobId);
 
+	const dropJob = () => {
+		if (jobs.delete(port.jobId)) endTransfer();
+	};
+
 	port.onMessage.addListener((msg) => {
 		if (!msg) return;
 		if (msg.type === 'chunk') {
-			if (msg.data && msg.data.byteLength) {
-				job.parts.push(msg.data);
-				job.received += msg.data.byteLength;
+			// Some browsers mangle typed arrays in postMessage (they arrive
+			// as plain objects); the sender ships a base64 copy for that.
+			const bytes = isBytes(msg.data)
+				? msg.data
+				: (typeof msg.dataB64 === 'string' ? base64ToBytes(msg.dataB64) : null);
+			if (bytes && bytes.byteLength) {
+				job.parts.push(bytes);
+				job.received += bytes.byteLength;
+			} else {
+				console.warn('[video-dl bg] dropped a chunk with no usable bytes (payload mangled by the browser?)');
 			}
 		} else if (msg.type === 'done') {
 			finishJob(job).then((result) => {
 				try { port.postMessage(result); } catch { }
-				jobs.delete(port.jobId);
-			});
+			}).finally(dropJob);
 		} else if (msg.type === 'cancel') {
-			jobs.delete(port.jobId);
+			dropJob();
 			try { port.disconnect(); } catch { }
 		}
 	});
+
+	// The page went away (navigation, reload) mid-transfer: free the job.
+	port.onDisconnect.addListener(dropJob);
 });
 
-async function finishJob(job) {
-	const blob = new Blob(job.parts, { type: job.mime });
-	const url = URL.createObjectURL(blob);
+const THUMB_PREFIX_BYTES = 2 * 1024 ** 2;   // default: fetch the first 2 MiB
+// Hard cap on the fetched head. The response carries the raw bytes AND a
+// base64 copy (2.33x total), and runtime messages are limited to 64 MiB,
+// so keep this well below ~27 MiB.
+const THUMB_MAX_BYTES = 16 * 1024 ** 2;
+
+/** Read `url` far enough for the popup to decode a first frame.
+    `maxBytes`: head size to fetch (Range request; if the server rejects
+    or ignores it, cap the full stream). 0 = the whole file, capped at
+    THUMB_MAX_BYTES.
+    `tailBytes`: when set and the head is an MP4, also fetch the last
+    `tailBytes` of the file and splice the moov atom (MP4 index) out of
+    it onto the head — files that keep the moov atom at the end cannot
+    be opened from the head alone. */
+async function fetchThumbnailPrefix(url, maxBytes, tailBytes) {
+	if (maxBytes == null) maxBytes = THUMB_PREFIX_BYTES;
+	if (typeof maxBytes !== 'number' || maxBytes < 0 || maxBytes > THUMB_MAX_BYTES) maxBytes = THUMB_MAX_BYTES;
+	const whole = maxBytes === 0;
+	const cap = whole ? THUMB_MAX_BYTES : maxBytes;
+	const attempt = (headers) =>
+		fetch(url, { headers, credentials: 'include', cache: 'no-store' });
+	let res;
+	try {
+		res = whole
+			? await attempt(undefined)
+			: await attempt({ Range: `bytes=0-${cap - 1}` });
+		if (!res.ok) res = await attempt(undefined); // server rejected the range
+	} catch {
+		res = await attempt(undefined);
+	}
+	if (!res.ok) throw new Error(`Fetch failed: HTTP ${res.status}`);
+	if (!res.body) throw new Error('The video returned an empty body.');
+
+	const head = await readBodyPrefix(res.body, cap);
+	if (!head.byteLength) throw new Error('The video returned an empty body.');
+	const mime = (res.headers.get('content-type') || '').split(';')[0].trim() || null;
+
+	if (tailBytes && looksLikeMp4(head)) {
+		const moov = await fetchMoov(url, tailBytes, totalFileSize(res.headers));
+		const spliced = moov ? spliceMp4Head(head, moov) : null;
+		if (spliced) return { ok: true, data: spliced, dataB64: bytesToBase64(spliced), mime };
+	}
+	return { ok: true, data: head, dataB64: bytesToBase64(head), mime };
+}
+
+/** Some browsers mangle typed arrays in runtime message responses (they
+    arrive as plain objects). A base64 string always survives the trip, so
+    it is shipped alongside the raw bytes and used as a fallback. */
+function bytesToBase64(bytes) {
+	let bin = '';
+	const CHUNK = 0x8000; // keep fromCharCode.apply under the arg-count limit
+	for (let i = 0; i < bytes.length; i += CHUNK) {
+		bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+	}
+	return btoa(bin);
+}
+
+function base64ToBytes(b64) {
+	const bin = atob(b64);
+	const out = new Uint8Array(bin.length);
+	for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+	return out;
+}
+
+const isBytes = (x) => x !== null && typeof x === 'object' &&
+	typeof x.byteLength === 'number' && typeof x.slice === 'function';
+
+async function readBodyPrefix(body, cap) {
+	const chunks = [];
+	let received = 0;
+	const reader = body.getReader();
+	while (received < cap) {
+		const { value, done } = await reader.read();
+		if (done) break;
+		if (!value || !value.byteLength) continue;
+		// A single read can burst far beyond the remaining budget (CDNs
+		// like to dump big buffers at once); keep only what still fits.
+		const take = Math.min(value.byteLength, cap - received);
+		chunks.push(value.subarray(0, take));
+		received += take;
+	}
+	reader.cancel().catch(() => { });
+	const data = new Uint8Array(received);
+	let off = 0;
+	for (const c of chunks) { data.set(c, off); off += c.byteLength; }
+	return data;
+}
+
+/** Total file size from the response: 206 replies carry it in
+    Content-Range ("bytes 0-1023/12345"), 200 replies in Content-Length. */
+function totalFileSize(headers) {
+	const cr = headers.get('content-range');
+	if (cr) {
+		const m = cr.match(/\/(\d+)\s*$/);
+		if (m) return Number(m[1]);
+	}
+	const cl = headers.get('content-length');
+	if (cl && /^\d+$/.test(cl)) return Number(cl);
+	return null;
+}
+
+const looksLikeMp4 = (bytes) =>
+	bytes.byteLength >= 12 &&
+	bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70; // 'ftyp'
+
+/** Fetch the last `tailBytes` of `url` and return the moov atom if it is
+    the file's final box (true for moov-at-end MP4s). */
+async function fetchMoov(url, tailBytes, total) {
+	try {
+		let res = null;
+		if (total && total > 0) {
+			const from = Math.max(0, total - tailBytes);
+			res = await fetch(url, {
+				headers: { Range: `bytes=${from}-${total - 1}` },
+				credentials: 'include',
+				cache: 'no-store',
+			});
+		}
+		if (!res || !res.ok) {
+			// No usable total size: ask for a back-range and let the server clamp to EOF.
+			res = await fetch(url, {
+				headers: { Range: 'bytes=1073741823-' },
+				credentials: 'include',
+				cache: 'no-store',
+			});
+		}
+		if (!res.ok || !res.body) return null;
+		const data = await readBodyPrefix(res.body, tailBytes);
+		return extractTrailingMp4Box(data, 'moov');
+	} catch {
+		return null;
+	}
+}
+
+/** The box ends exactly at the end of `bytes` (EOF), but its size is only
+    known from its header, which sits at (EOF - size): scan backwards for
+    the 4cc and verify the declared size reaches EOF. Handles u32 size and
+    largesize (size field === 1). */
+function extractTrailingMp4Box(bytes, type) {
+	if (bytes.byteLength < 8 || type.length !== 4) return null;
+	const t = [type.charCodeAt(0), type.charCodeAt(1), type.charCodeAt(2), type.charCodeAt(3)];
+	const end = bytes.byteLength;
+	for (let i = end - 4; i >= 4; i--) {
+		if (bytes[i] !== t[0] || bytes[i + 1] !== t[1] || bytes[i + 2] !== t[2] || bytes[i + 3] !== t[3]) continue;
+		const headerStart = i - 4;
+		const dv = new DataView(bytes.buffer, bytes.byteOffset + headerStart, 16);
+		const size32 = dv.getUint32(0, false);
+		if (size32 === 1) {
+			const big = dv.getBigUint64(8, false); // largesize follows the 4cc
+			if (big > 0xffffffffn) continue;
+			if (Number(big) === end - headerStart) return bytes.slice(headerStart);
+		} else if (size32 === end - headerStart) {
+			return bytes.slice(headerStart);
+		}
+	}
+	return null;
+}
+
+/** Resize the (truncated) mdat box of `head` to the bytes we actually
+    have, then append the `moov` box. stco/co64 offsets keep working
+    because the head bytes sit at their original file offsets. */
+function spliceMp4Head(head, moov) {
+	const dv = new DataView(head.buffer, head.byteOffset, head.byteLength);
+	let mdatOff = -1;
+	let off = 0;
+	while (off + 8 <= head.byteLength) {
+		const type = String.fromCharCode(head[off + 4], head[off + 5], head[off + 6], head[off + 7]);
+		if (type === 'mdat') { mdatOff = off; break; }
+		const size = dv.getUint32(off, false);
+		if (size < 8) return null; // malformed
+		off += size;
+	}
+	if (mdatOff < 0) return null;
+
+	const newMdatSize = head.byteLength - mdatOff; // mdat runs (truncated) to the end of the head
+	if (newMdatSize < 8) return null;
+	const large = dv.getUint32(mdatOff + 8, false) === 1 && mdatOff + 16 <= head.byteLength;
+	if (large) dv.setBigUint64(mdatOff + 16, BigInt(newMdatSize), false);
+	else dv.setUint32(mdatOff, newMdatSize, false);
+
+	const out = new Uint8Array(head.byteLength + moov.byteLength);
+	out.set(head, 0);
+	out.set(moov, head.byteLength);
+	return out;
+}
+
+/** Fetch `url` in the worker and save it as `filename`. Saving via an
+    object URL guarantees the filename: the browser downloads *our* blob,
+    so the server's Content-Disposition header cannot override it. */
+async function backgroundFetchDownload(url, filename) {
+	let res;
+	try {
+		res = await fetch(url, { credentials: 'include', cache: 'no-store' });
+	} catch {
+		res = await fetch(url, { cache: 'no-store' });
+	}
+	if (!res.ok) throw new Error(`Fetch failed: HTTP ${res.status}`);
+	const blob = await res.blob();
+	if (!blob.size) throw new Error('The video returned an empty body.');
+	return saveBlob(blob, filename);
+}
+
+/** Save a blob through chrome.downloads under the given filename and wait
+    for the (local) download to finish. */
+async function saveBlob(blob, filename) {
+	const objectUrl = URL.createObjectURL(blob);
 	try {
 		const id = await chrome.downloads.download({
-			url,
-			filename: job.filename,
+			url: objectUrl,
+			filename,
 			conflictAction: 'uniquify',
 			saveAs: false,
 		});
@@ -148,12 +488,19 @@ async function finishJob(job) {
 			const item = (await chrome.downloads.search({ id }).catch(() => [])).find((d) => d.id === id);
 			throw new Error((item && item.error) || 'Download was interrupted (the server may have blocked it)');
 		}
+		if (state === 'canceled') throw new Error('Download was canceled.');
 		return { ok: true, state };
 	} catch (e) {
 		return { ok: false, error: errMsg(e) };
 	} finally {
-		URL.revokeObjectURL(url);
+		URL.revokeObjectURL(objectUrl);
 	}
+}
+
+async function finishJob(job) {
+	const blob = new Blob(job.parts, { type: job.mime });
+	job.parts.length = 0; // the blob owns the bytes now
+	return saveBlob(blob, job.filename);
 }
 
 function waitDownloadState(id, timeoutMs = 5 * 60 * 1000) {

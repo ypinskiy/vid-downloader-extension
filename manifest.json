@@ -1,13 +1,18 @@
 {
 	"manifest_version": 3,
 	"name": "Page Video Downloader",
-	"version": "1.1.0",
+	"version": "1.2.0",
 	"description": "Lists videos on the current page and downloads them, including blob: and MediaSource (MSE) streams.",
 	"minimum_chrome_version": "111",
 	"permissions": [
+		"alarms",
 		"downloads",
 		"tabs",
 		"webNavigation"
+	],
+	"optional_host_permissions": [
+		"http://*/*",
+		"https://*/*"
 	],
 	"background": {
 		"service_worker": "background.js"

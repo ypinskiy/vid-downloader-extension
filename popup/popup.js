@@ -78,6 +78,11 @@ async function main() {
 
 	const failedCount = results.filter((r) => r.status === 'rejected').length;
 	const videos = results.filter((r) => r.status === 'fulfilled').flatMap((r) => r.value);
+	for (const v of videos) {
+		// No title found on the page: show the tab title instead of the
+		// generic "Video N" placeholder from the content script.
+		if (!v.titleFromPage && tab && tab.title) v.title = tab.title;
+	}
 	log(`merged: ${videos.length} video(s) total, ${failedCount}/${frames.length} frame(s) failed`);
 
 	if (videos.length === 0 && failedCount === frames.length) {
@@ -106,7 +111,11 @@ function renderList(videos) {
 	for (const video of videos) {
 		log(`  row -> frameId=${video.frameId} id=${video.id} kind=${video.kind}` +
 			` src=${(video.src || '').slice(0, 80)}... title="${video.title}"`);
-		list.appendChild(makeRow(video));
+		const row = makeRow(video);
+		list.appendChild(row);
+		if (!video.thumbnail) {
+			maybeFetchThumbnail(video, row.querySelector('.thumb'));
+		}
 	}
 }
 
@@ -128,7 +137,8 @@ function makeRow(video) {
 		thumb.appendChild(img);
 	} else {
 		thumb.textContent = '🎬';
-		log(`no thumbnail for "${video.title}" (cross-origin without CORS and no poster attribute)`);
+		log(`no thumbnail from page yet for "${video.title}"` +
+			` (cross-origin without CORS and no poster attribute — will try the background fetch)`);
 	}
 
 
@@ -200,20 +210,29 @@ function showReloadHint() {
 
 const FORBIDDEN_BASES = new Set(['file']); // add other generic names here if needed
 
+/* Names Windows refuses to create (with or without an extension), e.g.
+   "con.txt" is just as invalid as "con". */
+const RESERVED_BASES = new Set([
+	'con', 'prn', 'aux', 'nul',
+	...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `com${n}`),
+	...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `lpt${n}`),
+]);
+
 function sanitizeFilename(name) {
 	return (name || '')
 		.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '_')
 		.replace(/\s+/g, ' ')
 		.trim()
-		.slice(0, 150);
+		.slice(0, 150)
+		.replace(/[. ]+$/, ''); // Windows forbids trailing dots/spaces
 }
 
-/** Sanitized name, or null if empty / forbidden (rejects "file" and "file.mp4") */
+/** Sanitized name, or null if empty / forbidden (rejects "file", "con.txt", "LPT1", ...) */
 function usableBase(name) {
 	const s = sanitizeFilename(name);
 	if (!s) return null;
-	const withoutExt = s.replace(/\.[a-z0-9]{2,5}$/i, '');
-	if (FORBIDDEN_BASES.has(withoutExt.toLowerCase())) return null;
+	const base = s.replace(/\.[a-z0-9]{2,5}$/i, '').toLowerCase();
+	if (FORBIDDEN_BASES.has(base) || RESERVED_BASES.has(base)) return null;
 	return s;
 }
 
@@ -268,19 +287,241 @@ function buildFilename(video) {
 }
 
 
+/* ---------------- late thumbnails ----------------
+   Cross-origin videos without CORS taint the page's canvas, so the content
+   script can't read a frame (toDataURL throws). Instead the background
+   fetches a small byte prefix in the extension context (bypasses CORS with
+   the optional host permission) and we decode the first frame here — a blob
+   from our own origin never taints the canvas. The placeholder is swapped
+   for the frame as soon as it is ready. */
+
+const thumbRetries = new Map(); // video.id -> { url, thumb }
+
+/* Fetch sizes for the background thumbnail path:
+   step 1 — small head; enough for faststart MP4s / WebM.
+   step 2 — bigger head plus the file's tail; the background splices the
+            moov atom (MP4 index) out of the tail when it sits at the end.
+   (Head+tail stay under the 16 MiB background cap so the message —
+    bytes plus their base64 copy — fits the 64 MiB message limit.) */
+const THUMB_STEPS = [
+	{ head: 2 * 1024 ** 2, tail: 0 },
+	{ head: 8 * 1024 ** 2, tail: 8 * 1024 ** 2 },
+];
+
+function maybeFetchThumbnail(video, thumb) {
+	if (!thumb || !(video.kind === 'url' && /^https?:/i.test(video.src || ''))) return;
+	thumbRetries.set(video.id, { url: video.src, thumb });
+	fetchThumbnail(video.id, video.src, thumb);
+}
+
+async function requestThumbBytes(url, step) {
+	const send = () => chrome.runtime.sendMessage({
+		type: 'videoThumbnail',
+		url,
+		maxBytes: step.head,
+		tailBytes: step.tail || undefined,
+	});
+	let resp;
+	try {
+		resp = await send();
+	} catch (e) {
+		logErr(`thumbnail request failed: ${(e && e.message) || e}`);
+		return null;
+	}
+	if (resp && resp.error === 'no-host-permission') {
+		// One-time prompt (the browser remembers the decision). The popup
+		// holds the user gesture that opened it.
+		const granted = await ensureHostPermission();
+		if (granted) {
+			try { resp = await send(); } catch { resp = null; }
+		}
+	}
+	return resp;
+}
+
+function setThumbImage(thumb, dataUrl) {
+	thumb.innerHTML = '';
+	const img = document.createElement('img');
+	img.src = dataUrl;
+	img.alt = '';
+	img.referrerPolicy = 'no-referrer';
+	img.addEventListener('error', () => { thumb.textContent = '🎬'; });
+	thumb.appendChild(img);
+}
+
+const isBytes = (x) => x !== null && typeof x === 'object' &&
+	typeof x.byteLength === 'number' && typeof x.slice === 'function';
+
+function base64ToBytes(b64) {
+	const bin = atob(b64);
+	const out = new Uint8Array(bin.length);
+	for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+	return out;
+}
+
+function pickThumbBytes(resp) {
+	// Raw bytes first; some browsers mangle typed arrays in message
+	// responses, in which case the base64 copy survives the trip.
+	if (isBytes(resp.data)) return resp.data;
+	if (typeof resp.dataB64 === 'string') return base64ToBytes(resp.dataB64);
+	const describe = (x) => x === null || x === undefined
+		? String(x)
+		: (typeof x === 'object' && x.constructor ? x.constructor.name + `(${typeof x})` : typeof x);
+	throw new Error(`no usable bytes in response (data: ${describe(resp.data)}, dataB64: ${describe(resp.dataB64)})`);
+}
+
+async function fetchThumbnail(id, url, thumb) {
+	const hexHead = (bytes) => {
+		try {
+			return Array.from(bytes.slice(0, 16)).map((b) => b.toString(16).padStart(2, '0')).join(' ');
+		} catch {
+			return '(unreadable)';
+		}
+	};
+	let lastError = null;
+	for (let i = 0; i < THUMB_STEPS.length; i++) {
+		const step = THUMB_STEPS[i];
+		const resp = await requestThumbBytes(url, step);
+		if (!resp) { lastError = lastError || 'no response from background'; break; }
+		if (!resp.ok) { lastError = resp.error || 'unknown error'; break; } // hard failure: retrying won't help
+
+		let bytes;
+		try {
+			bytes = pickThumbBytes(resp);
+		} catch (e) {
+			log(`thumbnail: step ${i + 1}: ${e.message}`);
+			break;
+		}
+
+		const r = await drawFirstFrame(bytes, resp.mime);
+		if (r.dataUrl) {
+			if (!thumb.isConnected) return; // popup closed / row re-rendered
+			thumbRetries.delete(id);
+			setThumbImage(thumb, r.dataUrl);
+			log(`thumbnail drawn (head ${step.head / 1048576} MiB${step.tail ? ' + tail' : ''}) for "${id}"`);
+			return;
+		}
+		lastError = r.error || 'could not decode a first frame';
+		// Magic bytes reveal what the server actually sent back
+		// (66 74 79 70 = "ftyp" -> real MP4; 3c 68 74 6d 6c = "<html" -> not a video).
+		log(`thumbnail: step ${i + 1} did not yield a frame — ${lastError}; first bytes: ${hexHead(bytes)}; content-type: ${resp.mime || 'unknown'}`);
+	}
+	log(`thumbnail unavailable for "${id}": ${lastError}`);
+	// Stays in thumbRetries in case the permission is granted later.
+}
+
+/** Decode the first frame of `data` (a byte prefix of a video) into a
+    JPEG data URL, using a hidden <video> in this (extension) document.
+    Resolves { dataUrl, error }: dataUrl is null when no frame could be
+    drawn; error says why (media error code, timeout, ...). */
+function drawFirstFrame(data, mime) {
+	return new Promise((resolve) => {
+		let objectUrl;
+		try {
+			objectUrl = URL.createObjectURL(new Blob([data], { type: mime || 'video/mp4' }));
+		} catch {
+			resolve({ dataUrl: null, error: 'could not create blob' });
+			return;
+		}
+		const v = document.createElement('video');
+		v.muted = true;
+		v.playsInline = true;
+		v.preload = 'auto';
+		v.style.display = 'none';
+		v.src = objectUrl;
+
+		let settled = false;
+		let mediaError = null;
+		const finish = (dataUrl) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			try { v.pause(); } catch { }
+			URL.revokeObjectURL(objectUrl);
+			if (v.parentNode) v.parentNode.removeChild(v);
+			resolve({
+				dataUrl,
+				error: mediaError || (dataUrl ? null : 'timed out before any frame was decoded'),
+			});
+		};
+		const timer = setTimeout(() => finish(null), 8000);
+
+		const tryDraw = () => {
+			if (v.readyState < 2) return; // HAVE_CURRENT_DATA
+			try {
+				const w = v.videoWidth || 320;
+				const h = v.videoHeight || 180;
+				const scale = Math.min(1, 160 / w);
+				const c = document.createElement('canvas');
+				c.width = Math.max(2, Math.round(w * scale));
+				c.height = Math.max(2, Math.round(h * scale));
+				c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+				finish(c.toDataURL('image/jpeg', 0.72));
+			} catch {
+				finish(null); // shouldn't happen: same-origin blob is never tainted
+			}
+		};
+
+		v.addEventListener('loadeddata', tryDraw);
+		v.addEventListener('canplay', tryDraw);
+		v.addEventListener('error', () => {
+			const e = v.error;
+			mediaError = e ? `media error ${e.code} (${e.message || 'unknown'})` : 'media error';
+			finish(null);
+		});
+		document.body.appendChild(v);
+		v.load();
+		const p = v.play(); // muted nudge to force the first frame to decode
+		if (p && p.catch) p.catch(() => { });
+	});
+}
+
+/* If the host permission gets granted while the popup is open (e.g. the
+   user allowed it on a Download click), retry the pending thumbnails. */
+chrome.permissions.onAdded.addListener(() => {
+	for (const [id, job] of [...thumbRetries]) {
+		fetchThumbnail(id, job.url, job.thumb);
+	}
+});
+
 /* ---------------- downloading ---------------- */
+
+const HOST_ORIGINS = ['http://*/*', 'https://*/*'];
+
+/** The background-fetch path (name-guaranteed) needs the optional host
+    permission. chrome.permissions.request only works from a user gesture,
+    so ask here — inside the Download click handler — before the download
+    starts. One-time: Chrome remembers the user's decision. */
+async function ensureHostPermission() {
+	try {
+		if (await chrome.permissions.contains({ origins: HOST_ORIGINS })) return true;
+		const granted = !!(await chrome.permissions.request({ origins: HOST_ORIGINS }));
+		log(granted ? 'host permission granted' : 'host permission declined');
+		return granted;
+	} catch (e) {
+		log('host permission request failed:', (e && e.message) || e);
+		return false;
+	}
+}
 
 async function handleDownload(btn, video) {
 	const filename = buildFilename(video);
-	log(`download requested: frameId=${video.frameId} index=${video.id} kind=${video.kind}`);
+	log(`download requested: frameId=${video.frameId} id=${video.id} kind=${video.kind}`);
 	btn.disabled = true;
 	btn.classList.remove('done', 'error');
 	btn.textContent = 'Working…';
 
 	try {
+		// Only direct http(s) files can reach the background-fetch step, which
+		// needs the optional host permission. Ask now, while this is still a
+		// user gesture (blob:/MSE videos never need it).
+		if (video.kind === 'url' && /^https?:/i.test(video.src || '')) {
+			await ensureHostPermission();
+		}
+
 		const resp = await chrome.tabs.sendMessage(
 			activeTab.id,
-			{ type: 'downloadVideo', index: video.id, filename },
+			{ type: 'downloadVideo', id: video.id, filename },
 			{ frameId: video.frameId }
 		);
 		log('download response:', resp);
