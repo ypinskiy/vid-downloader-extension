@@ -70,58 +70,199 @@
 		return 'unknown';
 	}
 
-	function pickTitle(video, index) {
-		const fromAttr = video.getAttribute('data-title') || video.getAttribute('aria-label');
-		if (fromAttr && fromAttr.trim()) return { text: fromAttr.trim().slice(0, 200), fromPage: true };
+	/* ---------- title candidates ----------
+	   The popup does the final pick — it also knows things this script does
+	   not (tab title, source file name). So we only collect candidate names
+	   here and rate each one by what the DOM itself tells us:
+	     - heading level: h1 > h2 > h3 > h4 > h5 > h6
+	     - position: above the video beats below it
+	     - closeness: the closer a heading sits to the video (in the DOM tree
+	       and on screen), the higher it is rated
+	     - a label-like element directly tied to the <video> itself (caption,
+	       aria-label, a same-container heading above it, ...) is rated extra
+	       high; a heading BELOW the video is content that follows the player
+	       (a section heading), not a name for the video — no association bonus
+	     - a link pointing at the video's own file is the page's name for it
+	       (extra high); other nearby link texts are weak candidates that
+	       the popup's filename / tab-title bonuses can promote */
+
+	const TITLE_WEIGHTS = {
+		level: { 1: 100, 2: 90, 3: 80, 4: 70, 5: 60, 6: 50 },
+		related: 120, // label tied to the <video>, or a link to its own file
+		link: 40,     // other nearby link text: only wins via the bonuses
+		above: 30,
+		below: 10,
+		treeCloseness: (dist) => Math.max(0, 15 - 2 * dist),
+		rectCloseness: (gap) => Math.max(0, 10 - gap / 100),
+	};
+	// Tree hops; generous on purpose — the closeness weights already decay to
+	// zero well before this, so this cap only excludes headings in a
+	// different part of the page, never a plausible title heading.
+	const MAX_HEADING_DIST = 24;
+
+	/** Hops a -> nearest common ancestor -> b; Infinity when the elements
+	    live in different document trees. */
+	function treeDistance(a, b) {
+		const depth = new Map();
+		for (let p = a, d = 0; p; p = p.parentElement, d++) depth.set(p, d);
+		for (let p = b, d = 0; p; p = p.parentElement, d++) {
+			if (depth.has(p)) return depth.get(p) + d;
+		}
+		return Infinity;
+	}
+
+	/** 'above' / 'below' the video by vertical center; document order when
+	    a box is not laid out (hidden element). */
+	function sideOf(video, el) {
+		const r = el.getBoundingClientRect();
+		const v = video.getBoundingClientRect();
+		if (r.width > 0 && r.height > 0 && v.width > 0 && v.height > 0) {
+			return (r.top + r.height / 2) < (v.top + v.height / 2) ? 'above' : 'below';
+		}
+		return (el.compareDocumentPosition(video) & Node.DOCUMENT_POSITION_FOLLOWING)
+			? 'above' : 'below';
+	}
+
+	/** True when `href` points at the same file as the video's source:
+	    identical URL, or the same last path segment (a download link to the
+	    video's file is the page's name for it). */
+	function linkTargetsSameFile(href, src) {
+		if (!href || !src) return false;
+		if (href === src) return true;
+		const lastSegment = (u) => {
+			try {
+				const parts = new URL(u).pathname.split('/').filter(Boolean);
+				return parts.length ? decodeURIComponent(parts[parts.length - 1]).toLowerCase() : '';
+			} catch {
+				return '';
+			}
+		};
+		const a = lastSegment(href), b = lastSegment(src);
+		return a.length >= 8 && a === b;
+	}
+
+	/** Pixel gap between two boxes (0 when they touch or overlap). */
+	function rectGap(a, b) {
+		const dx = Math.max(0, Math.max(a.left - b.right, b.left - a.right));
+		const dy = Math.max(0, Math.max(a.top - b.bottom, b.top - a.bottom));
+		return Math.hypot(dx, dy);
+	}
+
+	/** Heading inside the video's own container — a candidate label for it
+	    (the caller only awards the bonus when it sits above the video). */
+	function headingRelated(video, h) {
+		const vp = video.parentElement;
+		return !!vp && vp.contains(h);
+	}
+
+	const MEDIA_EXT = /\.(mp4|webm|ogv|mov|mkv|avi|m4v|flv|wmv|3gp|ts|mts)$/i;
+
+	function cleanTitle(text) {
+		let t = String(text || '').replace(/\s+/g, ' ').trim();
+		t = t.replace(MEDIA_EXT, ''); // drop a trailing file extension ("name.mp4" -> "name")
+		return t.length >= 2 ? t.slice(0, 200) : null;
+	}
+
+	function collectTitleCandidates(video) {
+		const W = TITLE_WEIGHTS;
+		const cands = [];
+		const push = (text, weight) => {
+			const t = cleanTitle(text);
+			if (t) cands.push({ text: t, domWeight: Math.round(weight) });
+		};
+
+		// 1. Labels tied to the <video> element itself -> extra high.
+		const attr = video.getAttribute('data-title') || video.getAttribute('aria-label');
+		if (attr) push(attr, W.related + W.above + W.treeCloseness(0));
 
 		const fig = video.closest('figure');
 		if (fig) {
 			const cap = fig.querySelector('figcaption');
-			if (cap && cap.textContent.trim()) return { text: cap.textContent.trim().slice(0, 200), fromPage: true };
-		}
-
-		// Nearest heading on the page, wherever it sits relative to the
-		// player (above, below, or in a sibling container).
-		const h = nearestHeading(video);
-		if (h && h.textContent.trim()) return { text: h.textContent.trim().slice(0, 200), fromPage: true };
-
-		// Last resort; the popup swaps this for the tab title.
-		return { text: `Video ${index + 1}`, fromPage: false };
-	}
-
-	/** Closest h1–h6 element by DOM-tree distance: fewest steps up each
-	    side to the shared ancestor. Ties keep the first in document order. */
-	function nearestHeading(video) {
-		const candidates = document.querySelectorAll('h1, h2, h3, h4, h5, h6');
-		if (!candidates.length) return null;
-
-		const videoAncestors = new Set();
-		for (let p = video.parentElement; p; p = p.parentElement) videoAncestors.add(p);
-
-		let best = null;
-		let bestDist = Infinity;
-		for (const h of candidates) {
-			let dist = 0;
-			let common = null;
-			for (let p = h; p; p = p.parentElement) {
-				if (videoAncestors.has(p)) { common = p; break; }
-				dist += 1;
+			if (cap) {
+				const dist = treeDistance(video, cap);
+				if (Number.isFinite(dist)) {
+					const above = sideOf(video, cap) === 'above';
+					push(cap.textContent, W.related + (above ? W.above : W.below) + W.treeCloseness(dist));
+				}
 			}
-			if (!common) continue; // not in the same tree (shouldn't happen)
-			let up = 0;
-			for (let p = video; p !== common; p = p.parentElement) up += 1;
-			if (dist + up < bestDist) { bestDist = dist + up; best = h; }
 		}
-		return best;
+
+		if (video.id) {
+			let label = null;
+			try { label = document.querySelector(`label[for="${CSS.escape(video.id)}"]`); } catch { }
+			if (label) {
+				const dist = treeDistance(video, label);
+				if (Number.isFinite(dist)) {
+					const above = sideOf(video, label) === 'above';
+					push(label.textContent, W.related + (above ? W.above : W.below) + W.treeCloseness(dist));
+				}
+			}
+		}
+
+		const vRect = video.getBoundingClientRect();
+		const rectBonus = (el) => {
+			const r = el.getBoundingClientRect();
+			return (r.width > 0 && r.height > 0 && vRect.width > 0 && vRect.height > 0)
+				? W.rectCloseness(rectGap(r, vRect)) : 0;
+		};
+
+		// 2. Nearby links. A link pointing at the video's own file is the
+		//    name the page gives the file -> extra high; other link texts
+		//    are weak candidates the popup's similarity bonuses can promote.
+		const src = resolveSrc(video);
+		for (const a of document.querySelectorAll('a[href]')) {
+			const dist = treeDistance(video, a);
+			if (!Number.isFinite(dist) || dist > MAX_HEADING_DIST) continue;
+			const w = (linkTargetsSameFile(a.href, src) ? W.related : W.link)
+				+ (sideOf(video, a) === 'above' ? W.above : W.below)
+				+ W.treeCloseness(dist)
+				+ rectBonus(a);
+			push(a.textContent, w);
+		}
+
+		// 3. Nearby headings, wherever they sit relative to the player.
+		for (const h of document.querySelectorAll('h1, h2, h3, h4, h5, h6')) {
+			const level = Number(h.tagName[1]);
+			const dist = treeDistance(video, h);
+			if (!Number.isFinite(dist) || dist > MAX_HEADING_DIST) continue;
+
+			const above = sideOf(video, h) === 'above';
+			let w = (W.level[level] || 40)
+				+ (above ? W.above : W.below)
+				+ W.treeCloseness(dist)
+				+ rectBonus(h);
+
+			// A heading in the video's own container labels the video only
+			// when it sits ABOVE it (a "Now playing" caption). A heading
+			// below the video is content that follows the player (a "More
+			// files in this album" section heading), not a name for the
+			// video — so no association bonus. Level + position therefore
+			// stay the hard ordering: an above h1 always beats a below h2.
+			if (headingRelated(video, h) && above) w += W.related;
+			push(h.textContent, w);
+		}
+
+		// The same name twice? Keep only the highest-rated occurrence.
+		const byName = new Map();
+		for (const c of cands) {
+			const key = c.text.toLowerCase();
+			const prev = byName.get(key);
+			if (!prev || c.domWeight > prev.domWeight) byName.set(key, c);
+		}
+		const out = [...byName.values()];
+		out.sort((a, b) => b.domWeight - a.domWeight);
+		return out;
 	}
 
 
 	/* ---------- thumbnail ----------
-	   1. Wait briefly for a drawable frame (never force-load MSE blobs).
-	   2. Draw the frame to a canvas -> data URL.
+	   1. Use the video's data-poster attribute if present (page-provided
+		  thumbnail — no need to generate one from the video itself).
+	   2. Wait briefly for a drawable frame (never force-load MSE blobs).
+	   3. Draw the frame to a canvas -> data URL.
 		  (Throws for cross-origin media served without CORS: "tainted canvas")
-	   3. Fall back to the <video poster> URL (the popup renders it as a plain <img>).
-	   4. Otherwise null -> popup shows the placeholder. */
+	   4. Fall back to the <video poster> URL (the popup renders it as a plain <img>).
+	   5. Otherwise null -> popup shows the placeholder. */
 
 	const THUMB_TIMEOUT_MS = 2000;
 
@@ -161,6 +302,11 @@
 	}
 
 	async function captureThumbnail(video) {
+		// Page-provided thumbnail (e.g. <video data-poster="...">): use it as-is,
+		// without generating one from the video itself.
+		const dataPoster = (video.getAttribute('data-poster') || '').trim();
+		if (dataPoster) return dataPoster;
+
 		const src = resolveSrc(video);
 		// Nudge a not-yet-loading plain http(s) video to fetch its first frame.
 		// Never call load() on blob:/MSE videos — it resets the page's player.
@@ -307,11 +453,12 @@
 				const rec = mseStore.get(src);
 				if (rec) { size = rec.bytes || null; mime = rec.mimeType; }
 			}
-			const t = pickTitle(video, index);
+			const cands = collectTitleCandidates(video);
 			return {
 				id: stableVideoId(video),
-				title: t.text,
-				titleFromPage: t.fromPage,
+				title: cands.length ? cands[0].text : `Video ${index + 1}`,
+				titleFromPage: cands.length > 0,
+				titleCandidates: cands,
 				src,
 				kind,
 				mime,

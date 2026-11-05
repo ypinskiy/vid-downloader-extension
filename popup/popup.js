@@ -79,9 +79,11 @@ async function main() {
 	const failedCount = results.filter((r) => r.status === 'rejected').length;
 	const videos = results.filter((r) => r.status === 'fulfilled').flatMap((r) => r.value);
 	for (const v of videos) {
-		// No title found on the page: show the tab title instead of the
-		// generic "Video N" placeholder from the content script.
-		if (!v.titleFromPage && tab && tab.title) v.title = tab.title;
+		// Weighted pick over the page's candidate names (see pickBestTitle);
+		// falls back to the tab title when the page offers no candidates.
+		const t = pickBestTitle(v);
+		v.title = t.text;
+		v.titleFromPage = t.fromPage;
 	}
 	log(`merged: ${videos.length} video(s) total, ${failedCount}/${frames.length} frame(s) failed`);
 
@@ -91,6 +93,77 @@ async function main() {
 		return;
 	}
 	renderList(videos);
+}
+
+/* ---------------- title selection ----------------
+   The content script sends the candidate names with a DOM-derived weight:
+   heading level (h1 > h2 > h3 > ...), above the video beats below, the
+   closer a candidate sits to the video the higher it is rated, and a label
+   or link tied directly to the <video> element is rated extra high. On top
+   of that we add bonuses for names that resemble the source file name or
+   the tab title, then keep the highest-weighted candidate.
+
+   The filename bonus is deliberately the strongest signal: the file's own
+   name is the ground truth of what the file is, so a candidate matching it
+   must win over every DOM heuristic (level / relatedness / position /
+   closeness, which together can swing by ~200+). The tab title is weaker
+   evidence and stays a secondary bonus. */
+
+const TITLE_FILENAME_BONUS = 250;
+const TITLE_TABTITLE_BONUS = 50;
+
+/** Similarity of two names, 0..1: a character-bigram Dice coefficient
+    times a length-coverage factor, computed on the normalized (lower-cased,
+    punctuation- and space-free) text. The coverage factor keeps short
+    fragments from scoring high — "OnlyFans" inside a long title scores ~0.02,
+    so a name only scores high when it covers most of the other string. */
+function textSimilarity(a, b) {
+	const norm = (s) => String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+	const x = norm(a), y = norm(b);
+	if (!x || !y) return 0;
+	if (x === y) return 1;
+	if (x.length < 2 || y.length < 2) return 0;
+	const bigrams = (s) => {
+		const m = new Map();
+		for (let i = 0; i + 1 < s.length; i++) {
+			const g = s.slice(i, i + 2);
+			m.set(g, (m.get(g) || 0) + 1);
+		}
+		return m;
+	};
+	const A = bigrams(x), B = bigrams(y);
+	let overlap = 0;
+	for (const [g, n] of A) if (B.has(g)) overlap += Math.min(n, B.get(g));
+	const dice = (2 * overlap) / (x.length + y.length - 2);
+	const coverage = Math.min(x.length, y.length) / Math.max(x.length, y.length);
+	return dice * coverage;
+}
+
+function pickBestTitle(video) {
+	const cands = Array.isArray(video.titleCandidates) ? video.titleCandidates : [];
+	if (!cands.length) return { text: tabTitle || 'video', fromPage: false };
+
+	// What the name should look like, per the source URL
+	// (e.g. "my-vacation.mp4" and its stem "my-vacation").
+	const fileBase = video.kind === 'url' ? baseNameFromUrl(video.src) : null;
+	const fileStem = fileBase ? fileBase.replace(/\.[a-z0-9]{2,5}$/i, '') : null;
+
+	let best = null;
+	for (const c of cands) {
+		if (!c || !c.text) continue;
+		let w = c.domWeight || 0;
+		const sFile = Math.max(
+			fileBase ? textSimilarity(c.text, fileBase) : 0,
+			fileStem ? textSimilarity(c.text, fileStem) : 0,
+		);
+		w += TITLE_FILENAME_BONUS * sFile;
+		w += TITLE_TABTITLE_BONUS * textSimilarity(c.text, tabTitle);
+		if (!best || w > best.w) best = { text: c.text, w };
+	}
+	if (!best) return { text: tabTitle || 'video', fromPage: false };
+	log(`pickBestTitle: "${best.text}" (weight ${best.w.toFixed(1)})` +
+		(cands.length > 1 ? ` over ${cands.length - 1} other candidate(s)` : ''));
+	return { text: best.text, fromPage: true };
 }
 
 /* ---------------- rendering ---------------- */

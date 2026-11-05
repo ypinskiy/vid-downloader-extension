@@ -35,7 +35,20 @@ The extension tries each strategy in order and uses the first one that works:
 
 ## Filenames
 
-Names come from nearby page elements, then the source file name, then the tab
+The title shown for a video is the highest-weighted of the page's candidate
+names. The content script rates each candidate by the DOM: heading level
+(h1 beats h2 beats h3), candidates above the player beat those below, the
+closer a candidate sits to the video the higher it is rated. A label tied
+directly to the `<video>` element (caption, `aria-label`, a heading in the
+video's own container above the player, or a link to the video's own file)
+is rated extra high — a heading *below* the video is content that follows
+the player, not a name for it, and gets no such bonus. The popup then adds
+bonuses for names that resemble the source file name or the tab title, and
+keeps the winner. Matching a meaningful source file name is the strongest
+signal of all (many pages use opaque file names like UUIDs, in which case
+the DOM weights decide on their own).
+
+The file name comes from that title, then the source file name, then the tab
 title, then hostname + timestamp. Names are sanitized to be safe on Windows:
 forbidden characters (`\ / : * ? " < > |`) are replaced, trailing dots and
 spaces are stripped, and reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
