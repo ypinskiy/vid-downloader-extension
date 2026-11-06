@@ -134,6 +134,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 		return;
 	}
 
+	if (msg.type === 'videoThumbnailReady' && sender.tab) {
+		// Relay a finished thumbnail from the content script to the open
+		// popup (if any). Tag it with the sender's frame id: video ids are
+		// per-frame and can repeat across frames, so the popup needs both
+		// to match the row. Failing means no popup is open — the content
+		// script already stored the thumbnail, so the next open gets it.
+		chrome.runtime.sendMessage({
+			type: 'videoThumbnailReady',
+			frameId: (typeof sender.frameId === 'number') ? sender.frameId : 0,
+			id: msg.id,
+			thumbnail: msg.thumbnail,
+		}).catch(() => { });
+		return;
+	}
+
 	if (msg.type === 'downloadDirect') {
 		const wanted = String(msg.filename || '').split(/[\\/]/).pop() || '';
 
@@ -221,6 +236,33 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 					return;
 				}
 				sendResponse(await fetchThumbnailPrefix(url, msg.maxBytes, msg.tailBytes));
+			} catch (e) {
+				sendResponse({ ok: false, error: errMsg(e) });
+			}
+		})();
+		return true; // async response
+	}
+
+	if (msg.type === 'videoSize') {
+		// Report the total size of a directly linked video without
+		// downloading it. The page context cannot read the size headers
+		// cross-origin (Content-Length / Content-Range are not
+		// CORS-safelisted), but an extension-context fetch can.
+		(async () => {
+			try {
+				const url = String(msg.url || '');
+				if (!/^https?:/i.test(url)) {
+					sendResponse({ ok: false, error: 'Only http(s) URLs are supported.' });
+					return;
+				}
+				if (!(await hasHostPermission())) {
+					sendResponse({ ok: false, error: 'no-host-permission' });
+					return;
+				}
+				const size = await probeFileSize(url);
+				sendResponse(size
+					? { ok: true, size }
+					: { ok: false, error: 'The server did not report a file size.' });
 			} catch (e) {
 				sendResponse({ ok: false, error: errMsg(e) });
 			}
@@ -368,6 +410,40 @@ function totalFileSize(headers) {
 	}
 	const cl = headers.get('content-length');
 	if (cl && /^\d+$/.test(cl)) return Number(cl);
+	return null;
+}
+
+/** Total size of `url` without downloading the file, or null when the
+    server does not say. HEAD is cheapest (no body at all); then a
+    single-byte range GET, because some servers reject HEAD (405/403) and
+    only report the total on a partial reply (Content-Range). A chunked
+    stream with neither header has no discoverable size. */
+async function probeFileSize(url) {
+	const attempt = (init) =>
+		fetch(url, { ...init, credentials: 'include', cache: 'no-store' });
+
+	// 1) HEAD.
+	try {
+		const res = await attempt({ method: 'HEAD' });
+		if (res.ok) {
+			const size = totalFileSize(res.headers);
+			if (size) return size;
+			// ok but no size header (chunked stream): the range probe
+			// below may still reveal the total.
+		}
+	} catch { /* unreachable or blocked: last try is the range probe */ }
+
+	// 2) Single-byte range GET. The total usually arrives in
+	//    Content-Range ("bytes 0-0/12345"); if the server ignores the
+	//    range, Content-Length is the whole file. Abort the body as soon
+	//    as the headers are read — no bytes are transferred.
+	try {
+		const res = await attempt({ headers: { Range: 'bytes=0-0' } });
+		if (res.ok) {
+			if (res.body) res.body.cancel().catch(() => { });
+			return totalFileSize(res.headers);
+		}
+	} catch { /* blocked or unreachable */ }
 	return null;
 }
 

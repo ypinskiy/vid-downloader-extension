@@ -189,12 +189,17 @@ function renderList(videos) {
 		if (!video.thumbnail) {
 			maybeFetchThumbnail(video, row.querySelector('.thumb'));
 		}
+		if (!video.size && video.kind === 'url' && /^https?:/i.test(video.src || '')) {
+			maybeFetchSize(video, row.querySelector('.badges'));
+		}
 	}
 }
 
 function makeRow(video) {
 	const li = document.createElement('li');
 	li.className = 'row';
+	li.dataset.frameId = video.frameId; // for applyPushedThumbnail() row matching
+	li.dataset.vidId = video.id;
 
 	const thumb = document.createElement('div');
 	thumb.className = 'thumb';
@@ -210,8 +215,8 @@ function makeRow(video) {
 		thumb.appendChild(img);
 	} else {
 		thumb.textContent = '🎬';
-		log(`no thumbnail from page yet for "${video.title}"` +
-			` (cross-origin without CORS and no poster attribute — will try the background fetch)`);
+		log(`no thumbnail yet for "${video.title}" — will be swapped in async` +
+			` (byte-prefix fetch for URL videos, content-script push for blob:/MSE)`);
 	}
 
 
@@ -221,26 +226,59 @@ function makeRow(video) {
 	const title = document.createElement('div');
 	title.className = 'title';
 	title.textContent = video.title;
+	title.title = video.title; // hover caption with the full title when it's clipped
 
-	const filename = buildFilename(video);
+	const filename = displayFilename(video);
 	const badges = document.createElement('div');
 	badges.className = 'badges';
+	// Only badge the filename when it differs from the title above — otherwise
+	// it just repeats the title. A different name (e.g. a direct file URL that
+	// will need renaming after the download) is worth showing on its own.
+	const showFilenameBadge = !filenameIsTitle(filename, video.title);
+	if (!showFilenameBadge) {
+		log(`filename badge hidden: "${filename}" repeats the title`);
+	}
 	badges.append(
 		badge(kindLabel(video.kind)),
 		...(video.duration ? [badge(formatDuration(video.duration))] : []),
-		...(video.size ? [badge(formatBytes(video.size))] : []),
-		badge(filename, 'filename')
+		...(video.size ? [badge(formatBytes(video.size), 'size')] : []),
+		...(showFilenameBadge ? [badge(filename, 'filename')] : [])
 	);
 
 	meta.append(title, badges);
 
 	const btn = document.createElement('button');
 	btn.className = 'download';
-	btn.textContent = 'Download';
+	applyStatusToButton(btn, video.status);
 	btn.addEventListener('click', () => handleDownload(btn, video));
 
 	li.append(thumb, meta, btn);
 	return li;
+}
+
+/** Set the download button from the video's stored status. The status
+    lives in the content script's in-memory state, so a download that is
+    still running (or finished / failed) while the popup was closed is
+    still shown correctly on the next open. */
+function applyStatusToButton(btn, status) {
+	const st = status || { state: 'idle' };
+	btn.classList.remove('done', 'error');
+	btn.disabled = false;
+	btn.title = '';
+	btn.textContent = 'Download';
+	if (st.state === 'downloading') {
+		btn.textContent = 'Working…';
+		btn.disabled = true;
+	} else if (st.state === 'done') {
+		btn.textContent = '✓ Saved';
+		btn.disabled = true;
+		btn.classList.add('done');
+		btn.title = st.filename || '';
+	} else if (st.state === 'error') {
+		btn.textContent = 'Retry';
+		btn.classList.add('error');
+		btn.title = st.error || '';
+	}
 }
 
 function badge(text, cls = '') {
@@ -249,6 +287,33 @@ function badge(text, cls = '') {
 	b.textContent = text;
 	b.title = text;
 	return b;
+}
+
+/** True when `filename` is just `title` with a file extension tacked on —
+    i.e. it adds nothing beyond the title already shown above, so the
+    filename badge would only repeat it. Compared case-, punctuation- and
+    extension-insensitively. Returns false when there is no usable title,
+    so the filename badge still shows as the only name. */
+function filenameIsTitle(filename, title) {
+	const norm = (s) => String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+	const t = norm(title);
+	if (!t) return false;
+	return norm(String(filename || '').replace(/\.[a-z0-9]{2,5}$/i, '')) === t;
+}
+
+/** The name to surface in the filename badge. For a directly linked file
+    this is the file's own name — the last path segment of its URL (e.g.
+    "18cc6223-….mp4") — because that is what the file actually is and what it
+    lands in Downloads as, and it is typically a name that will need renaming.
+    buildFilename() would collapse to the display title here and hide the real
+    name, so the file's own name is preferred. Streams (and direct files whose
+    URL has no usable name) fall back to buildFilename()'s rules. */
+function displayFilename(video) {
+	if (video.kind === 'url') {
+		const src = baseNameFromUrl(video.src);
+		if (src) return src;
+	}
+	return buildFilename(video);
 }
 
 function showEmpty(text) {
@@ -361,12 +426,14 @@ function buildFilename(video) {
 
 
 /* ---------------- late thumbnails ----------------
-   Cross-origin videos without CORS taint the page's canvas, so the content
-   script can't read a frame (toDataURL throws). Instead the background
-   fetches a small byte prefix in the extension context (bypasses CORS with
-   the optional host permission) and we decode the first frame here — a blob
-   from our own origin never taints the canvas. The placeholder is swapped
-   for the frame as soon as it is ready. */
+   This is the placeholder-swap path for URL videos: the list arrives
+   without a thumbnail, the row shows the placeholder, and this fetch runs
+   async — cross-origin videos without CORS would taint the page's canvas,
+   so the background fetches a small byte prefix in the extension context
+   (bypasses CORS with the optional host permission) and we decode the
+   first frame here — a blob from our own origin never taints the canvas.
+   blob:/MSE videos instead get their frame pushed in by the content
+   script (see the videoThumbnailReady listener). */
 
 const thumbRetries = new Map(); // video.id -> { url, thumb }
 
@@ -420,6 +487,26 @@ function setThumbImage(thumb, dataUrl) {
 	img.referrerPolicy = 'no-referrer';
 	img.addEventListener('error', () => { thumb.textContent = '🎬'; });
 	thumb.appendChild(img);
+}
+
+/* Thumbnails that become ready in the content script (blob:/MSE videos
+   whose first frame only arrived after the list was taken) are pushed
+   through the background — swap them into a row still showing the
+   placeholder. A row that already has a real thumbnail (the byte-prefix
+   path got there first) keeps it. */
+chrome.runtime.onMessage.addListener((msg) => {
+	if (!msg || msg.type !== 'videoThumbnailReady') return;
+	if (msg.frameId == null || !msg.id || !msg.thumbnail) return;
+	applyPushedThumbnail(msg.frameId, msg.id, msg.thumbnail);
+});
+
+function applyPushedThumbnail(frameId, id, dataUrl) {
+	const row = document.querySelector(`.row[data-frameid="${frameId}"][data-vidid="${id}"]`);
+	if (!row) return;
+	const thumb = row.querySelector('.thumb');
+	if (!thumb || thumb.querySelector('img')) return; // a real thumbnail is already in
+	setThumbImage(thumb, dataUrl);
+	log(`pushed thumbnail swapped in for frame ${frameId} video ${id}`);
 }
 
 const isBytes = (x) => x !== null && typeof x === 'object' &&
@@ -550,12 +637,70 @@ function drawFirstFrame(data, mime) {
 }
 
 /* If the host permission gets granted while the popup is open (e.g. the
-   user allowed it on a Download click), retry the pending thumbnails. */
+   user allowed it on a Download click), retry the pending thumbnails and
+   file-size probes. */
 chrome.permissions.onAdded.addListener(() => {
 	for (const [id, job] of [...thumbRetries]) {
 		fetchThumbnail(id, job.url, job.thumb);
 	}
+	for (const [id, job] of [...sizeRetries]) {
+		fetchSize(id, job.url, job.badges);
+	}
 });
+
+/* ---------------- late file sizes ----------------
+   Directly linked videos only report their size in response headers, which
+   the page context cannot read cross-origin. The background probes with a
+   HEAD / single-byte range (same optional host permission as the
+   thumbnails); the size badge appears as soon as the answer arrives, and
+   stays absent when the server does not say. */
+
+const sizeRetries = new Map(); // video.id -> { url, badges }
+
+function maybeFetchSize(video, badges) {
+	if (!badges) return;
+	sizeRetries.set(video.id, { url: video.src, badges });
+	fetchSize(video.id, video.src, badges);
+}
+
+async function requestSize(url) {
+	const send = () => chrome.runtime.sendMessage({ type: 'videoSize', url });
+	let resp;
+	try {
+		resp = await send();
+	} catch (e) {
+		logErr(`size request failed: ${(e && e.message) || e}`);
+		return null;
+	}
+	if (resp && resp.error === 'no-host-permission') {
+		// One-time prompt (the browser remembers the decision). The popup
+		// holds the user gesture that opened it.
+		const granted = await ensureHostPermission();
+		if (granted) {
+			try { resp = await send(); } catch { resp = null; }
+		}
+	}
+	return resp;
+}
+
+async function fetchSize(id, url, badges) {
+	const resp = await requestSize(url);
+	if (!resp || !resp.ok) {
+		log(`size unknown for "${id}": ${(resp && resp.error) || 'no response from background'}`);
+		return; // stays in sizeRetries in case the permission is granted later
+	}
+	if (!badges.isConnected) return; // popup closed / row re-rendered
+	sizeRetries.delete(id);
+	addSizeBadge(badges, resp.size);
+	log(`size ${formatBytes(resp.size)} for "${id}"`);
+}
+
+function addSizeBadge(badges, size) {
+	if (badges.querySelector('.badge.size')) return; // a duplicate probe already answered
+	const b = badge(formatBytes(size), 'size');
+	// Keep the badge order: kind, duration, size, filename.
+	badges.insertBefore(b, badges.querySelector('.badge.filename') || null);
+}
 
 /* ---------------- downloading ---------------- */
 
@@ -564,25 +709,32 @@ const HOST_ORIGINS = ['http://*/*', 'https://*/*'];
 /** The background-fetch path (name-guaranteed) needs the optional host
     permission. chrome.permissions.request only works from a user gesture,
     so ask here — inside the Download click handler — before the download
-    starts. One-time: Chrome remembers the user's decision. */
+    starts. One-time: Chrome remembers the user's decision. Concurrent asks
+    (thumbnails + size probes fire together on popup open) are coalesced
+    into a single prompt. */
+let hostPermRequest = null;
 async function ensureHostPermission() {
-	try {
-		if (await chrome.permissions.contains({ origins: HOST_ORIGINS })) return true;
-		const granted = !!(await chrome.permissions.request({ origins: HOST_ORIGINS }));
-		log(granted ? 'host permission granted' : 'host permission declined');
-		return granted;
-	} catch (e) {
-		log('host permission request failed:', (e && e.message) || e);
-		return false;
-	}
+	if (hostPermRequest) return hostPermRequest;
+	hostPermRequest = (async () => {
+		try {
+			if (await chrome.permissions.contains({ origins: HOST_ORIGINS })) return true;
+			const granted = !!(await chrome.permissions.request({ origins: HOST_ORIGINS }));
+			log(granted ? 'host permission granted' : 'host permission declined');
+			return granted;
+		} catch (e) {
+			log('host permission request failed:', (e && e.message) || e);
+			return false;
+		} finally {
+			hostPermRequest = null;
+		}
+	})();
+	return hostPermRequest;
 }
 
 async function handleDownload(btn, video) {
 	const filename = buildFilename(video);
 	log(`download requested: frameId=${video.frameId} id=${video.id} kind=${video.kind}`);
-	btn.disabled = true;
-	btn.classList.remove('done', 'error');
-	btn.textContent = 'Working…';
+	applyStatusToButton(btn, { state: 'downloading', filename });
 
 	try {
 		// Only direct http(s) files can reach the background-fetch step, which
@@ -599,16 +751,10 @@ async function handleDownload(btn, video) {
 		);
 		log('download response:', resp);
 		if (!resp || !resp.ok) throw new Error((resp && resp.error) || 'Download failed');
-		btn.classList.add('done');
-		btn.textContent = '✓ Saved';
-		btn.title = filename;
+		applyStatusToButton(btn, { state: 'done', filename });
 	} catch (err) {
 		logErr('download failed:', err.message || err);
-		btn.classList.add('error');
-		btn.textContent = 'Retry';
-		btn.title = String(err.message || err);
-	} finally {
-		btn.disabled = false;
+		applyStatusToButton(btn, { state: 'error', error: (err && err.message) || String(err) });
 	}
 }
 

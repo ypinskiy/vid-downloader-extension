@@ -61,7 +61,10 @@ spaces are stripped, and reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
 - `webNavigation` — keep the icon badge accurate when frames navigate.
 - `alarms` — keep the service worker alive while a download is in flight.
 - **Optional:** access to `http(s)://*/*` — used for the background-fetch
-  path (step 3 above) and for generating thumbnails of cross-origin videos
-  (the page's canvas is tainted for them). Requested once — when the popup
-  opens a page with such a video, or on a Download click. Declining it just
-  means those videos show the 🎬 placeholder and downloads fall back to step 4.
+  path (step 3 above), for generating thumbnails of cross-origin videos
+  (the page's canvas is tainted for them), and for reporting the file size
+  of directly linked videos (the size headers are not readable
+  cross-origin from the page). Requested once — when the popup opens a
+  page with such a video, or on a Download click. Declining it just means
+  those videos show the 🎬 placeholder, no size badge, and downloads fall
+  back to step 4.

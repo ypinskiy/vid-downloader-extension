@@ -29,30 +29,118 @@
 		rec.bytes += d.data.byteLength;
 	});
 
-	/* ---------- stable video identity ----------
-	   The popup lists videos and downloads them later; the DOM may change in
-	   between, so videos must not be addressed by DOM index. Each <video>
-	   gets an ID on first sighting (WeakMap: element -> id) plus an index
-	   for lookups (id -> element); entries for removed elements are dropped
-	   on the next listing. */
+	/* ---------- video state (kept fresh here, rendered by the popup) ----------
+	   The list is built at page load and whenever the video set changes, so
+	   the popup only has to render. Each <video> gets a stable ID on first
+	   sighting (WeakMap: element -> id); entries for removed elements are
+	   dropped on the next refresh. Every entry also carries the download
+	   status, so a download that outlives the popup (the user closed it)
+	   still shows as "Working…" / "✓ Saved" / "Retry" on the next open. */
 	let vidSeq = 0;
-	const idByVideo = new WeakMap();
-	const videoById = new Map();
+	const idByVideo = new WeakMap(); // video element -> id
+	const videoState = new Map();    // id -> entry
 
-	function stableVideoId(video) {
-		let id = idByVideo.get(video);
-		if (!id) {
-			id = `v${++vidSeq}`;
-			idByVideo.set(video, id);
-			videoById.set(id, video);
+	const idleStatus = () => ({
+		state: 'idle', filename: null, error: null, source: null, truncated: false,
+	});
+
+	function entryFor(video) {
+		const existingId = idByVideo.get(video);
+		if (existingId && videoState.has(existingId)) {
+			const entry = videoState.get(existingId);
+			if (entry.el === video) return entry;
 		}
-		return id;
+		const id = `v${++vidSeq}`;
+		idByVideo.set(video, id);
+		const entry = {
+			id,
+			el: video,
+			src: null,
+			kind: 'unknown',
+			mime: null,
+			size: null,
+			duration: null,
+			title: 'video',
+			titleFromPage: false,
+			titleCandidates: [],
+			thumbnail: null,
+			thumbAnnounced: false,
+			thumbWait: null, // cancel handle of a pending "wait for a first frame"
+			status: idleStatus(),
+		};
+		videoState.set(id, entry);
+		return entry;
 	}
 
-	function pruneVideoRegistry() {
-		for (const [id, el] of videoById) {
-			if (!document.contains(el)) videoById.delete(id);
+	/** Rebuild/refresh every entry from the live DOM. Called at page load,
+	    when the video set changes, and before every list response. */
+	function refreshVideoState() {
+		let index = 0;
+		const seen = new Set();
+		for (const video of document.querySelectorAll('video')) {
+			index++;
+			const entry = entryFor(video);
+			seen.add(entry.id);
+
+			const src = resolveSrc(video);
+			const kind = classify(src);
+			let size = null;
+			let mime = null;
+			if (kind === 'blob') {
+				const rec = mseStore.get(src);
+				if (rec) { size = rec.bytes || null; mime = rec.mimeType; }
+			}
+			const cands = collectTitleCandidates(video);
+			const poster = (video.getAttribute('data-poster') || '').trim() || video.poster || null;
+
+			if (entry.src !== src) {
+				// New file: the old thumbnail and any pending capture belong to it.
+				cancelThumbWait(entry);
+				entry.thumbnail = poster;
+				entry.thumbAnnounced = false;
+			} else if (poster) {
+				entry.thumbnail = poster;
+			}
+
+			entry.src = src;
+			entry.kind = kind;
+			entry.mime = mime;
+			entry.size = size;
+			entry.duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : null;
+			entry.title = cands.length ? cands[0].text : `Video ${index}`;
+			entry.titleFromPage = cands.length > 0;
+			entry.titleCandidates = cands;
+
+			startThumbnailCapture(entry);
 		}
+		for (const id of [...videoState.keys()]) {
+			if (!seen.has(id)) {
+				cancelThumbWait(videoState.get(id));
+				videoState.delete(id);
+			}
+		}
+	}
+
+	/** Plain (serializable) snapshot of the current state — what
+	    `listVideos` sends to the popup. */
+	function snapshotList() {
+		const out = [];
+		for (const entry of videoState.values()) {
+			out.push({
+				id: entry.id,
+				title: entry.title,
+				titleFromPage: entry.titleFromPage,
+				titleCandidates: entry.titleCandidates,
+				src: entry.src,
+				kind: entry.kind,
+				mime: entry.mime,
+				size: entry.size,
+				duration: entry.duration,
+				thumbnail: entry.thumbnail,
+				status: { ...entry.status },
+			});
+		}
+		return out;
 	}
 
 	/* ---------- video enumeration ---------- */
@@ -255,33 +343,20 @@
 	}
 
 
-	/* ---------- thumbnail ----------
-	   1. Use the video's data-poster attribute if present (page-provided
-		  thumbnail — no need to generate one from the video itself).
-	   2. Wait briefly for a drawable frame (never force-load MSE blobs).
-	   3. Draw the frame to a canvas -> data URL.
-		  (Throws for cross-origin media served without CORS: "tainted canvas")
-	   4. Fall back to the <video poster> URL (the popup renders it as a plain <img>).
-	   5. Otherwise null -> popup shows the placeholder. */
+	/* ---------- thumbnail (non-blocking) ----------
+	   Nothing here blocks the list response:
+	     - a page-provided poster (data-poster / poster attribute) is used
+	       as-is — the popup renders it as a plain <img>;
+	     - a video that already has a drawable frame is drawn to a canvas
+	       right away (works for same-origin and blob:/MSE media);
+	     - blob:/MSE videos that have no frame yet get a one-shot wait for
+	       their first frame — blob: URLs are only readable in this page, so
+	       nobody else can fetch them. The finished frame is pushed to the
+	       open popup through the background;
+	     - everything else stays a placeholder: the popup swaps in a
+	       byte-prefix frame (fetched in the background) when it arrives. */
 
-	const THUMB_TIMEOUT_MS = 2000;
-
-	function waitForFrame(video, timeoutMs) {
-		if (video.readyState >= 2) return Promise.resolve(); // HAVE_CURRENT_DATA
-		return new Promise((resolve) => {
-			let settled = false;
-			const events = ['loadeddata', 'canplay', 'error', 'abort'];
-			const done = () => {
-				if (settled) return;
-				settled = true;
-				clearTimeout(timer);
-				events.forEach((ev) => video.removeEventListener(ev, done));
-				resolve();
-			};
-			const timer = setTimeout(done, timeoutMs);
-			events.forEach((ev) => video.addEventListener(ev, done));
-		});
-	}
+	const THUMB_WAIT_MS = 5 * 60 * 1000; // give up waiting for a first frame after 5 minutes
 
 	function tryDrawFrame(video) {
 		try {
@@ -301,173 +376,77 @@
 		}
 	}
 
-	async function captureThumbnail(video) {
-		// Page-provided thumbnail (e.g. <video data-poster="...">): use it as-is,
-		// without generating one from the video itself.
-		const dataPoster = (video.getAttribute('data-poster') || '').trim();
-		if (dataPoster) return dataPoster;
-
-		const src = resolveSrc(video);
-		// Nudge a not-yet-loading plain http(s) video to fetch its first frame.
-		// Never call load() on blob:/MSE videos — it resets the page's player.
-		if (
-			video.readyState === 0 &&
-			video.networkState === HTMLMediaElement.NETWORK_EMPTY &&
-			/^https?:/i.test(src)
-		) {
-			try { video.load(); } catch { }
+	function drawEntryThumbnail(entry) {
+		const video = entry.el;
+		if (!document.contains(video) || video.readyState < 2) return; // HAVE_CURRENT_DATA
+		const dataUrl = tryDrawFrame(video);
+		if (dataUrl && !entry.thumbnail) {
+			entry.thumbnail = dataUrl;
+			announceThumbnail(entry);
 		}
-		await waitForFrame(video, THUMB_TIMEOUT_MS);
-
-		const direct = tryDrawFrame(video);
-		if (direct) return direct;
-		if (video.poster) return video.poster;
-
-		// Cross-origin media taints the canvas (toDataURL threw above).
-		// Fetching the bytes in the page context keeps the best Referer /
-		// cookie fidelity, and decoding them from a blob created here never
-		// taints — the blob belongs to this page.
-		if (/^https?:/i.test(src)) {
-			try {
-				const prefix = await fetchPrefix(src, THUMB_FETCH_BYTES);
-				if (prefix) {
-					const dataUrl = await drawFrameFromBytes(prefix.data, prefix.mime);
-					if (dataUrl) return dataUrl;
-				}
-			} catch (e) {
-				console.warn('[video-dl content] prefix thumbnail failed:', (e && e.message) || e);
-			}
-		}
-		return null;
 	}
 
-	/* ---------- thumbnail from a byte prefix (tainted-canvas fallback) ---------- */
-
-	const THUMB_FETCH_BYTES = 8 * 1024 ** 2; // 8 MiB is plenty for faststart files
-
-	async function fetchPrefix(url, maxBytes) {
-		let res;
-		try {
-			res = await fetch(url, {
-				headers: { Range: `bytes=0-${maxBytes - 1}` },
-				credentials: 'include',
-				cache: 'no-store',
-			});
-			if (!res.ok) res = await fetch(url, { credentials: 'include', cache: 'no-store' });
-		} catch {
-			res = await fetch(url, { cache: 'no-store' });
-		}
-		if (!res.ok || !res.body) return null;
-
-		const chunks = [];
-		let received = 0;
-		const reader = res.body.getReader();
-		while (received < maxBytes) {
-			const { value, done } = await reader.read();
-			if (done) break;
-			if (!value || !value.byteLength) continue;
-			// A single read can burst beyond the budget (CDNs dump big
-			// buffers at once); keep only what still fits.
-			const take = Math.min(value.byteLength, maxBytes - received);
-			chunks.push(value.subarray(0, take));
-			received += take;
-		}
-		reader.cancel().catch(() => { });
-		if (!received) return null;
-
-		const data = new Uint8Array(received);
-		let off = 0;
-		for (const c of chunks) { data.set(c, off); off += c.byteLength; }
-		const mime = (res.headers.get('content-type') || '').split(';')[0].trim() || null;
-		return { data, mime };
+	/** Push a finished thumbnail to the open popup (via the background,
+	    which tags it with our frame id so the popup can match the row).
+	    The thumbnail is already stored in the entry, so the next popup
+	    open gets it from the list even if no popup was open just now. */
+	function announceThumbnail(entry) {
+		if (entry.thumbAnnounced) return;
+		entry.thumbAnnounced = true;
+		chrome.runtime.sendMessage({
+			type: 'videoThumbnailReady',
+			id: entry.id,
+			thumbnail: entry.thumbnail,
+		}).catch(() => { });
 	}
 
-	/** Draw the first frame of a same-origin (page-created) blob video to a
-	    canvas. Resolves a JPEG data URL, or null when no frame could be
-	    decoded (unsupported codec, index at the end of the file, ...). */
-	function drawFrameFromBytes(data, mime) {
-		return new Promise((resolve) => {
-			let objectUrl;
-			try {
-				objectUrl = URL.createObjectURL(new Blob([data], { type: mime || 'video/mp4' }));
-			} catch {
-				resolve(null);
-				return;
+	/** Wait (event-driven, with a timeout) until the video has its first
+	    frame, then draw it. `entry.thumbWait` holds the settle function so
+	    a refresh can drop the wait when the source changes or the element
+	    goes away — calling it gives up without drawing. */
+	function startThumbWait(entry) {
+		const video = entry.el;
+		let settled = false;
+		let timer = 0;
+		const onEvent = () => settle(true);
+		const settle = (draw) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			for (const ev of ['loadeddata', 'canplay', 'error', 'abort']) {
+				video.removeEventListener(ev, onEvent);
 			}
-			const v = document.createElement('video');
-			v.muted = true;
-			v.playsInline = true;
-			v.preload = 'auto';
-			v.style.display = 'none';
-			v.src = objectUrl;
-
-			let settled = false;
-			const finish = (dataUrl) => {
-				if (settled) return;
-				settled = true;
-				clearTimeout(timer);
-				try { v.pause(); } catch { }
-				URL.revokeObjectURL(objectUrl);
-				if (v.parentNode) v.parentNode.removeChild(v);
-				resolve(dataUrl);
-			};
-			const timer = setTimeout(() => finish(null), 8000);
-
-			const tryDraw = () => {
-				if (v.readyState < 2) return; // HAVE_CURRENT_DATA
-				try {
-					const w = v.videoWidth || 320;
-					const h = v.videoHeight || 180;
-					const scale = Math.min(1, 160 / w);
-					const c = document.createElement('canvas');
-					c.width = Math.max(2, Math.round(w * scale));
-					c.height = Math.max(2, Math.round(h * scale));
-					c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
-					finish(c.toDataURL('image/jpeg', 0.72));
-				} catch (e) {
-					console.warn('[video-dl content] prefix decode failed:', (e && e.name) + ':', (e && e.message));
-					finish(null);
-				}
-			};
-
-			v.addEventListener('loadeddata', tryDraw);
-			v.addEventListener('canplay', tryDraw);
-			v.addEventListener('error', () => finish(null));
-			document.body.appendChild(v);
-			v.load();
-			const p = v.play(); // muted nudge to force the first frame to decode
-			if (p && p.catch) p.catch(() => { });
-		});
+			if (entry.thumbWait === settle) entry.thumbWait = null;
+			if (draw) drawEntryThumbnail(entry);
+		};
+		entry.thumbWait = settle;
+		timer = setTimeout(() => settle(false), THUMB_WAIT_MS);
+		for (const ev of ['loadeddata', 'canplay', 'error', 'abort']) {
+			video.addEventListener(ev, onEvent);
+		}
 	}
 
+	function cancelThumbWait(entry) {
+		if (entry.thumbWait) {
+			try { entry.thumbWait(); } catch { }
+			entry.thumbWait = null;
+		}
+	}
 
-	async function buildVideoList() {
-		pruneVideoRegistry();
-		const videos = Array.from(document.querySelectorAll('video'));
-		return Promise.all(videos.map(async (video, index) => {
-			const src = resolveSrc(video);
-			const kind = classify(src);
-			let size = null;
-			let mime = null;
-			if (kind === 'blob') {
-				const rec = mseStore.get(src);
-				if (rec) { size = rec.bytes || null; mime = rec.mimeType; }
-			}
-			const cands = collectTitleCandidates(video);
-			return {
-				id: stableVideoId(video),
-				title: cands.length ? cands[0].text : `Video ${index + 1}`,
-				titleFromPage: cands.length > 0,
-				titleCandidates: cands,
-				src,
-				kind,
-				mime,
-				size,
-				duration: Number.isFinite(video.duration) && video.duration > 0 ? video.duration : null,
-				thumbnail: await captureThumbnail(video),
-			};
-
-		}));
+	/** Kick off a non-blocking thumbnail for an entry that has none yet.
+	    Safe to call repeatedly (refresh runs often). */
+	function startThumbnailCapture(entry) {
+		if (entry.thumbnail) return;
+		const video = entry.el;
+		if (video.readyState >= 2) {
+			drawEntryThumbnail(entry);
+			if (entry.thumbnail) { cancelThumbWait(entry); return; }
+			if (!entry.src.startsWith('blob:')) return; // tainted canvas: the popup's byte-prefix path covers it
+		} else if (!entry.src.startsWith('blob:')) {
+			return; // not loaded yet and not a blob: the popup's byte-prefix path covers it
+		}
+		if (entry.thumbWait) return;
+		startThumbWait(entry);
 	}
 
 
@@ -478,6 +457,7 @@
 		if (notifyTimer) return;
 		notifyTimer = setTimeout(() => {
 			notifyTimer = 0;
+			refreshVideoState(); // keep the in-memory list in step with the DOM
 			const count = document.querySelectorAll('video').length;
 			chrome.runtime.sendMessage({ type: 'videosChanged', count }).catch(() => { });
 		}, 250);
@@ -485,7 +465,12 @@
 
 	const observer = new MutationObserver((mutations) => {
 		for (const m of mutations) {
-			if (m.type === 'attributes') { notifyChange(); return; }
+			if (m.type === 'attributes') {
+				// Only a <video>'s own src change matters here (the observer
+				// sees every src= mutation on the page, incl. <script>).
+				if (m.target && m.target.matches && m.target.matches('video')) notifyChange();
+				return;
+			}
 			const touched = (nodes) => Array.from(nodes).some(
 				(n) => n.nodeType === 1 && (n.matches && n.matches('video')) || (n.querySelector && n.querySelector('video'))
 			);
@@ -571,9 +556,37 @@
 			}));
 	}
 
+	/** Update the download status in the state, then do the transfer.
+	    The status outlives the popup: a download that is still running
+	    (or finished / failed) while the popup was closed is shown correctly
+	    on the next open. */
 	async function downloadVideo(id, opts) {
-		const video = videoById.get(id);
-		if (!video) throw new Error('That video element is no longer on the page.');
+		const entry = videoState.get(id);
+		if (!entry) throw new Error('That video element is no longer on the page.');
+		if (entry.status.state === 'downloading') {
+			throw new Error('A download for this video is already running.');
+		}
+
+		entry.status = {
+			state: 'downloading',
+			filename: (opts && opts.filename) || 'video',
+			error: null, source: null, truncated: false,
+		};
+		try {
+			const extra = await performDownload(entry, opts);
+			entry.status.state = 'done';
+			entry.status.source = (extra && extra.source) || null;
+			entry.status.truncated = !!(extra && extra.truncated);
+			return extra;
+		} catch (e) {
+			entry.status.state = 'error';
+			entry.status.error = (e && e.message) || String(e);
+			throw e;
+		}
+	}
+
+	async function performDownload(entry, opts) {
+		const video = entry.el;
 
 		const src = resolveSrc(video);
 		if (!src) throw new Error('This video has no source yet. If it is streaming, play it briefly and try again.');
@@ -633,10 +646,12 @@
 		if (!msg || typeof msg.type !== 'string') return;
 
 		if (msg.type === 'listVideos') {
-			buildVideoList()
-				.then((videos) => sendResponse({ ok: true, videos }))
-				.catch((e) => sendResponse({ ok: false, error: e.message || String(e) }));
-			return true; // async response
+			// The list is kept fresh in the state (page load + mutations), so
+			// this is a cheap refresh + snapshot — no thumbnail waits, no
+			// network. The popup only has to render.
+			refreshVideoState();
+			sendResponse({ ok: true, videos: snapshotList() });
+			return;
 		}
 
 
@@ -648,5 +663,6 @@
 		}
 	});
 
+	refreshVideoState(); // build the list now, at page load — not when the popup opens
 	notifyChange();
 })();
