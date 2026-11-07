@@ -17,21 +17,24 @@ The extension tries each strategy in order and uses the first one that works:
 
 1. **MediaSource capture** — for MSE/HLS/DASH players, segments recorded from
    `SourceBuffer.appendBuffer` are reassembled into a file (name guaranteed).
-2. **In-page fetch** — the video is fetched from the page's own context, which
+2. **Direct browser download** — for directly linked files: the browser
+   downloads the URL itself, so the download starts immediately and the bytes
+   stream straight to disk (no in-memory buffering). The background waits for
+   the final state — an interrupted download falls through to the next
+   strategy — and enforces the chosen filename best-effort once the name is
+   final (a server `Content-Disposition` can win while the transfer is in
+   flight).
+3. **In-page fetch** — the video is fetched from the page's own context, which
    keeps the page's cookies and the best `Referer` fidelity. The bytes are
    streamed to the service worker and saved via an object URL, so the chosen
    filename always wins (name guaranteed).
-3. **Background fetch** — if the in-page fetch is blocked (cross-origin
+4. **Background fetch** — if the in-page fetch is blocked (cross-origin
    without CORS), the service worker fetches the URL itself in the extension
    context, which bypasses CORS and keeps the profile's cookies. It is saved
    via an object URL, so the filename is guaranteed and a
    `Content-Disposition` header cannot override it. This path needs the
    *optional* host permission: when you click Download on a directly linked
-   video, Chrome asks once (blob:/MSE videos never trigger it). You can
-   decline — the extension then falls back to step 4.
-4. **Direct browser download** — last resort: the browser downloads the URL
-   itself. The filename is only enforced best-effort (the server's
-   `Content-Disposition` can win).
+   video, Chrome asks once (blob:/MSE videos never trigger it).
 
 ## Filenames
 
@@ -61,10 +64,10 @@ spaces are stripped, and reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
 - `webNavigation` — keep the icon badge accurate when frames navigate.
 - `alarms` — keep the service worker alive while a download is in flight.
 - **Optional:** access to `http(s)://*/*` — used for the background-fetch
-  path (step 3 above), for generating thumbnails of cross-origin videos
+  path (step 4 above), for generating thumbnails of cross-origin videos
   (the page's canvas is tainted for them), and for reporting the file size
   of directly linked videos (the size headers are not readable
   cross-origin from the page). Requested once — when the popup opens a
   page with such a video, or on a Download click. Declining it just means
-  those videos show the 🎬 placeholder, no size badge, and downloads fall
-  back to step 4.
+  those videos show the 🎬 placeholder, no size badge, and the last
+  name-guaranteed path (step 4) is unavailable if the other paths fail.

@@ -556,6 +556,21 @@
 			}));
 	}
 
+	/** Fetch `url` in the page context and ship the whole file to the
+	    background in chunks. Used for blob:/data: URLs (only readable
+	    there) and as a fallback for direct http(s) URLs (best Referer
+	    fidelity). */
+	async function fetchAndShip(url, filename) {
+		const blob = await fetchVideo(url);
+		const mime = blob.type || 'application/octet-stream';
+		const buffer = await blob.arrayBuffer();
+		const chunks = [];
+		for (let i = 0; i < buffer.byteLength; i += CHUNK_SIZE) {
+			chunks.push(new Uint8Array(buffer, i, Math.min(CHUNK_SIZE, buffer.byteLength - i)));
+		}
+		await streamDownload(chunks, buffer.byteLength, mime, filename);
+	}
+
 	/** Update the download status in the state, then do the transfer.
 	    The status outlives the popup: a download that is still running
 	    (or finished / failed) while the popup was closed is shown correctly
@@ -600,41 +615,52 @@
 			return { ok: true, source: 'media-source', truncated: rec.truncated };
 		}
 
-		// 2) blob: URL, or http(s) URL fetched from the page context
-		//    (best Referer fidelity, keeps cookies, avoids cross-process
-		//    blob access issues).
-		const fetchable = /^https?:/i.test(src) || src.startsWith('blob:') || src.startsWith('data:');
-		if (fetchable) {
+		// 2) Direct http(s) file: let the browser download the URL itself —
+		//    initiation is instant (the file appears and grows in the
+		//    download UI right away) and the bytes stream straight to disk
+		//    instead of being buffered in memory first. The background
+		//    enforces our filename (best-effort) and reports the final
+		//    state; a failed/interrupted download falls through to the
+		//    slower fallbacks below.
+		if (/^https?:/i.test(src)) {
+			let directErr = null;
 			try {
-				const blob = await fetchVideo(src);
-				const mime = blob.type || 'application/octet-stream';
-				const buffer = await blob.arrayBuffer();
-				const chunks = [];
-				for (let i = 0; i < buffer.byteLength; i += CHUNK_SIZE) {
-					chunks.push(new Uint8Array(buffer, i, Math.min(CHUNK_SIZE, buffer.byteLength - i)));
-				}
-				await streamDownload(chunks, buffer.byteLength, mime, filename);
-				return { ok: true, source: src.startsWith('blob:') ? 'blob' : 'fetch' };
-			} catch (err) {
-				if (/^https?:/i.test(src)) {
-					// 3) Cross-origin fetch blocked (CORS) -> let the background
-					//    fetch the URL in the extension context. Saving via an
-					//    object URL there guarantees our filename.
-					try {
-						const resp = await chrome.runtime.sendMessage({
-							type: 'downloadViaBackground',
-							url: src,
-							filename,
-						});
-						if (resp && resp.ok) return { ok: true, source: 'background' };
-					} catch { /* fall through to the raw download */ }
-
-					// 4) Last resort: let the browser download the URL directly
-					//    (filename only enforced best-effort by the background).
-					return await chrome.runtime.sendMessage({ type: 'downloadDirect', url: src, filename });
-				}
-				throw err;
+				const resp = await chrome.runtime.sendMessage({ type: 'downloadDirect', url: src, filename });
+				if (resp && resp.ok) return { ok: true, source: 'direct' };
+				directErr = (resp && resp.error) || 'Direct download failed';
+			} catch (e) {
+				directErr = (e && e.message) || String(e);
 			}
+
+			// 3) Fallback: fetch from the page context (best Referer
+			//    fidelity, keeps cookies) and ship the bytes to the
+			//    background in chunks.
+			try {
+				await fetchAndShip(src, filename);
+				return { ok: true, source: 'fetch' };
+			} catch {
+				// 4) Cross-origin fetch blocked (CORS) -> let the background
+				//    fetch the URL in the extension context. Saving via an
+				//    object URL there guarantees our filename.
+				try {
+					const resp = await chrome.runtime.sendMessage({
+						type: 'downloadViaBackground',
+						url: src,
+						filename,
+					});
+					if (resp && resp.ok) return { ok: true, source: 'background' };
+					throw new Error((resp && resp.error) || 'Background download failed');
+				} catch (bgErr) {
+					throw new Error(`Direct download failed (${directErr}) and the fallbacks failed too: ${bgErr.message || bgErr}`);
+				}
+			}
+		}
+
+		// 5) blob: (non-MSE) and data: URLs are only readable from the page
+		//    context; ship their bytes to the background in chunks.
+		if (src.startsWith('blob:') || src.startsWith('data:')) {
+			await fetchAndShip(src, filename);
+			return { ok: true, source: src.startsWith('blob:') ? 'blob' : 'fetch' };
 		}
 
 		throw new Error('This video has no source the extension can fetch.');

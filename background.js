@@ -17,6 +17,11 @@ const frameCounts = new Map();
 const isWebUrl = (url) => typeof url === 'string' && /^https?:/i.test(url);
 const errMsg = (e) => (e && e.message) || String(e);
 
+/** How long to wait for a direct (browser-driven) download to settle.
+    Deliberately lenient: on timeout we still report success — the download
+    keeps running in the browser's download UI. */
+const DIRECT_DOWNLOAD_WAIT_MS = 30 * 60 * 1000;
+
 /* ---------------- keep-alive while a transfer is in flight ----------------
    MV3 can terminate a service worker ~30 s after its last event. An open
    chunk-stream port normally keeps it alive, but a long stall (throttled
@@ -152,9 +157,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 	if (msg.type === 'downloadDirect') {
 		const wanted = String(msg.filename || '').split(/[\\/]/).pop() || '';
 
-		// Last-resort path: the browser downloads the URL itself, so the
-		// server's Content-Disposition header can override our filename.
-		// Force the requested name back on (best-effort; some Chromium
+		// Primary path for direct files: the browser downloads the URL
+		// itself, so initiation is instant and the bytes stream straight to
+		// disk. The server's Content-Disposition header can override our
+		// filename, so force the requested name back on once the download
+		// has settled and the name is final (best-effort; some Chromium
 		// browsers such as Edge don't implement downloads.fetch/update).
 		const enforceName = async (id) => {
 			if (!wanted) return;
@@ -174,13 +181,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 			}
 		};
 
+		// "Initiated" is not "saved": wait for the final state so an
+		// interrupted download (blocked server, network drop) surfaces as an
+		// error and the content script can fall back to another path. The
+		// keep-alive covers the whole transfer (see syncKeepalive).
+		beginTransfer();
 		chrome.downloads
 			.download({ url: msg.url, filename: msg.filename, conflictAction: 'uniquify', saveAs: false })
 			.then(async (id) => {
-				await enforceName(id);
+				const state = await waitDownloadState(id, DIRECT_DOWNLOAD_WAIT_MS);
+				if (state === 'interrupted') {
+					const item = (await chrome.downloads.search({ id }).catch(() => [])).find((d) => d.id === id);
+					throw new Error((item && item.error) || 'The download was interrupted (the server may have blocked it)');
+				}
+				if (state === 'canceled') throw new Error('Download was canceled.');
+				if (state === 'complete') await enforceName(id);
 				sendResponse({ ok: true, id });
 			})
-			.catch((e) => sendResponse({ ok: false, error: errMsg(e) }));
+			.catch((e) => sendResponse({ ok: false, error: errMsg(e) }))
+			.finally(endTransfer);
 		return true; // async response
 	}
 
