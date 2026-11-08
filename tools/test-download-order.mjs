@@ -106,7 +106,11 @@ const download = async (env) => {
 	const resp = await download(env);
 	assert.strictEqual(resp.ok, true, 'download should succeed');
 	assert.strictEqual(resp.source, 'direct');
-	assert.deepStrictEqual(env.calls, ['downloadDirect'], 'downloadDirect must be the only attempt');
+	// videoDownloadState announces the start and the end to the popup
+	// (so a popup that did not initiate the download still updates).
+	assert.deepStrictEqual(env.calls,
+		['videoDownloadState', 'downloadDirect', 'videoDownloadState'],
+		'downloadDirect must be the only attempt, bookended by state announcements');
 	console.log('1) direct URL, direct download works  ->  downloadDirect first  OK');
 }
 
@@ -121,7 +125,8 @@ const download = async (env) => {
 	const resp = await download(env);
 	assert.strictEqual(resp.ok, true, 'background fallback should succeed');
 	assert.strictEqual(resp.source, 'background');
-	assert.deepStrictEqual(env.calls, ['downloadDirect', 'downloadViaBackground'],
+	assert.deepStrictEqual(env.calls,
+		['videoDownloadState', 'downloadDirect', 'downloadViaBackground', 'videoDownloadState'],
 		'fallback order must be: direct -> in-page (fetch throws) -> background');
 	console.log('2) direct fails, in-page blocked  ->  background fetch fallback  OK');
 }
@@ -138,7 +143,9 @@ const download = async (env) => {
 	assert.strictEqual(resp.ok, false, 'all attempts failed');
 	assert.match(resp.error, /direct blocked/, 'error should carry the direct-download failure');
 	assert.match(resp.error, /bg blocked/, 'error should carry the last fallback failure');
-	assert.deepStrictEqual(env.calls, ['downloadDirect', 'downloadViaBackground']);
+	assert.deepStrictEqual(env.calls,
+		['videoDownloadState', 'downloadDirect', 'downloadViaBackground', 'videoDownloadState'],
+		'state announcements bookend the attempts, even on failure');
 	console.log('3) all paths fail  ->  error mentions both attempts  OK');
 }
 
@@ -153,7 +160,9 @@ const download = async (env) => {
 	const resp = await download(env);
 	assert.strictEqual(resp.ok, true, 'blob download should succeed');
 	assert.strictEqual(resp.source, 'blob');
-	assert.deepStrictEqual(env.calls, ['downloadStart'], 'blob path ships through the chunk port');
+	assert.deepStrictEqual(env.calls,
+		['videoDownloadState', 'downloadStart', 'videoDownloadState'],
+		'blob path ships through the chunk port, bookended by state announcements');
 	assert(!env.calls.includes('downloadDirect'), 'blob: URLs must never use downloadDirect');
 	console.log('4) blob: URL  ->  chunk path, never downloadDirect  OK');
 }

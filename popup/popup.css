@@ -62,8 +62,11 @@ button {
 	margin: 0;
 	padding: 4px 12px 12px;
 }
+/* flex-wrap lets the 100%-wide progress bar take its own line below the
+   thumbnail / title / button (see .progress). */
 .row {
 	display: flex;
+	flex-wrap: wrap;
 	align-items: center;
 	gap: 10px;
 	padding: 9px 8px;
@@ -147,6 +150,53 @@ button {
 	background: #3a2020;
 	border-color: #7a3b3b;
 	color: #f2a0a0;
+}
+
+/* Progress bar under a row's content. flex-basis: 100% wraps it onto its
+   own line below the thumbnail / title / button; hidden (display: none)
+   rows take no space and no gap, so idle rows keep their height. */
+.progress {
+	flex-basis: 100%;
+	height: 6px;
+	border-radius: 999px;
+	background: #232733;
+	position: relative;
+	overflow: hidden;
+	transition: opacity 0.6s ease 0.5s;
+}
+.progress .fill {
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	left: 0;
+	width: 0%;
+	border-radius: 999px;
+	background: linear-gradient(90deg, #3d6ef0, #6ea8ff);
+	transition: width 0.25s ease-out;
+}
+/* Unknown total (chunked stream): a sliding segment instead of a width. */
+.progress.indeterminate .fill {
+	width: 35%;
+	animation: progress-slide 1.2s ease-in-out infinite;
+}
+@keyframes progress-slide {
+	0% {
+		left: -35%;
+	}
+	100% {
+		left: 100%;
+	}
+}
+.progress.done .fill {
+	background: #2fae62;
+}
+.progress.error .fill {
+	background: #d05555;
+}
+/* The end-state color is shown briefly, then the bar fades out — the
+   button keeps the final state. */
+.progress.fade {
+	opacity: 0;
 }
 
 .empty {

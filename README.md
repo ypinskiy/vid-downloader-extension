@@ -3,7 +3,10 @@
 A Chrome extension for downloading videos from the current page. It lists all
 `<video>` elements (top frame and iframes), shows a thumbnail, title, and size
 for each, and downloads them — including `blob:` and MediaSource (HLS/DASH)
-streams that never exist as a plain file.
+streams that never exist as a plain file. While a video is downloading, a
+progress bar under its row tracks the actual transfer (bytes received /
+total); if the total size is unknown (chunked stream) the bar runs
+indeterminate until it shows up.
 
 ## Install
 

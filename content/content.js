@@ -494,7 +494,11 @@
 			? crypto.randomUUID()
 			: `job-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
-	async function fetchVideo(url) {
+	/** Fetch `url` in the page context. When `report(received, total)` is
+	    given, the body is read through its stream so each read can be
+	    reported as download progress — res.blob() would buffer the whole
+	    file with no progress in between. */
+	async function fetchVideo(url, report) {
 		let res;
 		try {
 			res = await fetch(url, { credentials: 'include', cache: 'no-store' });
@@ -502,7 +506,27 @@
 			res = await fetch(url, { cache: 'no-store' });
 		}
 		if (!res.ok) throw new Error(`Fetch failed: HTTP ${res.status}`);
-		const blob = await res.blob();
+
+		const canStream = !!(res.body && typeof res.body.getReader === 'function');
+		if (!canStream) {
+			const blob = await res.blob();
+			if (!blob.size) throw new Error('The video returned an empty body.');
+			return blob;
+		}
+
+		const total = Number((res.headers && res.headers.get('content-length')) || 0);
+		const parts = [];
+		let received = 0;
+		const reader = res.body.getReader();
+		for (;;) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			if (!value || !value.byteLength) continue;
+			parts.push(value);
+			received += value.byteLength;
+			if (report) report(received, total);
+		}
+		const blob = new Blob(parts, { type: (res.headers && res.headers.get('content-type')) || '' });
 		if (!blob.size) throw new Error('The video returned an empty body.');
 		return blob;
 	}
@@ -516,10 +540,12 @@
 		return btoa(bin);
 	}
 
-	function streamDownload(chunks, total, mime, filename) {
+	function streamDownload(chunks, total, mime, filename, videoId) {
 		const jobId = newJobId();
 		return chrome.runtime
-			.sendMessage({ type: 'downloadStart', jobId, total, mime, filename })
+			// videoId lets the background attribute the transfer's progress
+			// to the right row in the popup.
+			.sendMessage({ type: 'downloadStart', jobId, total, mime, filename, videoId })
 			.then(() => new Promise((resolve, reject) => {
 				const port = chrome.runtime.connect({ name: 'videoStream', jobId });
 				let settled = false;
@@ -559,16 +585,52 @@
 	/** Fetch `url` in the page context and ship the whole file to the
 	    background in chunks. Used for blob:/data: URLs (only readable
 	    there) and as a fallback for direct http(s) URLs (best Referer
-	    fidelity). */
-	async function fetchAndShip(url, filename) {
-		const blob = await fetchVideo(url);
+	    fidelity). `report` (optional) is called with (received, total) as
+	    the body is read, so the popup's progress bar tracks the fetch. */
+	async function fetchAndShip(url, filename, videoId, report) {
+		const blob = await fetchVideo(url, report);
 		const mime = blob.type || 'application/octet-stream';
 		const buffer = await blob.arrayBuffer();
 		const chunks = [];
 		for (let i = 0; i < buffer.byteLength; i += CHUNK_SIZE) {
 			chunks.push(new Uint8Array(buffer, i, Math.min(CHUNK_SIZE, buffer.byteLength - i)));
 		}
-		await streamDownload(chunks, buffer.byteLength, mime, filename);
+		await streamDownload(chunks, buffer.byteLength, mime, filename, videoId);
+	}
+
+	/** Progress callback for the in-page fetch path: the content script
+	    is the only one that sees those bytes, so it reports them to the
+	    background, which relays them to the open popup tagged with our
+	    frame id (the popup matches rows by frame id + video id, and a
+	    content script cannot address the popup directly). Throttled to
+	    ~10 ticks/s; the final tick always goes out. */
+	function makeProgressReporter(entry) {
+		let lastSent = 0;
+		return (received, total) => {
+			const now = Date.now();
+			const final = total > 0 && received >= total;
+			if (!final && now - lastSent < 100) return;
+			lastSent = now;
+			chrome.runtime.sendMessage({
+				type: 'videoProgressReport',
+				videoId: entry.id,
+				received, total,
+			}).catch(() => { }); // no popup open: progress is a UI concern only
+		};
+	}
+
+	/** Tell the popup (via the background relay, which tags it with our
+	    frame id) that a download started / finished / failed. This keeps
+	    the popup in step even when it did not initiate the download — e.g.
+	    it was reopened mid-download: the button and progress bar still
+	    reach their end state. The initiating popup applies the same state
+	    from its own message response; applying it twice is harmless. */
+	function announceDownloadState(entry) {
+		chrome.runtime.sendMessage({
+			type: 'videoDownloadState',
+			id: entry.id,
+			status: { ...entry.status },
+		}).catch(() => { });
 	}
 
 	/** Update the download status in the state, then do the transfer.
@@ -587,15 +649,18 @@
 			filename: (opts && opts.filename) || 'video',
 			error: null, source: null, truncated: false,
 		};
+		announceDownloadState(entry);
 		try {
 			const extra = await performDownload(entry, opts);
 			entry.status.state = 'done';
 			entry.status.source = (extra && extra.source) || null;
 			entry.status.truncated = !!(extra && extra.truncated);
+			announceDownloadState(entry);
 			return extra;
 		} catch (e) {
 			entry.status.state = 'error';
 			entry.status.error = (e && e.message) || String(e);
+			announceDownloadState(entry);
 			throw e;
 		}
 	}
@@ -606,12 +671,13 @@
 		const src = resolveSrc(video);
 		if (!src) throw new Error('This video has no source yet. If it is streaming, play it briefly and try again.');
 		const filename = opts.filename || 'video';
+		const report = makeProgressReporter(entry);
 
 		// 1) MediaSource blob: use the segments captured from appendBuffer.
 		const rec = src.startsWith('blob:') ? mseStore.get(src) : undefined;
 		if (rec && rec.chunks.length) {
 			const mime = (rec.mimeType || 'video/mp4').split(';')[0].trim();
-			await streamDownload(rec.chunks, rec.bytes, mime, filename);
+			await streamDownload(rec.chunks, rec.bytes, mime, filename, entry.id);
 			return { ok: true, source: 'media-source', truncated: rec.truncated };
 		}
 
@@ -621,11 +687,14 @@
 		//    instead of being buffered in memory first. The background
 		//    enforces our filename (best-effort) and reports the final
 		//    state; a failed/interrupted download falls through to the
-		//    slower fallbacks below.
+		//    slower fallbacks below. videoId rides along so the background
+		//    can push this download's progress to the popup.
 		if (/^https?:/i.test(src)) {
 			let directErr = null;
 			try {
-				const resp = await chrome.runtime.sendMessage({ type: 'downloadDirect', url: src, filename });
+				const resp = await chrome.runtime.sendMessage({
+					type: 'downloadDirect', url: src, filename, videoId: entry.id,
+				});
 				if (resp && resp.ok) return { ok: true, source: 'direct' };
 				directErr = (resp && resp.error) || 'Direct download failed';
 			} catch (e) {
@@ -636,7 +705,7 @@
 			//    fidelity, keeps cookies) and ship the bytes to the
 			//    background in chunks.
 			try {
-				await fetchAndShip(src, filename);
+				await fetchAndShip(src, filename, entry.id, report);
 				return { ok: true, source: 'fetch' };
 			} catch {
 				// 4) Cross-origin fetch blocked (CORS) -> let the background
@@ -647,6 +716,7 @@
 						type: 'downloadViaBackground',
 						url: src,
 						filename,
+						videoId: entry.id,
 					});
 					if (resp && resp.ok) return { ok: true, source: 'background' };
 					throw new Error((resp && resp.error) || 'Background download failed');
@@ -659,7 +729,7 @@
 		// 5) blob: (non-MSE) and data: URLs are only readable from the page
 		//    context; ship their bytes to the background in chunks.
 		if (src.startsWith('blob:') || src.startsWith('data:')) {
-			await fetchAndShip(src, filename);
+			await fetchAndShip(src, filename, entry.id, report);
 			return { ok: true, source: src.startsWith('blob:') ? 'blob' : 'fetch' };
 		}
 

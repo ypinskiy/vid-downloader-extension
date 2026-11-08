@@ -17,6 +17,26 @@ const frameCounts = new Map();
 const isWebUrl = (url) => typeof url === 'string' && /^https?:/i.test(url);
 const errMsg = (e) => (e && e.message) || String(e);
 
+/** Push a download-progress tick to the popup (if one is open).
+    Fire-and-forget: a rejected sendMessage just means the popup is
+    closed, and progress is a UI concern only. `total` of 0 means the
+    size is unknown (chunked stream) — the popup shows an indeterminate
+    bar in that case. */
+function pushProgress(frameId, videoId, received, total) {
+	if (videoId == null) return;
+	chrome.runtime.sendMessage({
+		type: 'videoDownloadProgress',
+		frameId: typeof frameId === 'number' ? frameId : 0,
+		videoId,
+		received: Number(received) || 0,
+		total: Number(total) || 0,
+	}).catch(() => { });
+}
+
+/** The sender's frame id as a number (0 for the top frame). */
+const senderFrameId = (sender) =>
+	(sender && sender.tab && typeof sender.frameId === 'number') ? sender.frameId : 0;
+
 /** How long to wait for a direct (browser-driven) download to settle.
     Deliberately lenient: on timeout we still report success — the download
     keeps running in the browser's download UI. */
@@ -154,6 +174,29 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 		return;
 	}
 
+	if (msg.type === 'videoProgressReport' && sender.tab) {
+		// The content script is reading a file in the page context (the
+		// in-page fetch path) and reports its progress here; relay it to
+		// the popup tagged with the sender's frame id (same pattern as
+		// videoThumbnailReady — the popup matches rows by frame + video id).
+		pushProgress(senderFrameId(sender), msg.videoId, msg.received, msg.total);
+		return;
+	}
+
+	if (msg.type === 'videoDownloadState' && sender.tab) {
+		// A download started / finished / failed; relay the final state to
+		// the open popup so a popup that did not initiate the download
+		// (e.g. reopened mid-download) still lands its button and progress
+		// bar on the correct end state.
+		chrome.runtime.sendMessage({
+			type: 'videoDownloadState',
+			frameId: senderFrameId(sender),
+			id: msg.id,
+			status: msg.status,
+		}).catch(() => { });
+		return;
+	}
+
 	if (msg.type === 'downloadDirect') {
 		const wanted = String(msg.filename || '').split(/[\\/]/).pop() || '';
 
@@ -186,17 +229,35 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 		// error and the content script can fall back to another path. The
 		// keep-alive covers the whole transfer (see syncKeepalive).
 		beginTransfer();
+		// While the browser runs the download, relay its live progress to
+		// the popup (the content script cannot see it — the download lives
+		// in the browser, not the page). Guarded: some Chromium builds have
+		// no onProgress (the existing tests' mocks don't either).
+		const videoId = msg.videoId || null;
+		const frameId = senderFrameId(sender);
+		const hasOnProgress = typeof chrome.downloads?.onProgress?.addListener === 'function';
 		chrome.downloads
 			.download({ url: msg.url, filename: msg.filename, conflictAction: 'uniquify', saveAs: false })
 			.then(async (id) => {
-				const state = await waitDownloadState(id, DIRECT_DOWNLOAD_WAIT_MS);
-				if (state === 'interrupted') {
-					const item = (await chrome.downloads.search({ id }).catch(() => [])).find((d) => d.id === id);
-					throw new Error((item && item.error) || 'The download was interrupted (the server may have blocked it)');
+				const onProgress = hasOnProgress
+					? (delta) => {
+						if (!delta || delta.id !== id) return;
+						pushProgress(frameId, videoId, delta.bytesReceived, delta.totalBytes);
+					}
+					: null;
+				if (onProgress) chrome.downloads.onProgress.addListener(onProgress);
+				try {
+					const state = await waitDownloadState(id, DIRECT_DOWNLOAD_WAIT_MS);
+					if (state === 'interrupted') {
+						const item = (await chrome.downloads.search({ id }).catch(() => [])).find((d) => d.id === id);
+						throw new Error((item && item.error) || 'The download was interrupted (the server may have blocked it)');
+					}
+					if (state === 'canceled') throw new Error('Download was canceled.');
+					if (state === 'complete') await enforceName(id);
+					sendResponse({ ok: true, id });
+				} finally {
+					if (onProgress) chrome.downloads.onProgress.removeListener(onProgress);
 				}
-				if (state === 'canceled') throw new Error('Download was canceled.');
-				if (state === 'complete') await enforceName(id);
-				sendResponse({ ok: true, id });
 			})
 			.catch((e) => sendResponse({ ok: false, error: errMsg(e) }))
 			.finally(endTransfer);
@@ -211,6 +272,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 			filename: msg.filename || 'video',
 			total: Number(msg.total) || 0,
 			received: 0,
+			videoId: msg.videoId || null, // for progress attribution in the popup
+			frameId: senderFrameId(sender),
+			lastProgressPush: 0,
 		});
 		beginTransfer();
 		sendResponse({ ok: true });
@@ -221,6 +285,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 		// context (bypasses CORS, keeps the profile's cookies) and saves it
 		// through an object URL, so our filename always wins and
 		// Content-Disposition cannot override it.
+		const videoId = msg.videoId || null;
+		const frameId = senderFrameId(sender);
+		// Throttled like the chunk path: a bursty CDN can yield many small
+		// reads, and the popup does not need more than ~10 ticks/s.
+		const report = (() => {
+			let last = 0;
+			return (received, total) => {
+				const now = Date.now();
+				if (now - last < PROGRESS_PUSH_INTERVAL_MS && !(total > 0 && received >= total)) return;
+				last = now;
+				pushProgress(frameId, videoId, received, total);
+			};
+		})();
 		(async () => {
 			beginTransfer();
 			try {
@@ -228,7 +305,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 					sendResponse({ ok: false, error: 'No permission to fetch the video from the extension.' });
 					return;
 				}
-				sendResponse(await backgroundFetchDownload(String(msg.url || ''), String(msg.filename || 'video')));
+				sendResponse(await backgroundFetchDownload(String(msg.url || ''), String(msg.filename || 'video'), report));
 			} catch (e) {
 				sendResponse({ ok: false, error: errMsg(e) });
 			} finally {
@@ -292,6 +369,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 /* ---------------- streamed bytes (blob: / MSE / fetched) ---------------- */
 
+/** Throttled progress push for a chunk job: at most one per 100 ms, so a
+    burst of 1 MiB chunks from a fast page cannot flood the popup. */
+const PROGRESS_PUSH_INTERVAL_MS = 100;
+function pushJobProgress(job) {
+	if (!job.videoId) return;
+	const now = Date.now();
+	if (now - (job.lastProgressPush || 0) < PROGRESS_PUSH_INTERVAL_MS) return;
+	job.lastProgressPush = now;
+	pushProgress(job.frameId, job.videoId, job.received, job.total);
+}
+
 chrome.runtime.onConnect.addListener((port) => {
 	if (port.name !== 'videoStream' || !jobs.has(port.jobId)) {
 		try { port.disconnect(); } catch { }
@@ -314,10 +402,14 @@ chrome.runtime.onConnect.addListener((port) => {
 			if (bytes && bytes.byteLength) {
 				job.parts.push(bytes);
 				job.received += bytes.byteLength;
+				pushJobProgress(job);
 			} else {
 				console.warn('[video-dl bg] dropped a chunk with no usable bytes (payload mangled by the browser?)');
 			}
 		} else if (msg.type === 'done') {
+			// Final progress push so the popup's bar reaches the final
+			// value (mid-stream pushes are throttled and may lag).
+			pushProgress(job.frameId, job.videoId, job.received, job.total);
 			finishJob(job).then((result) => {
 				try { port.postMessage(result); } catch { }
 			}).finally(dropJob);
@@ -553,8 +645,11 @@ function spliceMp4Head(head, moov) {
 
 /** Fetch `url` in the worker and save it as `filename`. Saving via an
     object URL guarantees the filename: the browser downloads *our* blob,
-    so the server's Content-Disposition header cannot override it. */
-async function backgroundFetchDownload(url, filename) {
+    so the server's Content-Disposition header cannot override it. The
+    body is read through its stream (instead of res.blob()) so `report`
+    can be fed with (received, total) as the bytes arrive — that is what
+    drives the popup's progress bar on this path. */
+async function backgroundFetchDownload(url, filename, report) {
 	let res;
 	try {
 		res = await fetch(url, { credentials: 'include', cache: 'no-store' });
@@ -562,7 +657,28 @@ async function backgroundFetchDownload(url, filename) {
 		res = await fetch(url, { cache: 'no-store' });
 	}
 	if (!res.ok) throw new Error(`Fetch failed: HTTP ${res.status}`);
-	const blob = await res.blob();
+
+	const canStream = !!(res.body && typeof res.body.getReader === 'function');
+	if (!canStream) {
+		const blob = await res.blob();
+		if (!blob.size) throw new Error('The video returned an empty body.');
+		return saveBlob(blob, filename);
+	}
+
+	const total = Number(res.headers.get('content-length')) || 0;
+	const parts = [];
+	let received = 0;
+	const reader = res.body.getReader();
+	for (;;) {
+		const { value, done } = await reader.read();
+		if (done) break;
+		if (!value || !value.byteLength) continue;
+		parts.push(value);
+		received += value.byteLength;
+		if (report) report(received, total);
+	}
+	const mime = (res.headers.get('content-type') || '').split(';')[0].trim() || 'application/octet-stream';
+	const blob = new Blob(parts, { type: mime });
 	if (!blob.size) throw new Error('The video returned an empty body.');
 	return saveBlob(blob, filename);
 }

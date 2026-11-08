@@ -252,7 +252,20 @@ function makeRow(video) {
 	applyStatusToButton(btn, video.status);
 	btn.addEventListener('click', () => handleDownload(btn, video));
 
-	li.append(thumb, meta, btn);
+	// Progress bar below the video's row. Hidden unless this video is
+	// downloading (and briefly after, to show the end state). Its width
+	// tracks the real transfer — see the "download progress" section.
+	const progress = document.createElement('div');
+	progress.className = 'progress';
+	progress.hidden = true;
+	const fill = document.createElement('div');
+	fill.className = 'fill';
+	progress.appendChild(fill);
+
+	li.append(thumb, meta, btn, progress);
+	if (video.status && video.status.state === 'downloading') {
+		startProgressBar(li);
+	}
 	return li;
 }
 
@@ -495,13 +508,27 @@ function setThumbImage(thumb, dataUrl) {
    placeholder. A row that already has a real thumbnail (the byte-prefix
    path got there first) keeps it. */
 chrome.runtime.onMessage.addListener((msg) => {
-	if (!msg || msg.type !== 'videoThumbnailReady') return;
-	if (msg.frameId == null || !msg.id || !msg.thumbnail) return;
-	applyPushedThumbnail(msg.frameId, msg.id, msg.thumbnail);
+	if (!msg || typeof msg.type !== 'string') return;
+	if (msg.type === 'videoThumbnailReady') {
+		if (msg.frameId == null || !msg.id || !msg.thumbnail) return;
+		applyPushedThumbnail(msg.frameId, msg.id, msg.thumbnail);
+	} else if (msg.type === 'videoDownloadProgress') {
+		// Pushed by the background (with the sender's frame id) as a
+		// download transfers. A direct delivery from the content script
+		// has no frameId and is skipped — only the relayed one applies.
+		if (msg.frameId == null || !msg.videoId) return;
+		applyPushedProgress(msg.frameId, msg.videoId, msg.received, msg.total);
+	} else if (msg.type === 'videoDownloadState') {
+		if (msg.frameId == null || !msg.id || !msg.status) return;
+		applyPushedState(msg.frameId, msg.id, msg.status);
+	}
 });
 
 function applyPushedThumbnail(frameId, id, dataUrl) {
-	const row = document.querySelector(`.row[data-frameid="${frameId}"][data-vidid="${id}"]`);
+	// Note: li.dataset.frameId / .vidId create the dashed attributes
+	// data-frame-id / data-vid-id (camelCase <-> dash mapping), so the
+	// selector must use the dashed names.
+	const row = document.querySelector(`.row[data-frame-id="${frameId}"][data-vid-id="${id}"]`);
 	if (!row) return;
 	const thumb = row.querySelector('.thumb');
 	if (!thumb || thumb.querySelector('img')) return; // a real thumbnail is already in
@@ -733,8 +760,11 @@ async function ensureHostPermission() {
 
 async function handleDownload(btn, video) {
 	const filename = buildFilename(video);
+	const row = btn.closest('.row');
 	log(`download requested: frameId=${video.frameId} id=${video.id} kind=${video.kind}`);
+	progressByKey.delete(progressKey(video.frameId, video.id)); // fresh start (also on retry)
 	applyStatusToButton(btn, { state: 'downloading', filename });
+	startProgressBar(row);
 
 	try {
 		// Only direct http(s) files can reach the background-fetch step, which
@@ -752,10 +782,119 @@ async function handleDownload(btn, video) {
 		log('download response:', resp);
 		if (!resp || !resp.ok) throw new Error((resp && resp.error) || 'Download failed');
 		applyStatusToButton(btn, { state: 'done', filename });
+		finishProgressBar(row, 'done');
 	} catch (err) {
 		logErr('download failed:', err.message || err);
 		applyStatusToButton(btn, { state: 'error', error: (err && err.message) || String(err) });
+		finishProgressBar(row, 'error');
 	}
+}
+
+/* ---------------- download progress ----------------
+   The bar under each row tracks the actual transfer, whichever path runs:
+     - direct browser download: the background relays chrome.downloads
+       progress events;
+     - chunk streams (MSE / blob: / in-page fetch): the background pushes
+       the bytes it receives (for the in-page fetch the content script
+       reports its reads and the background relays them);
+     - background fetch: the worker streams the body and pushes its reads.
+   All of them arrive here as { frameId, videoId, received, total }.
+   total = 0 means the size is unknown (chunked stream) — the bar runs
+   indeterminate until a total shows up. End states arrive as
+   videoDownloadState (relayed by the background, same as thumbnails), so
+   a popup that did not initiate the download — e.g. it was reopened
+   mid-download — still lands on the finished / failed bar. */
+
+const progressByKey = new Map(); // "frameId:vidId" -> { received, total }
+const barTimers = new WeakMap(); // progress element -> pending hide timeout
+
+const progressKey = (frameId, vidId) => `${frameId}:${vidId}`;
+
+function rowByProgress(frameId, vidId) {
+	// li.dataset.frameId / .vidId create data-frame-id / data-vid-id
+	// (camelCase <-> dash mapping), so the selector uses the dashed names.
+	return document.querySelector(`.row[data-frame-id="${frameId}"][data-vid-id="${vidId}"]`);
+}
+
+function applyPushedProgress(frameId, vidId, received, total) {
+	const row = rowByProgress(frameId, vidId);
+	if (!row) return;
+	const key = progressKey(frameId, vidId);
+	const prev = progressByKey.get(key);
+	const p = {
+		received: Number(received) || 0,
+		// A later tick may carry no total (some paths only report it
+		// once known) — keep the last one seen.
+		total: Number(total) || (prev ? prev.total : 0),
+	};
+	if (prev && p.received < prev.received) p.received = prev.received; // never move backwards
+	progressByKey.set(key, p);
+	paintProgressBar(row);
+}
+
+function paintProgressBar(row) {
+	const bar = row.querySelector('.progress');
+	if (!bar) return;
+	const fill = bar.querySelector('.fill');
+	const t = barTimers.get(bar);
+	if (t) { clearTimeout(t); barTimers.delete(bar); }
+	bar.hidden = false;
+	bar.classList.remove('done', 'error', 'fade');
+	const p = progressByKey.get(progressKey(row.dataset.frameId, row.dataset.vidId));
+	if (p && p.total > 0) {
+		bar.classList.remove('indeterminate');
+		fill.style.width = Math.min(100, (p.received / p.total) * 100).toFixed(1) + '%';
+	} else {
+		bar.classList.add('indeterminate');
+	}
+}
+
+/** Show the bar for a download that just started: indeterminate until
+    the first tick with a known total arrives. */
+function startProgressBar(row) {
+	const bar = row && row.querySelector('.progress');
+	if (!bar) return;
+	const fill = bar.querySelector('.fill');
+	const t = barTimers.get(bar);
+	if (t) { clearTimeout(t); barTimers.delete(bar); }
+	bar.hidden = false;
+	bar.classList.remove('done', 'error', 'fade');
+	bar.classList.add('indeterminate');
+	fill.style.width = '0%';
+}
+
+/** End state: fill to 100% on success, keep the reached fill on error,
+    then fade the bar out — the button keeps the final state. */
+function finishProgressBar(row, kind) {
+	const bar = row && row.querySelector('.progress');
+	if (!bar) return;
+	const fill = bar.querySelector('.fill');
+	const t = barTimers.get(bar);
+	if (t) { clearTimeout(t); barTimers.delete(bar); }
+	bar.hidden = false;
+	bar.classList.remove('indeterminate', 'done', 'error', 'fade');
+	if (kind === 'done') {
+		fill.style.width = '100%';
+	} else if ((parseFloat(fill.style.width) || 0) < 12) {
+		// no progress at all -> give the error state a visible sliver
+		fill.style.width = '12%';
+	}
+	bar.classList.add(kind, 'fade');
+	barTimers.set(bar, setTimeout(() => {
+		barTimers.delete(bar);
+		if (bar.classList.contains('fade')) bar.hidden = true;
+	}, 1200));
+}
+
+function applyPushedState(frameId, vidId, status) {
+	const row = rowByProgress(frameId, vidId);
+	if (!row) return;
+	log(`download state for frame ${frameId} video ${vidId}: ${status.state}`);
+	const btn = row.querySelector('.download');
+	if (btn) applyStatusToButton(btn, status);
+	progressByKey.delete(progressKey(frameId, vidId));
+	if (status.state === 'done') finishProgressBar(row, 'done');
+	else if (status.state === 'error') finishProgressBar(row, 'error');
 }
 
 /* ---------------- helpers ---------------- */
