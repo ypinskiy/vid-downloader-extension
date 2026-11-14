@@ -1,0 +1,113 @@
+:root {
+	color-scheme: dark;
+}
+html,
+body {
+	margin: 0;
+}
+body {
+	font:
+		14px/1.5 system-ui,
+		-apple-system,
+		"Segoe UI",
+		Roboto,
+		sans-serif;
+	background: #15171c;
+	color: #e8eaed;
+}
+main {
+	max-width: 560px;
+	margin: 0 auto;
+	padding: 32px 24px 48px;
+}
+h1 {
+	margin: 0 0 4px;
+	font-size: 20px;
+	font-weight: 600;
+}
+.intro {
+	margin: 0 0 8px;
+	color: #9aa0a6;
+	font-size: 13px;
+}
+section {
+	margin: 22px 0;
+	padding: 16px;
+	background: #1a1d24;
+	border: 1px solid #232733;
+	border-radius: 10px;
+}
+section h2 {
+	margin: 0 0 6px;
+	font-size: 14px;
+	font-weight: 600;
+}
+.desc {
+	margin: 0 0 10px;
+	font-size: 12.5px;
+	color: #9aa0a6;
+}
+label[for="folder"] {
+	display: block;
+	margin: 0 0 6px;
+	font-size: 12.5px;
+	font-weight: 600;
+	color: #cfd4dc;
+}
+input[type="text"] {
+	width: 100%;
+	box-sizing: border-box;
+	padding: 8px 10px;
+	border-radius: 8px;
+	border: 1px solid #303540;
+	background: #10131a;
+	color: #e8eaed;
+	font: inherit;
+}
+input[type="text"]:focus {
+	outline: none;
+	border-color: #3d6ef0;
+}
+.hint {
+	margin: 8px 0 0;
+	font-size: 11.5px;
+	color: #7d838d;
+}
+code {
+	font-family: ui-monospace, Consolas, monospace;
+	font-size: 0.95em;
+	background: #232733;
+	border-radius: 4px;
+	padding: 0 4px;
+}
+label.check {
+	display: flex;
+	gap: 10px;
+	align-items: flex-start;
+	cursor: pointer;
+}
+label.check input[type="checkbox"] {
+	margin: 2px 0 0;
+	width: 16px;
+	height: 16px;
+	accent-color: #3d6ef0;
+}
+.check-text {
+	display: block;
+}
+.check-label {
+	font-weight: 600;
+}
+.check-text .desc {
+	display: block;
+	margin: 2px 0 0;
+}
+.status {
+	min-height: 18px;
+	margin: 4px 0 0;
+	font-size: 12.5px;
+	color: #2fae62;
+}
+.status.error {
+	color: #d05555;
+}

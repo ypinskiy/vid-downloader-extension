@@ -12,8 +12,12 @@
 			<h1>Videos on this page</h1>
 			<p id="status" class="status">Checking…</p>
 		</div>
-		<button id="refresh" class="ghost" title="Re-scan the page">&#8635;</button>
+		<div class="header-buttons">
+			<button id="settings" title="Settings">&#9881;</button>
+			<button id="refresh" class="ghost" title="Re-scan the page">&#8635;</button>
+		</div>
 	</header>
+	<p id="audioNote" class="status audio-note" hidden>&#9835; Audio-only mode: videos are saved as .wav — change in Settings</p>
 	<ul id="list" class="list" hidden></ul>
 	<div id="empty" class="empty" hidden></div>
 	<script src="popup.js"></script>

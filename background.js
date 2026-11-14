@@ -17,6 +17,37 @@ const frameCounts = new Map();
 const isWebUrl = (url) => typeof url === 'string' && /^https?:/i.test(url);
 const errMsg = (e) => (e && e.message) || String(e);
 
+/* ---------------- settings (chrome.storage.local) ----------------
+   The options page (options/options.html) writes these; downloads read
+   them fresh at save time, so a change applies to the next download
+   without a reload. Defaults cover a missing/unset entry. */
+
+const DEFAULT_SETTINGS = { downloadFolder: '', audioOnly: false };
+
+async function getSettings() {
+	try {
+		if (chrome.storage && chrome.storage.local && typeof chrome.storage.local.get === 'function') {
+			const { settings } = await chrome.storage.local.get('settings');
+			return { ...DEFAULT_SETTINGS, ...(settings || {}) };
+		}
+	} catch { /* storage unavailable (older builds, some tests) */ }
+	return { ...DEFAULT_SETTINGS };
+}
+
+/** Prefix the configured subfolder (empty = the browser's default
+    download location). chrome.downloads filenames are relative to the
+    download directory, use forward slashes on every platform, and
+    subfolders are created on the fly. */
+async function withDownloadFolder(filename) {
+	const { downloadFolder } = await getSettings();
+	const folder = String(downloadFolder || '')
+		.replace(/\\/g, '/')
+		.replace(/^\/+/, '')
+		.replace(/\/+/g, '/')
+		.replace(/\/+$/, '');
+	return folder ? `${folder}/${String(filename)}` : String(filename);
+}
+
 /** Push a download-progress tick to the popup (if one is open).
     Fire-and-forget: a rejected sendMessage just means the popup is
     closed, and progress is a UI concern only. `total` of 0 means the
@@ -198,69 +229,77 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 	}
 
 	if (msg.type === 'downloadDirect') {
-		const wanted = String(msg.filename || '').split(/[\\/]/).pop() || '';
+		// The folder setting is applied here (and in saveBlob() for the
+		// other paths): the filename is relative to the browser's download
+		// directory and subfolders are created on the fly.
+		(async () => {
+			const filename = await withDownloadFolder(String(msg.filename || ''));
+			const wanted = filename.split(/[\\/]/).pop() || '';
 
-		// Primary path for direct files: the browser downloads the URL
-		// itself, so initiation is instant and the bytes stream straight to
-		// disk. The server's Content-Disposition header can override our
-		// filename, so force the requested name back on once the download
-		// has settled and the name is final (best-effort; some Chromium
-		// browsers such as Edge don't implement downloads.fetch/update).
-		const enforceName = async (id) => {
-			if (!wanted) return;
-			if (typeof chrome.downloads?.fetch !== 'function' || typeof chrome.downloads?.update !== 'function') {
-				console.log('[video-dl bg] downloads.fetch/update unavailable in this browser; skipping filename enforcement');
-				return;
-			}
-			try {
-				const item = await chrome.downloads.fetch(id);
-				const actual = String((item && item.filename) || '').split(/[\\/]/).pop() || '';
-				if (actual && actual !== wanted) {
-					await chrome.downloads.update(id, { filename: wanted });
-					console.log(`[video-dl bg] server forced "${actual}" -> renamed to "${wanted}"`);
+			// Primary path for direct files: the browser downloads the URL
+			// itself, so initiation is instant and the bytes stream straight to
+			// disk. The server's Content-Disposition header can override our
+			// filename, so force the requested name back on once the download
+			// has settled and the name is final (best-effort; some Chromium
+			// browsers such as Edge don't implement downloads.fetch/update).
+			const enforceName = async (id) => {
+				if (!wanted) return;
+				if (typeof chrome.downloads?.fetch !== 'function' || typeof chrome.downloads?.update !== 'function') {
+					console.log('[video-dl bg] downloads.fetch/update unavailable in this browser; skipping filename enforcement');
+					return;
 				}
-			} catch (e) {
-				console.warn('[video-dl bg] could not enforce filename:', e);
-			}
-		};
-
-		// "Initiated" is not "saved": wait for the final state so an
-		// interrupted download (blocked server, network drop) surfaces as an
-		// error and the content script can fall back to another path. The
-		// keep-alive covers the whole transfer (see syncKeepalive).
-		beginTransfer();
-		// While the browser runs the download, relay its live progress to
-		// the popup (the content script cannot see it — the download lives
-		// in the browser, not the page). Guarded: some Chromium builds have
-		// no onProgress (the existing tests' mocks don't either).
-		const videoId = msg.videoId || null;
-		const frameId = senderFrameId(sender);
-		const hasOnProgress = typeof chrome.downloads?.onProgress?.addListener === 'function';
-		chrome.downloads
-			.download({ url: msg.url, filename: msg.filename, conflictAction: 'uniquify', saveAs: false })
-			.then(async (id) => {
-				const onProgress = hasOnProgress
-					? (delta) => {
-						if (!delta || delta.id !== id) return;
-						pushProgress(frameId, videoId, delta.bytesReceived, delta.totalBytes);
-					}
-					: null;
-				if (onProgress) chrome.downloads.onProgress.addListener(onProgress);
 				try {
-					const state = await waitDownloadState(id, DIRECT_DOWNLOAD_WAIT_MS);
-					if (state === 'interrupted') {
-						const item = (await chrome.downloads.search({ id }).catch(() => [])).find((d) => d.id === id);
-						throw new Error((item && item.error) || 'The download was interrupted (the server may have blocked it)');
+					const item = await chrome.downloads.fetch(id);
+					const actual = String((item && item.filename) || '').split(/[\\/]/).pop() || '';
+					if (actual && actual !== wanted) {
+						// Update to the full (folder-prefixed) path so the
+						// rename keeps the configured subfolder.
+						await chrome.downloads.update(id, { filename });
+						console.log(`[video-dl bg] server forced "${actual}" -> renamed to "${wanted}"`);
 					}
-					if (state === 'canceled') throw new Error('Download was canceled.');
-					if (state === 'complete') await enforceName(id);
-					sendResponse({ ok: true, id });
-				} finally {
-					if (onProgress) chrome.downloads.onProgress.removeListener(onProgress);
+				} catch (e) {
+					console.warn('[video-dl bg] could not enforce filename:', e);
 				}
-			})
-			.catch((e) => sendResponse({ ok: false, error: errMsg(e) }))
-			.finally(endTransfer);
+			};
+
+			// "Initiated" is not "saved": wait for the final state so an
+			// interrupted download (blocked server, network drop) surfaces as an
+			// error and the content script can fall back to another path. The
+			// keep-alive covers the whole transfer (see syncKeepalive).
+			beginTransfer();
+			// While the browser runs the download, relay its live progress to
+			// the popup (the content script cannot see it — the download lives
+			// in the browser, not the page). Guarded: some Chromium builds have
+			// no onProgress (the existing tests' mocks don't either).
+			const videoId = msg.videoId || null;
+			const frameId = senderFrameId(sender);
+			const hasOnProgress = typeof chrome.downloads?.onProgress?.addListener === 'function';
+			chrome.downloads
+				.download({ url: msg.url, filename, conflictAction: 'uniquify', saveAs: false })
+				.then(async (id) => {
+					const onProgress = hasOnProgress
+						? (delta) => {
+							if (!delta || delta.id !== id) return;
+							pushProgress(frameId, videoId, delta.bytesReceived, delta.totalBytes);
+						}
+						: null;
+					if (onProgress) chrome.downloads.onProgress.addListener(onProgress);
+					try {
+						const state = await waitDownloadState(id, DIRECT_DOWNLOAD_WAIT_MS);
+						if (state === 'interrupted') {
+							const item = (await chrome.downloads.search({ id }).catch(() => [])).find((d) => d.id === id);
+							throw new Error((item && item.error) || 'The download was interrupted (the server may have blocked it)');
+						}
+						if (state === 'canceled') throw new Error('Download was canceled.');
+						if (state === 'complete') await enforceName(id);
+						sendResponse({ ok: true, id });
+					} finally {
+						if (onProgress) chrome.downloads.onProgress.removeListener(onProgress);
+					}
+				})
+				.catch((e) => sendResponse({ ok: false, error: errMsg(e) }))
+				.finally(endTransfer);
+		})();
 		return true; // async response
 	}
 
@@ -275,6 +314,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 			videoId: msg.videoId || null, // for progress attribution in the popup
 			frameId: senderFrameId(sender),
 			lastProgressPush: 0,
+			audioOnly: !!msg.audioOnly, // "save as audio only": decode to WAV on finish
 		});
 		beginTransfer();
 		sendResponse({ ok: true });
@@ -287,6 +327,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 		// Content-Disposition cannot override it.
 		const videoId = msg.videoId || null;
 		const frameId = senderFrameId(sender);
+		const audioOnly = !!msg.audioOnly;
 		// Throttled like the chunk path: a bursty CDN can yield many small
 		// reads, and the popup does not need more than ~10 ticks/s.
 		const report = (() => {
@@ -305,7 +346,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 					sendResponse({ ok: false, error: 'No permission to fetch the video from the extension.' });
 					return;
 				}
-				sendResponse(await backgroundFetchDownload(String(msg.url || ''), String(msg.filename || 'video'), report));
+				sendResponse(await backgroundFetchDownload(String(msg.url || ''), String(msg.filename || 'video'), report, audioOnly));
 			} catch (e) {
 				sendResponse({ ok: false, error: errMsg(e) });
 			} finally {
@@ -648,8 +689,10 @@ function spliceMp4Head(head, moov) {
     so the server's Content-Disposition header cannot override it. The
     body is read through its stream (instead of res.blob()) so `report`
     can be fed with (received, total) as the bytes arrive — that is what
-    drives the popup's progress bar on this path. */
-async function backgroundFetchDownload(url, filename, report) {
+    drives the popup's progress bar on this path. With `audioOnly`, the
+    audio track is decoded and a .wav is saved instead (see
+    saveMediaBlob). */
+async function backgroundFetchDownload(url, filename, report, audioOnly) {
 	let res;
 	try {
 		res = await fetch(url, { credentials: 'include', cache: 'no-store' });
@@ -662,7 +705,7 @@ async function backgroundFetchDownload(url, filename, report) {
 	if (!canStream) {
 		const blob = await res.blob();
 		if (!blob.size) throw new Error('The video returned an empty body.');
-		return saveBlob(blob, filename);
+		return saveMediaBlob(blob, filename, audioOnly);
 	}
 
 	const total = Number(res.headers.get('content-length')) || 0;
@@ -680,17 +723,19 @@ async function backgroundFetchDownload(url, filename, report) {
 	const mime = (res.headers.get('content-type') || '').split(';')[0].trim() || 'application/octet-stream';
 	const blob = new Blob(parts, { type: mime });
 	if (!blob.size) throw new Error('The video returned an empty body.');
-	return saveBlob(blob, filename);
+	return saveMediaBlob(blob, filename, audioOnly);
 }
 
 /** Save a blob through chrome.downloads under the given filename and wait
-    for the (local) download to finish. */
+    for the (local) download to finish. The configured subfolder (settings
+    page) is prefixed here — chrome.downloads filenames are relative to
+    the browser's download directory. */
 async function saveBlob(blob, filename) {
 	const objectUrl = URL.createObjectURL(blob);
 	try {
 		const id = await chrome.downloads.download({
 			url: objectUrl,
-			filename,
+			filename: await withDownloadFolder(String(filename || '')),
 			conflictAction: 'uniquify',
 			saveAs: false,
 		});
@@ -708,10 +753,101 @@ async function saveBlob(blob, filename) {
 	}
 }
 
+/* ---------------- audio-only (WAV) conversion ----------------
+   "Save videos as audio only" decodes the video's audio track with the
+   Web Audio API — decodeAudioData() picks the audio out of MP4/WebM
+   containers — and encodes it as 16-bit PCM WAV. WAV needs no external
+   encoder and plays everywhere; the trade-off is a larger file than
+   MP3/AAC would be. */
+
+/** Swap the extension for .wav (audio-only mode saves a WAV file). */
+function ensureWavName(filename) {
+	const stem = String(filename || '').replace(/\.[a-z0-9]{2,5}$/i, '').trim();
+	return (stem || 'audio') + '.wav';
+}
+
+/** Decode the audio track of a media blob and return a .wav Blob.
+    AudioContext is worker-scoped in Chromium; OfflineAudioContext is the
+    spec-guaranteed worker fallback. Both expose decodeAudioData, and it
+    works on a suspended context — no audio output is involved. */
+async function audioOnlyToWavBlob(blob) {
+	const arrayBuffer = await blob.arrayBuffer();
+	let ctx = null;
+	if (typeof AudioContext === 'function') {
+		try { ctx = new AudioContext(); } catch { ctx = null; }
+	}
+	if (!ctx && typeof OfflineAudioContext === 'function') {
+		try { ctx = new OfflineAudioContext(2, 1, 44100); } catch { ctx = null; }
+	}
+	if (!ctx || typeof ctx.decodeAudioData !== 'function') {
+		throw new Error('Audio extraction is not supported in this browser.');
+	}
+	try {
+		const audio = await ctx.decodeAudioData(arrayBuffer);
+		return encodeWav(audio);
+	} catch (e) {
+		throw new Error('Could not extract audio from this video (no decodable audio track?): '
+			+ ((e && e.message) || e));
+	} finally {
+		if (ctx && typeof ctx.close === 'function') {
+			try { ctx.close().catch(() => { }); } catch { }
+		}
+	}
+}
+
+/** Encode a decoded AudioBuffer as a 16-bit PCM WAV file (the standard
+    RIFF layout: fmt + data chunks, channels interleaved, little-endian). */
+function encodeWav(audio) {
+	const numCh = audio.numberOfChannels;
+	const frames = audio.length;
+	const sampleRate = audio.sampleRate;
+	const bytesPerSample = 2;
+	const blockAlign = numCh * bytesPerSample;
+	const dataSize = frames * blockAlign;
+	const out = new ArrayBuffer(44 + dataSize);
+	const dv = new DataView(out);
+
+	const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(off + i, s.charCodeAt(i)); };
+	writeStr(0, 'RIFF');
+	dv.setUint32(4, 36 + dataSize, true);
+	writeStr(8, 'WAVE');
+	writeStr(12, 'fmt ');
+	dv.setUint32(16, 16, true);          // fmt chunk size
+	dv.setUint16(20, 1, true);           // audio format 1 = PCM
+	dv.setUint16(22, numCh, true);
+	dv.setUint32(24, sampleRate, true);
+	dv.setUint32(28, sampleRate * blockAlign, true);
+	dv.setUint16(32, blockAlign, true);
+	dv.setUint16(34, 16, true);          // bits per sample
+	writeStr(36, 'data');
+	dv.setUint32(40, dataSize, true);
+
+	const channels = [];
+	for (let i = 0; i < numCh; i++) channels.push(audio.getChannelData(i));
+	let off = 44;
+	for (let i = 0; i < frames; i++) {
+		for (let ch = 0; ch < numCh; ch++) {
+			const s = Math.max(-1, Math.min(1, channels[ch][i]));
+			dv.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+			off += 2;
+		}
+	}
+	return new Blob([out], { type: 'audio/wav' });
+}
+
+/** Save a media blob. With `audioOnly` the audio track is decoded first
+    and a .wav file is saved instead (the configured subfolder is applied
+    by saveBlob either way). */
+async function saveMediaBlob(blob, filename, audioOnly) {
+	if (!audioOnly) return saveBlob(blob, filename);
+	const wav = await audioOnlyToWavBlob(blob);
+	return saveBlob(wav, ensureWavName(filename));
+}
+
 async function finishJob(job) {
 	const blob = new Blob(job.parts, { type: job.mime });
 	job.parts.length = 0; // the blob owns the bytes now
-	return saveBlob(blob, job.filename);
+	return saveMediaBlob(blob, job.filename, job.audioOnly);
 }
 
 function waitDownloadState(id, timeoutMs = 5 * 60 * 1000) {

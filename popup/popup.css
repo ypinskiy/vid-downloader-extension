@@ -39,10 +39,20 @@ h1 {
 	font-size: 12px;
 	color: #9aa0a6;
 }
+.audio-note {
+	margin: 0 16px 6px;
+	font-size: 12px;
+	color: #8ab4f8;
+}
 button {
 	font: inherit;
 	cursor: pointer;
 }
+.header-buttons {
+	display: flex;
+	gap: 6px;
+}
+#settings,
 #refresh {
 	width: 30px;
 	height: 30px;
@@ -53,6 +63,7 @@ button {
 	font-size: 15px;
 	line-height: 1;
 }
+#settings:hover,
 #refresh:hover {
 	background: #262b35;
 }
@@ -123,6 +134,30 @@ button {
 	text-overflow: ellipsis;
 }
 .badge.filename {
+	color: #8ab4f8;
+}
+
+/* Per-video "audio only" override. Defaults to the global setting and
+   resets with it on every re-render (see makeRow in popup.js). */
+.audio-toggle {
+	flex: 0 0 auto;
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	font-size: 11px;
+	color: #9aa0a6;
+	cursor: pointer;
+	user-select: none;
+	white-space: nowrap;
+}
+.audio-toggle input {
+	margin: 0;
+	width: 14px;
+	height: 14px;
+	accent-color: #3d6ef0;
+	cursor: pointer;
+}
+.audio-toggle input:checked + span {
 	color: #8ab4f8;
 }
 

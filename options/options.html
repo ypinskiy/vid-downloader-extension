@@ -1,0 +1,51 @@
+<!doctype html>
+<html>
+
+<head>
+	<meta charset="utf-8" />
+	<title>Settings — Page Video Downloader</title>
+	<link rel="stylesheet" href="options.css" />
+</head>
+
+<body>
+	<main>
+		<h1>Settings</h1>
+		<p class="intro">
+			Changes are saved automatically and apply to the next download.
+		</p>
+
+		<section>
+			<h2>Download location</h2>
+			<p class="desc">
+				Files always land in your browser's download folder. Optionally file
+				them into a subfolder — it is created for you if it does not exist yet.
+			</p>
+			<label for="folder">Subfolder</label>
+			<input id="folder" type="text" spellcheck="false" autocomplete="off"
+				placeholder="e.g. Videos/MyChannel" />
+			<p class="hint">
+				Leave empty for the default download location. Use <code>/</code> for
+				nested folders (e.g. <code>Videos/2026</code>).
+			</p>
+		</section>
+
+		<section>
+			<h2>Audio</h2>
+			<label class="check">
+				<input id="audioOnly" type="checkbox" />
+				<span class="check-text">
+					<span class="check-label">Save videos as audio only</span>
+					<span class="desc">
+						Extracts the audio track of each video and saves it as a
+						<code>.wav</code> file instead of the video itself.
+					</span>
+				</span>
+			</label>
+		</section>
+
+		<p id="status" class="status" role="status"></p>
+	</main>
+	<script src="options.js"></script>
+</body>
+
+</html>

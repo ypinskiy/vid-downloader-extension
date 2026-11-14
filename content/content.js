@@ -540,12 +540,14 @@
 		return btoa(bin);
 	}
 
-	function streamDownload(chunks, total, mime, filename, videoId) {
+	function streamDownload(chunks, total, mime, filename, videoId, audioOnly) {
 		const jobId = newJobId();
 		return chrome.runtime
 			// videoId lets the background attribute the transfer's progress
-			// to the right row in the popup.
-			.sendMessage({ type: 'downloadStart', jobId, total, mime, filename, videoId })
+			// to the right row in the popup. audioOnly ("save as audio
+			// only"): the background decodes the audio track and saves a
+			// .wav when the stream is complete.
+			.sendMessage({ type: 'downloadStart', jobId, total, mime, filename, videoId, audioOnly: !!audioOnly })
 			.then(() => new Promise((resolve, reject) => {
 				const port = chrome.runtime.connect({ name: 'videoStream', jobId });
 				let settled = false;
@@ -587,7 +589,7 @@
 	    there) and as a fallback for direct http(s) URLs (best Referer
 	    fidelity). `report` (optional) is called with (received, total) as
 	    the body is read, so the popup's progress bar tracks the fetch. */
-	async function fetchAndShip(url, filename, videoId, report) {
+	async function fetchAndShip(url, filename, videoId, report, audioOnly) {
 		const blob = await fetchVideo(url, report);
 		const mime = blob.type || 'application/octet-stream';
 		const buffer = await blob.arrayBuffer();
@@ -595,7 +597,7 @@
 		for (let i = 0; i < buffer.byteLength; i += CHUNK_SIZE) {
 			chunks.push(new Uint8Array(buffer, i, Math.min(CHUNK_SIZE, buffer.byteLength - i)));
 		}
-		await streamDownload(chunks, buffer.byteLength, mime, filename, videoId);
+		await streamDownload(chunks, buffer.byteLength, mime, filename, videoId, audioOnly);
 	}
 
 	/** Progress callback for the in-page fetch path: the content script
@@ -671,13 +673,16 @@
 		const src = resolveSrc(video);
 		if (!src) throw new Error('This video has no source yet. If it is streaming, play it briefly and try again.');
 		const filename = opts.filename || 'video';
+		const audioOnly = !!(opts && opts.audioOnly);
 		const report = makeProgressReporter(entry);
 
 		// 1) MediaSource blob: use the segments captured from appendBuffer.
+		//    For an audio-only save the background decodes the audio track
+		//    from the captured stream and saves a .wav instead.
 		const rec = src.startsWith('blob:') ? mseStore.get(src) : undefined;
 		if (rec && rec.chunks.length) {
 			const mime = (rec.mimeType || 'video/mp4').split(';')[0].trim();
-			await streamDownload(rec.chunks, rec.bytes, mime, filename, entry.id);
+			await streamDownload(rec.chunks, rec.bytes, mime, filename, entry.id, audioOnly);
 			return { ok: true, source: 'media-source', truncated: rec.truncated };
 		}
 
@@ -690,6 +695,33 @@
 		//    slower fallbacks below. videoId rides along so the background
 		//    can push this download's progress to the popup.
 		if (/^https?:/i.test(src)) {
+			// An audio-only save cannot use the browser-driven direct
+			// download (it would save the video file as-is): fetch the
+			// bytes here and let the background decode the audio track.
+			if (audioOnly) {
+				try {
+					await fetchAndShip(src, filename, entry.id, report, audioOnly);
+					return { ok: true, source: 'fetch' };
+				} catch {
+					// Cross-origin fetch blocked (CORS) -> the background
+					// fetches the URL in the extension context and converts
+					// the audio track there.
+					try {
+						const resp = await chrome.runtime.sendMessage({
+							type: 'downloadViaBackground',
+							url: src,
+							filename,
+							videoId: entry.id,
+							audioOnly,
+						});
+						if (resp && resp.ok) return { ok: true, source: 'background' };
+						throw new Error((resp && resp.error) || 'Background audio extraction failed');
+					} catch (bgErr) {
+						throw new Error(`Could not extract audio: ${bgErr.message || bgErr}`);
+					}
+				}
+			}
+
 			let directErr = null;
 			try {
 				const resp = await chrome.runtime.sendMessage({

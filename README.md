@@ -39,6 +39,28 @@ The extension tries each strategy in order and uses the first one that works:
    *optional* host permission: when you click Download on a directly linked
    video, Chrome asks once (blob:/MSE videos never trigger it).
 
+## Settings
+
+The settings page (gear button in the popup, or the extension's *Options*)
+persists its options in `chrome.storage.local`; they apply to the next
+download, no reload needed.
+
+- **Download location** — files always land in the browser's download
+  folder (an extension cannot change that root); optionally they are filed
+  into a subfolder (e.g. `Videos/MyChannel`), created automatically.
+- **Save videos as audio only** — extracts the audio track of each video
+  and saves it as a `.wav` file (16-bit PCM, decoded with the Web Audio
+  API). The download button is labeled **Audio** while it is on. This
+  path always goes through the in-memory strategies (the browser-driven
+  direct download would save the video file as-is), and fails with a clear
+  error when the video has no decodable audio track.
+
+Each video row in the popup has a per-video **audio** toggle that
+overrides this for that one download (e.g. save just one video as audio
+while the rest stay full video). It defaults to the setting above and is
+deliberately temporary: it resets to the setting every time the popup is
+reopened or the list is re-scanned.
+
 ## Filenames
 
 The title shown for a video is the highest-weighted of the page's candidate
@@ -62,7 +84,8 @@ spaces are stripped, and reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
 
 ## Permissions
 
-- `downloads` — save files.
+- `downloads` — save files (and file them into the configured subfolder).
+- `storage` — persist the settings (download location, audio-only mode).
 - `tabs` — read the active tab.
 - `webNavigation` — keep the icon badge accurate when frames navigate.
 - `alarms` — keep the service worker alive while a download is in flight.

@@ -11,13 +11,28 @@ let activeTab = null;
 let tabTitle = 'video';
 let tabHostname = '';
 
+/* Settings (written by the options page, read fresh on every open).
+   audioOnly changes what a Download click asks for; the download folder
+   is applied by the background at save time (no popup involvement). */
+let audioOnly = false;
 
 /* Small helper so all logs are easy to filter in DevTools */
 const log = (...args) => console.log('[video-dl popup]', ...args);
 const logErr = (...args) => console.error('[video-dl popup]', ...args);
 
 $('#refresh').addEventListener('click', () => main());
+$('#settings').addEventListener('click', () => chrome.runtime.openOptionsPage());
 main();
+
+async function loadSettings() {
+	try {
+		const { settings } = await chrome.storage.local.get('settings');
+		audioOnly = !!(settings && settings.audioOnly);
+		$('#audioNote').hidden = !audioOnly;
+	} catch {
+		audioOnly = false;
+	}
+}
 
 async function main() {
 	log('main() started');
@@ -40,6 +55,7 @@ async function main() {
 		return;
 	}
 
+	await loadSettings(); // before renderList: the button label depends on it
 	setStatus('Scanning…');
 	hideEmpty();
 
@@ -252,6 +268,26 @@ function makeRow(video) {
 	applyStatusToButton(btn, video.status);
 	btn.addEventListener('click', () => handleDownload(btn, video));
 
+	// Per-video override of the global audio-only setting: defaults to it,
+	// and resets to it every time the list is re-rendered (refresh button
+	// or a new popup open) — it is deliberately kept in the popup's DOM
+	// only, so it never outlives the current view.
+	const audioToggle = document.createElement('label');
+	audioToggle.className = 'audio-toggle';
+	const audioCb = document.createElement('input');
+	audioCb.type = 'checkbox';
+	audioCb.checked = audioOnly;
+	audioCb.title = 'Save this video as audio only (.wav)';
+	const audioSpan = document.createElement('span');
+	audioSpan.textContent = 'audio';
+	audioToggle.append(audioCb, audioSpan);
+	audioCb.addEventListener('change', () => {
+		// Keep the button label in step; terminal states keep their own.
+		if (!btn.disabled && !btn.classList.contains('error')) {
+			btn.textContent = audioCb.checked ? 'Audio' : 'Download';
+		}
+	});
+
 	// Progress bar below the video's row. Hidden unless this video is
 	// downloading (and briefly after, to show the end state). Its width
 	// tracks the real transfer — see the "download progress" section.
@@ -262,11 +298,19 @@ function makeRow(video) {
 	fill.className = 'fill';
 	progress.appendChild(fill);
 
-	li.append(thumb, meta, btn, progress);
+	li.append(thumb, meta, audioToggle, btn, progress);
 	if (video.status && video.status.state === 'downloading') {
 		startProgressBar(li);
 	}
 	return li;
+}
+
+/** The audio-only mode a click on this button would use: the row's
+    per-video toggle when it has one, else the global setting. */
+function audioModeFor(btn) {
+	const row = btn.closest && btn.closest('.row');
+	const cb = row && row.querySelector('.audio-toggle input');
+	return cb ? cb.checked : audioOnly;
 }
 
 /** Set the download button from the video's stored status. The status
@@ -278,7 +322,8 @@ function applyStatusToButton(btn, status) {
 	btn.classList.remove('done', 'error');
 	btn.disabled = false;
 	btn.title = '';
-	btn.textContent = 'Download';
+	// Audio-only saves a .wav, so the button says so up front.
+	btn.textContent = audioModeFor(btn) ? 'Audio' : 'Download';
 	if (st.state === 'downloading') {
 		btn.textContent = 'Working…';
 		btn.disabled = true;
@@ -389,6 +434,14 @@ function usableBase(name) {
 
 function extensionFor(mime) {
 	return MIME_EXT[(mime || '').split(';')[0].trim().toLowerCase()] || null;
+}
+
+/** Swap the extension for .wav (audio-only mode saves a WAV file).
+    Mirrors ensureWavName in the background, so the name the button
+    shows is the name that lands on disk. */
+function ensureWavName(filename) {
+	const stem = String(filename || '').replace(/\.[a-z0-9]{2,5}$/i, '').trim();
+	return (stem || 'audio') + '.wav';
 }
 
 function baseNameFromUrl(src) {
@@ -759,9 +812,13 @@ async function ensureHostPermission() {
 }
 
 async function handleDownload(btn, video) {
-	const filename = buildFilename(video);
+	// The row's per-video toggle wins over the global setting for this
+	// download (it defaults to the setting and resets on every re-render).
+	const audio = audioModeFor(btn);
+	// Audio-only mode saves a .wav, so swap the extension now.
+	const filename = audio ? ensureWavName(buildFilename(video)) : buildFilename(video);
 	const row = btn.closest('.row');
-	log(`download requested: frameId=${video.frameId} id=${video.id} kind=${video.kind}`);
+	log(`download requested: frameId=${video.frameId} id=${video.id} kind=${video.kind} audioOnly=${audio}`);
 	progressByKey.delete(progressKey(video.frameId, video.id)); // fresh start (also on retry)
 	applyStatusToButton(btn, { state: 'downloading', filename });
 	startProgressBar(row);
@@ -776,7 +833,7 @@ async function handleDownload(btn, video) {
 
 		const resp = await chrome.tabs.sendMessage(
 			activeTab.id,
-			{ type: 'downloadVideo', id: video.id, filename },
+			{ type: 'downloadVideo', id: video.id, filename, audioOnly: audio },
 			{ frameId: video.frameId }
 		);
 		log('download response:', resp);
