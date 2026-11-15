@@ -1,9 +1,13 @@
-/* Smoke test for the per-video "audio" toggle in the popup:
-   - the toggle defaults to the global audio-only setting;
+/* Smoke tests for the popup's per-video controls and naming:
+   - the audio toggle defaults to the global audio-only setting;
    - checking/unchecking it flips that video's download between
      audio-only (.wav) and full video, and the button label follows;
    - the download message carries the row's choice, not the global one;
-   - re-rendering (refresh) resets the toggle to the global setting.
+   - re-rendering (refresh) resets the toggle to the global setting;
+   - the per-video rename (✎) wins over the derived filename;
+   - the filename pattern and site folders shape the final name;
+   - Download-all starts every idle row, paced by maxConcurrent;
+   - a click on the in-flight row sends cancelDownload.
    Run: node tools/test-popup-audio-toggle.mjs */
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -93,10 +97,10 @@ function query(root, sel) {
 
 /* ---------- popup environment ---------- */
 
-function makePopupEnv({ audioOnly = false } = {}) {
+function makePopupEnv({ audioOnly = false, settings = null, videos = null, holdDownloads = false } = {}) {
 	const sent = []; // chrome.tabs.sendMessage / runtime.sendMessage payloads
 
-	const video = {
+	const defaultVideo = {
 		id: 'v1',
 		title: 'Test Video',
 		titleFromPage: true,
@@ -111,9 +115,11 @@ function makePopupEnv({ audioOnly = false } = {}) {
 		thumbnail: 'data:image/jpeg;base64,AAAA',
 		status: { state: 'idle', filename: null, error: null, source: null, truncated: false },
 	};
+	const videoList = videos || [defaultVideo];
+	const storedSettings = settings || { downloadFolder: '', audioOnly };
 
 	const byId = {};
-	for (const id of ['status', 'list', 'empty', 'audioNote', 'refresh', 'settings']) {
+	for (const id of ['status', 'list', 'empty', 'audioNote', 'refresh', 'settings', 'downloadAll']) {
 		const el = makeEl(id === 'list' ? 'ul' : 'div');
 		el.id = id;
 		byId[id] = el;
@@ -135,7 +141,10 @@ function makePopupEnv({ audioOnly = false } = {}) {
 			query: async () => [{ id: 42, url: 'https://example.com/', title: 'Example' }],
 			sendMessage: async (_tabId, msg) => {
 				sent.push(msg);
-				if (msg.type === 'listVideos') return { ok: true, videos: [video] };
+				if (msg.type === 'listVideos') return { ok: true, videos: videoList };
+				// A held download never settles, so the row stays in its
+				// in-flight (Cancel) state for the cancel tests.
+				if (msg.type === 'downloadVideo' && holdDownloads) return new Promise(() => { });
 				return { ok: true, source: 'fetch' };
 			},
 			reload: async () => { },
@@ -152,7 +161,7 @@ function makePopupEnv({ audioOnly = false } = {}) {
 			onAdded: { addListener: () => { } },
 		},
 		storage: {
-			local: { get: async () => ({ settings: { downloadFolder: '', audioOnly } }) },
+			local: { get: async () => ({ settings: storedSettings }) },
 			onChanged: { addListener: () => { } },
 		},
 	};
@@ -164,7 +173,12 @@ function makePopupEnv({ audioOnly = false } = {}) {
 		Date,
 		setTimeout, clearTimeout,
 		Promise,
-		URL: { createObjectURL: () => 'blob:fake', revokeObjectURL: () => { } },
+		// The real URL constructor (popup.js parses the tab URL for the
+		// hostname) plus the object-URL statics (thumbnail splicing).
+		URL: Object.assign(
+			function URL(input, base) { return new globalThis.URL(input, base); },
+			{ createObjectURL: () => 'blob:fake', revokeObjectURL: () => { } },
+		),
 		Blob,
 	};
 	vm.createContext(sandbox);
@@ -175,12 +189,18 @@ function makePopupEnv({ audioOnly = false } = {}) {
 		sent,
 		/** The single rendered video row (li.row). */
 		get row() { return query(body, '.row'); },
+		/** All rendered rows, in DOM order. */
+		rows: () => walk(body).filter((el) => clsOf(el).includes('row')),
 		toggleInput: () => query(query(body, '.row'), '.audio-toggle input'),
 		downloadBtn: () => query(query(body, '.row'), '.download'),
+		downloadBtnOf: (row) => query(row, '.download'),
+		renameOpen: (row) => query(row, '.rename-open'),
+		renameInput: (row) => query(row, '.rename input'),
 		/** Latest downloadVideo message sent to the content script. */
 		lastDownloadMsg() {
 			return [...sent].reverse().find((m) => m.type === 'downloadVideo');
 		},
+		downloadMsgs: () => sent.filter((m) => m.type === 'downloadVideo'),
 	};
 }
 
@@ -244,4 +264,118 @@ function makePopupEnv({ audioOnly = false } = {}) {
 	console.log('4) refresh  ->  per-video choice reset to the setting  OK');
 }
 
-console.log('\nall popup audio-toggle tests passed');
+// 5) rename (✎): the name the user typed wins over the derived one, and
+//    the extension is appended when missing
+{
+	const env = makePopupEnv();
+	await settle();
+	const row = env.row;
+	env.renameOpen(row).listeners.click(); // opens the inline editor
+	const input = env.renameInput(row);
+	input.value = 'My custom name';
+	input.listeners.keydown({ key: 'Enter' }); // commit
+	assert.strictEqual(row.querySelector('.rename').hidden, true, 'editor closed after commit');
+
+	env.downloadBtn().listeners.click();
+	await settle();
+	const msg = env.lastDownloadMsg();
+	assert.strictEqual(msg.filename, 'My custom name.mp4', 'override + extension appended');
+	console.log('5) rename  ->  the typed name wins over the derived one  OK');
+}
+
+// 6) filename pattern + site folders shape the requested name
+{
+	const env = makePopupEnv({
+		settings: { downloadFolder: '', audioOnly: false, filenamePattern: '{title} [{host}]', siteFolders: true },
+	});
+	await settle();
+	env.downloadBtn().listeners.click();
+	await settle();
+	const msg = env.lastDownloadMsg();
+	assert.strictEqual(msg.filename, 'example.com/Test Video [example.com].mp4',
+		'site folder + pattern expansion');
+	console.log('6) pattern + site folders  ->  shape the requested name  OK');
+}
+
+// 7) audio + MP3 setting: the requested extension follows the format
+{
+	const env = makePopupEnv({
+		settings: { downloadFolder: '', audioOnly: false, audioFormat: 'mp3' },
+	});
+	await settle();
+	const cb = env.toggleInput();
+	cb.checked = true;
+	cb.listeners.change();
+	env.downloadBtn().listeners.click();
+	await settle();
+	const msg = env.lastDownloadMsg();
+	assert.strictEqual(msg.filename, 'Test Video.mp3', '.mp3 for the MP3 setting');
+	console.log('7) audio + MP3 setting  ->  .mp3 requested  OK');
+}
+
+const makeV = (id, title) => ({
+	id,
+	title,
+	titleFromPage: true,
+	titleCandidates: [{ text: title, domWeight: 100 }],
+	src: `blob:http://example.com/${id}`,
+	kind: 'blob',
+	mime: 'video/mp4',
+	size: null,
+	duration: 10,
+	thumbnail: 'data:image/jpeg;base64,AAAA',
+	status: { state: 'idle', filename: null, error: null, source: null, truncated: false },
+});
+
+// 8) Download-all starts every idle row, paced by maxConcurrent (the
+//    held downloads never settle, so a pool of 1 starts exactly one)
+{
+	const two = [makeV('v1', 'First'), makeV('v2', 'Second')];
+
+	const env2 = makePopupEnv({
+		settings: { audioOnly: false, maxConcurrent: 2 },
+		videos: two,
+		holdDownloads: true,
+	});
+	await settle();
+	assert.strictEqual(env2.rows().length, 2, 'two rows rendered');
+	env2.byId.downloadAll.listeners.click();
+	await settle();
+	assert.strictEqual(env2.downloadMsgs().length, 2, 'pool of 2 -> both rows started');
+
+	const env1 = makePopupEnv({
+		settings: { audioOnly: false, maxConcurrent: 1 },
+		videos: two,
+		holdDownloads: true,
+	});
+	await settle();
+	env1.byId.downloadAll.listeners.click();
+	await settle();
+	assert.strictEqual(env1.downloadMsgs().length, 1,
+		'pool of 1 -> the second row waits for the (never finishing) first');
+	console.log('8) download-all  ->  starts idle rows, paced by maxConcurrent  OK');
+}
+
+// 9) an in-flight row: the button is an enabled Cancel; clicking it sends
+//    cancelDownload and settles the row as canceled
+{
+	const env = makePopupEnv({ holdDownloads: true });
+	await settle();
+	const btn = env.downloadBtn();
+	btn.listeners.click(); // start (held in flight)
+	await settle();
+	assert.strictEqual(btn.textContent, 'Cancel', 'in-flight button is the cancel button');
+	assert.strictEqual(btn.disabled, false, 'still enabled (it is the cancel button)');
+	assert(btn.classList.contains('cancel'), 'carries the cancel class');
+
+	btn.listeners.click(); // cancel
+	await settle();
+	const cancelMsg = [...env.sent].reverse().find((m) => m.type === 'cancelDownload');
+	assert(cancelMsg, 'cancelDownload sent to the background');
+	assert.strictEqual(cancelMsg.videoId, 'v1');
+	assert.strictEqual(btn.textContent, 'Retry', 'row settled on the error state');
+	assert(/canceled/i.test(btn.title || ''), 'the canceled error is on the button');
+	console.log('9) cancel  ->  cancelDownload sent, row settled as canceled  OK');
+}
+
+console.log('\nall popup tests passed');

@@ -489,6 +489,13 @@
 
 	/* ---------- downloading ---------- */
 
+	/** True when a failed transfer was CANCELED by the user. Unlike an
+	    ordinary failure, a cancellation must stop the strategy chain —
+	    falling through would just start another download of the same
+	    video. All cancel paths (stream result, chrome.downloads.cancel,
+	    the background fetch flag) surface with this message. */
+	const isCanceledError = (e) => /cancel/i.test(String((e && e.message) || e || ''));
+
 	const newJobId = () =>
 		(typeof crypto !== 'undefined' && crypto.randomUUID)
 			? crypto.randomUUID()
@@ -702,7 +709,8 @@
 				try {
 					await fetchAndShip(src, filename, entry.id, report, audioOnly);
 					return { ok: true, source: 'fetch' };
-				} catch {
+				} catch (e) {
+					if (isCanceledError(e)) throw e; // canceled: no fallbacks
 					// Cross-origin fetch blocked (CORS) -> the background
 					// fetches the URL in the extension context and converts
 					// the audio track there.
@@ -732,6 +740,9 @@
 			} catch (e) {
 				directErr = (e && e.message) || String(e);
 			}
+			// A canceled direct download is final: the user does not want
+			// the file, so the fallbacks must not start downloading it.
+			if (directErr && isCanceledError(directErr)) throw new Error(directErr);
 
 			// 3) Fallback: fetch from the page context (best Referer
 			//    fidelity, keeps cookies) and ship the bytes to the
@@ -739,7 +750,8 @@
 			try {
 				await fetchAndShip(src, filename, entry.id, report);
 				return { ok: true, source: 'fetch' };
-			} catch {
+			} catch (e) {
+				if (isCanceledError(e)) throw e; // canceled: no fallbacks
 				// 4) Cross-origin fetch blocked (CORS) -> let the background
 				//    fetch the URL in the extension context. Saving via an
 				//    object URL there guarantees our filename.

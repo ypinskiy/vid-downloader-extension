@@ -35,7 +35,7 @@ function makeFakeAudio() {
 	};
 }
 
-function makeBgEnv({ folder = '', fakeAudio = null, pageFetch = null } = {}) {
+function makeBgEnv({ folder = '', fakeAudio = null, pageFetch = null, extraSettings = null, lamejs = null } = {}) {
 	const sent = [];
 	const changeListeners = [];
 	const progressListeners = [];
@@ -43,6 +43,7 @@ function makeBgEnv({ folder = '', fakeAudio = null, pageFetch = null } = {}) {
 	const connectListeners = [];
 	const downloadCalls = [];
 	const updateCalls = [];
+	const cancelCalls = [];
 	let savedBlob = null;
 
 	const chrome = {
@@ -68,13 +69,14 @@ function makeBgEnv({ folder = '', fakeAudio = null, pageFetch = null } = {}) {
 		permissions: { contains: async () => true, request: async () => true },
 		storage: {
 			local: {
-				get: async () => ({ settings: { downloadFolder: folder, audioOnly: false } }),
+				get: async () => ({ settings: { downloadFolder: folder, audioOnly: false, ...(extraSettings || {}) } }),
 				set: async () => { },
 			},
 			onChanged: { addListener: () => { } },
 		},
 		downloads: {
 			download: async (opts) => { downloadCalls.push(opts); return 5; },
+			cancel: async (id) => { cancelCalls.push(id); },
 			onChanged: {
 				addListener: (fn) => changeListeners.push(fn),
 				removeListener: (fn) => { const i = changeListeners.indexOf(fn); if (i >= 0) changeListeners.splice(i, 1); },
@@ -101,13 +103,14 @@ function makeBgEnv({ folder = '', fakeAudio = null, pageFetch = null } = {}) {
 		Blob, atob, btoa,
 	};
 	if (fakeAudio) {
-		// decodeAudioData is what audioOnlyToWavBlob() relies on.
+		// decodeAudioData is what decodeAudioTrack() relies on.
 		sandbox.AudioContext = function AudioContext() {
 			this.decodeAudioData = async () => fakeAudio;
 			this.close = () => Promise.resolve();
 		};
 	}
 	if (pageFetch) sandbox.fetch = pageFetch;
+	if (lamejs) sandbox.lamejs = lamejs; // stands in for vendor/lame.min.js
 	vm.createContext(sandbox);
 	vm.runInContext(BG, sandbox);
 
@@ -119,6 +122,7 @@ function makeBgEnv({ folder = '', fakeAudio = null, pageFetch = null } = {}) {
 		sent,
 		downloadCalls,
 		updateCalls,
+		cancelCalls,
 		get savedBlob() { return savedBlob; },
 		callMessage(msg, onResponse, s = sender) {
 			for (const fn of msgListeners) fn(msg, s, onResponse);
@@ -289,7 +293,142 @@ function assertWav(w, { size, dataSize, channels, sampleRate } = {}) {
 	console.log('5) background fetch + audioOnly  ->  .wav saved  OK');
 }
 
-// 6) ensureWavName: swap the extension, keep the stem, default to 'audio'
+// 6) conflict handling + save-as dialog from the settings page reach
+//    chrome.downloads on the browser-driven path
+{
+	const env = makeBgEnv({ extraSettings: { conflictAction: 'overwrite', saveAs: true } });
+	let response = null;
+	env.callMessage({ type: 'downloadDirect', url: MP4, filename: 'v.mp4', videoId: 'vconf' },
+		(r) => { response = r; });
+	await flush();
+	assert.strictEqual(env.downloadCalls.length, 1, 'download requested');
+	assert.strictEqual(env.downloadCalls[0].conflictAction, 'overwrite', 'conflictAction from settings');
+	assert.strictEqual(env.downloadCalls[0].saveAs, true, 'saveAs from settings');
+	env.fireState(5, 'complete');
+	await flush();
+	assert(response && response.ok === true, 'still completes as before');
+	console.log('6) direct + conflict settings  ->  chrome.downloads gets them  OK');
+}
+
+// 7) audio-only with MP3 format: the bundled encoder is used (fake lamejs
+//    in the sandbox), the blob is audio/mpeg, the name is .mp3, and the
+//    constructor got kbps (not bps)
+{
+	const ctorCalls = [];
+	function FakeMp3Encoder(channels, sampleRate, kbps) {
+		ctorCalls.push({ channels, sampleRate, kbps });
+		this.encodeBuffer = () => new Int8Array(32); // one MP3 frame
+		this.flush = () => new Int8Array(8);        // the tail
+	}
+	const env = makeBgEnv({
+		folder: FOLDER,
+		fakeAudio: makeFakeAudio(),
+		extraSettings: { audioFormat: 'mp3', mp3Bitrate: 128, conflictAction: 'prompt' },
+		lamejs: { Mp3Encoder: FakeMp3Encoder },
+	});
+	env.callMessage({ type: 'downloadStart', jobId: 'jmp3', total: 8,
+		mime: 'video/mp4', filename: 'clip.mp4', videoId: 'vmp3', audioOnly: true }, () => { });
+	const port = env.openStreamPort('jmp3');
+	port._onMessage({ type: 'chunk', data: new Uint8Array(4) });
+	port._onMessage({ type: 'chunk', data: new Uint8Array(4) });
+	port._onMessage({ type: 'done' });
+	await flush();
+	env.fireState(5, 'complete'); // the saveBlob() inside finishJob waits for it
+	await flush();
+
+	assert(port.postMessages.some((m) => m && m.ok === true), 'result posted on the port');
+	assert(env.savedBlob, 'a blob was saved');
+	assert.strictEqual(env.savedBlob.type, 'audio/mpeg');
+	assert.strictEqual(env.savedBlob.size, 40, 'encoded bytes (32 + flush 8)');
+	assert.strictEqual(env.downloadCalls[0].filename, `${FOLDER}/clip.mp3`, '.mp3 name + subfolder');
+	assert.strictEqual(env.downloadCalls[0].conflictAction, 'prompt', 'conflict settings apply on this path too');
+	assert.strictEqual(ctorCalls.length, 1, 'encoder constructed once');
+	assert.deepStrictEqual(ctorCalls[0], { channels: 2, sampleRate: 8000, kbps: 128 },
+		'Mp3Encoder(channels, sampleRate, kbps)');
+	console.log('7) chunk stream + MP3  ->  lamejs used, audio/mpeg saved  OK');
+}
+
+// 8) cancelDownload on an in-flight chunk stream: the stream port gets a
+//    canceled result (the content script reports it, not "lost connection")
+{
+	const env = makeBgEnv();
+	env.callMessage({ type: 'downloadStart', jobId: 'jcan', total: 100,
+		mime: 'video/mp4', filename: 'c.mp4', videoId: 'vcan' }, () => { });
+	const port = env.openStreamPort('jcan');
+	port._onMessage({ type: 'chunk', data: new Uint8Array(4) });
+	env.callMessage({ type: 'cancelDownload', videoId: 'vcan' }, () => { });
+	await flush();
+	assert(port.postMessages.some((m) => m && m.type === 'result' && m.ok === false && /cancel/i.test(m.error || '')),
+		'canceled result posted on the port');
+	console.log('8) cancelDownload (stream)  ->  canceled result on the port  OK');
+}
+
+// 9) cancelDownload on a browser-driven download: chrome.downloads.cancel
+//    is called with the tracked id, and the save reports "canceled"
+{
+	const env = makeBgEnv();
+	let response = null;
+	env.callMessage({ type: 'downloadDirect', url: MP4, filename: 'v.mp4', videoId: 'vbcan' },
+		(r) => { response = r; });
+	await flush();
+	assert.strictEqual(env.downloadCalls.length, 1, 'download in flight');
+	assert(response === null, 'still waiting for the final state');
+	env.callMessage({ type: 'cancelDownload', videoId: 'vbcan' }, () => { });
+	await flush();
+	assert.deepStrictEqual(env.cancelCalls, [5], 'chrome.downloads.cancel called with the tracked id');
+	env.fireState(5, 'canceled'); // the browser reports the canceled state
+	await flush();
+	assert(response && response.ok === false, 'reported as a failure');
+	assert(/cancel/i.test((response && response.error) || ''), 'canceled error message');
+	console.log('9) cancelDownload (browser)  ->  downloads.cancel called, canceled error  OK');
+}
+
+// 10) cancelDownload on an in-flight background fetch: the read loop stops
+//     and nothing is saved. The mock reader hangs on its second read, so
+//     the cancel flag is what makes the loop bail (the AbortController in
+//     real code stops the pending read immediately; the mock ignores it).
+{
+	// Chunk 1 arrives at once; chunk 2 is held behind a gate. When the
+	// test releases it, the read loop's NEXT flag check (top of the
+	// iteration) sees the cancel and bails — exactly what the
+	// AbortController does instantly for a real pending read.
+	const first = new Uint8Array(1024);
+	const second = new Uint8Array(1024);
+	let i = 0;
+	let release = null;
+	const gate = new Promise((r) => { release = r; });
+	const pageFetch = async () => ({
+		ok: true,
+		headers: { get: (k) => (String(k).toLowerCase() === 'content-length' ? '2048' : null) },
+		body: {
+			getReader: () => ({
+				read: async () => {
+					if (i === 0) { i = 1; return { value: first }; }
+					if (i === 1) { i = 2; await gate; return { value: second }; }
+					return { done: true };
+				},
+				cancel: async () => { },
+			}),
+		},
+	});
+	const env = makeBgEnv({ pageFetch });
+	let response = null;
+	env.callMessage({ type: 'downloadViaBackground', url: MP4, filename: 'bg.mp4', videoId: 'vhang' },
+		(r) => { response = r; });
+	await flush(); // first chunk read, second read pending
+	assert(response === null, 'still in flight');
+	env.callMessage({ type: 'cancelDownload', videoId: 'vhang' }, () => { });
+	await flush();
+	assert(response === null, 'waits for the read loop to notice the flag');
+	release(); // let the pending read settle -> the next flag check bails
+	await flush();
+	assert(response && response.ok === false, 'reported as a failure');
+	assert(/cancel/i.test((response && response.error) || ''), 'canceled error message');
+	assert.strictEqual(env.downloadCalls.length, 0, 'nothing was saved');
+	console.log('10) cancelDownload (bg fetch)  ->  stopped, nothing saved  OK');
+}
+
+// 11) ensureWavName: swap the extension, keep the stem, default to 'audio'
 //    (the real function, loaded in a bare context: top-level functions
 //    of a vm script are properties of that context's global object)
 {
@@ -315,14 +454,23 @@ function assertWav(w, { size, dataSize, channels, sampleRate } = {}) {
 	assert.strictEqual(fn('clip.mkv'), 'clip.wav');
 	assert.strictEqual(fn('audio'), 'audio.wav');
 	assert.strictEqual(fn(''), 'audio.wav');
-	console.log('6) ensureWavName  ->  extension swapped, stem kept  OK');
+	const fn3 = sandbox.ensureAudioName;
+	assert.strictEqual(typeof fn3, 'function', 'ensureAudioName is reachable');
+	assert.strictEqual(fn3('my video.mp4', 'mp3'), 'my video.mp3');
+	assert.strictEqual(fn3('clip.mkv', 'wav'), 'clip.wav');
+	assert.strictEqual(fn3('', 'mp3'), 'audio.mp3', 'empty stem defaults to "audio"');
+	console.log('11) ensureWavName / ensureAudioName  ->  extension swapped, stem kept  OK');
 }
 
 /* ================= content/content.js ================= */
 
 const CS = readFileSync(new URL('../content/content.js', import.meta.url), 'utf8');
 
-function makeContentEnv({ pageFetch }) {
+function makeContentEnv({
+	pageFetch,
+	directResponse = { ok: false, error: 'direct blocked' },
+	streamResult = { type: 'result', ok: true },
+}) {
 	const sent = [];
 	const onMessageListeners = [];
 
@@ -353,14 +501,14 @@ function makeContentEnv({ pageFetch }) {
 			onMessage: { addListener: (fn) => onMessageListeners.push(fn) },
 			sendMessage: async (msg) => {
 				sent.push(msg);
-				if (msg.type === 'downloadDirect') return { ok: false, error: 'direct blocked' };
+				if (msg.type === 'downloadDirect') return directResponse;
 				return { ok: true };
 			},
 			connect: () => {
 				const port = {
 					onMessage: { addListener: (fn) => { port._result = fn; } },
 					onDisconnect: { addListener: () => { } },
-					postMessage: (m) => { if (m.type === 'done') port._result({ type: 'result', ok: true }); },
+					postMessage: (m) => { if (m.type === 'done') port._result(streamResult); },
 					disconnect: () => { },
 				};
 				return port;
@@ -410,8 +558,8 @@ function makeStreamingFetch() {
 	});
 }
 
-// 7) audioOnly download: the browser-driven direct path is skipped (it
-//    would save the video as-is) and downloadStart carries the flag
+// 12) audioOnly download: the browser-driven direct path is skipped (it
+//     would save the video as-is) and downloadStart carries the flag
 {
 	const env = makeContentEnv({ pageFetch: makeStreamingFetch() });
 	const list = await env.send({ type: 'listVideos' });
@@ -423,10 +571,10 @@ function makeStreamingFetch() {
 		'no browser-driven direct download for audio-only saves');
 	const start = env.sent.find((m) => m.type === 'downloadStart');
 	assert.strictEqual(start.audioOnly, true, 'downloadStart carries audioOnly');
-	console.log('7) content audioOnly  ->  direct path skipped, flag on downloadStart  OK');
+	console.log('12) content audioOnly  ->  direct path skipped, flag on downloadStart  OK');
 }
 
-// 8) download WITHOUT audioOnly: the direct path is tried first (old order)
+// 13) download WITHOUT audioOnly: the direct path is tried first (old order)
 {
 	const env = makeContentEnv({ pageFetch: makeStreamingFetch() });
 	const list = await env.send({ type: 'listVideos' });
@@ -437,7 +585,44 @@ function makeStreamingFetch() {
 		'direct path still tried first without the setting');
 	const start = env.sent.find((m) => m.type === 'downloadStart');
 	assert.strictEqual(start.audioOnly, false, 'downloadStart audioOnly defaults to false');
-	console.log('8) content, no audioOnly  ->  direct path first (regression)  OK');
+	console.log('13) content, no audioOnly  ->  direct path first (regression)  OK');
+}
+
+// 14) a CANCELED direct download stops the strategy chain: the error is
+//     preserved and no fallback path is started (a cancel is not a
+//     failure the fallbacks should paper over)
+{
+	const env = makeContentEnv({
+		pageFetch: makeStreamingFetch(),
+		directResponse: { ok: false, error: 'Download was canceled.' },
+	});
+	const list = await env.send({ type: 'listVideos' });
+	const vid = list.videos[0].id;
+	const resp = await env.send({ type: 'downloadVideo', id: vid, filename: 'a.mp4' });
+	assert(resp && resp.ok === false, 'reported as a failure');
+	assert(/cancel/i.test((resp && resp.error) || ''), 'the canceled error is preserved');
+	assert.strictEqual(env.sent.some((m) => m.type === 'downloadStart'), false,
+		'no chunk-stream fallback after a cancel');
+	assert.strictEqual(env.sent.some((m) => m.type === 'downloadViaBackground'), false,
+		'no background fallback after a cancel');
+	console.log('14) content canceled direct  ->  chain stops, no fallback  OK');
+}
+
+// 15) a CANCELED audio-only in-page fetch also stops the chain (no
+//     background fallback), same rule
+{
+	const env = makeContentEnv({
+		pageFetch: makeStreamingFetch(),
+		streamResult: { type: 'result', ok: false, error: 'Download was canceled.' },
+	});
+	const list = await env.send({ type: 'listVideos' });
+	const vid = list.videos[0].id;
+	const resp = await env.send({ type: 'downloadVideo', id: vid, filename: 'a.wav', audioOnly: true });
+	assert(resp && resp.ok === false, 'reported as a failure');
+	assert(/cancel/i.test((resp && resp.error) || ''), 'the canceled error is preserved');
+	assert.strictEqual(env.sent.some((m) => m.type === 'downloadViaBackground'), false,
+		'no background fallback after a cancel');
+	console.log('15) content canceled audio fetch  ->  chain stops, no fallback  OK');
 }
 
 /* ================= options/options.js ================= */
@@ -446,9 +631,19 @@ const OPT = readFileSync(new URL('../options/options.js', import.meta.url), 'utf
 
 function makeOptionsEnv({ settings = null } = {}) {
 	const sets = [];
+	const input = () => ({ value: '', listeners: {}, addEventListener(t, fn) { this.listeners[t] = fn; } });
+	const check = () => ({ checked: false, listeners: {}, addEventListener(t, fn) { this.listeners[t] = fn; } });
+	const select = () => ({ value: '', listeners: {}, addEventListener(t, fn) { this.listeners[t] = fn; } });
 	const els = {
-		'#folder': { value: '', listeners: {}, addEventListener(t, fn) { this.listeners[t] = fn; } },
-		'#audioOnly': { checked: false, listeners: {}, addEventListener(t, fn) { this.listeners[t] = fn; } },
+		'#folder': input(),
+		'#siteFolders': check(),
+		'#pattern': input(),
+		'#conflict': select(),
+		'#saveAs': check(),
+		'#audioOnly': check(),
+		'#audioFormat': select(),
+		'#mp3Bitrate': select(),
+		'#maxConcurrent': select(),
 		'#status': { textContent: '', classList: { toggle: () => { } } },
 	};
 	const chrome = {
@@ -471,16 +666,16 @@ function makeOptionsEnv({ settings = null } = {}) {
 	return { els, sets };
 }
 
-// 9) options: existing settings load into the inputs
+// 16) options: existing settings load into the inputs
 {
 	const env = makeOptionsEnv({ settings: { downloadFolder: FOLDER, audioOnly: true } });
 	await flush();
 	assert.strictEqual(env.els['#folder'].value, FOLDER);
 	assert.strictEqual(env.els['#audioOnly'].checked, true);
-	console.log('9) options load  ->  persisted values shown  OK');
+	console.log('16) options load  ->  persisted values shown  OK');
 }
 
-// 10) options: the folder input is sanitized on save (separators, '.',
+// 17) options: the folder input is sanitized on save (separators, '.',
 //     '..', empty segments) and the checkbox is persisted
 {
 	const env = makeOptionsEnv();
@@ -495,7 +690,53 @@ function makeOptionsEnv({ settings = null } = {}) {
 	assert.strictEqual(env.sets[0].settings.audioOnly, true);
 	assert.strictEqual(env.els['#folder'].value, 'Videos/My Channel/x',
 		'sanitized value reflected in the input');
-	console.log('10) options save  ->  folder sanitized, audioOnly persisted  OK');
+	console.log('17) options save  ->  folder sanitized, audioOnly persisted  OK');
+}
+
+// 18) options: the new settings (naming, conflict, audio format, batch)
+//     load into the inputs
+{
+	const env = makeOptionsEnv({ settings: {
+		downloadFolder: FOLDER, audioOnly: true,
+		filenamePattern: '{title} [{host}]', siteFolders: true,
+		conflictAction: 'overwrite', saveAs: true,
+		audioFormat: 'mp3', mp3Bitrate: 128, maxConcurrent: 3,
+	} });
+	await flush();
+	assert.strictEqual(env.els['#pattern'].value, '{title} [{host}]');
+	assert.strictEqual(env.els['#siteFolders'].checked, true);
+	assert.strictEqual(env.els['#conflict'].value, 'overwrite');
+	assert.strictEqual(env.els['#saveAs'].checked, true);
+	assert.strictEqual(env.els['#audioFormat'].value, 'mp3');
+	assert.strictEqual(env.els['#mp3Bitrate'].value, '128');
+	assert.strictEqual(env.els['#maxConcurrent'].value, '3');
+	console.log('18) options load  ->  new settings shown  OK');
+}
+
+// 19) options: the new settings are validated on save (the pattern is
+//     trimmed, the concurrency is clamped to 1..4) and persisted
+{
+	const env = makeOptionsEnv();
+	await flush();
+	env.els['#pattern'].value = '  {title}  ';
+	env.els['#siteFolders'].checked = true;
+	env.els['#conflict'].value = 'prompt';
+	env.els['#saveAs'].checked = true;
+	env.els['#audioFormat'].value = 'mp3';
+	env.els['#mp3Bitrate'].value = '256';
+	env.els['#maxConcurrent'].value = '99'; // clamped to 4
+	env.els['#pattern'].listeners.input();
+	await new Promise((r) => setTimeout(r, 450)); // the debounce
+	assert.strictEqual(env.sets.length, 1, 'debounced into one save');
+	const s = env.sets[0].settings;
+	assert.strictEqual(s.filenamePattern, '{title}', 'pattern trimmed');
+	assert.strictEqual(s.siteFolders, true);
+	assert.strictEqual(s.conflictAction, 'prompt');
+	assert.strictEqual(s.saveAs, true);
+	assert.strictEqual(s.audioFormat, 'mp3');
+	assert.strictEqual(s.mp3Bitrate, 256);
+	assert.strictEqual(s.maxConcurrent, 4, 'maxConcurrent clamped to 4');
+	console.log('19) options save  ->  new settings validated + persisted  OK');
 }
 
 console.log('\nall settings tests passed');

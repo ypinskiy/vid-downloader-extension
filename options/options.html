@@ -27,6 +27,48 @@
 				Leave empty for the default download location. Use <code>/</code> for
 				nested folders (e.g. <code>Videos/2026</code>).
 			</p>
+			<label class="check">
+				<input id="siteFolders" type="checkbox" />
+				<span class="check-text">
+					<span class="check-label">Organize into site folders</span>
+					<span class="desc">
+						Save each video into a subfolder named after the page's host,
+						e.g. <code>Videos/example.com/clip.mp4</code> — stacked on top
+						of the subfolder above.
+					</span>
+				</span>
+			</label>
+		</section>
+
+		<section>
+			<h2>File naming</h2>
+			<p class="desc">
+				How downloaded files are named. The per-video pencil button in the
+				popup still overrides the name for a single video.
+			</p>
+			<label for="pattern">Filename pattern</label>
+			<input id="pattern" type="text" spellcheck="false" autocomplete="off"
+				placeholder="e.g. {title} [{host}] {date}" />
+			<p class="hint">
+				Tokens: <code>{title}</code> <code>{host}</code> <code>{date}</code>
+				<code>{time}</code> <code>{ext}</code>. Leave empty for the built-in
+				naming rules (page title, then source file name, then tab title).
+			</p>
+			<label for="conflict">When the filename already exists</label>
+			<select id="conflict">
+				<option value="uniquify">Keep both — number the new file (e.g. clip (1).mp4)</option>
+				<option value="overwrite">Replace the existing file</option>
+				<option value="prompt">Ask me each time (keep both or replace)</option>
+			</select>
+			<label class="check">
+				<input id="saveAs" type="checkbox" />
+				<span class="check-text">
+					<span class="check-label">Ask where to save each file</span>
+					<span class="desc">
+						Show the browser's "Save as" dialog before every download.
+					</span>
+				</span>
+			</label>
 		</section>
 
 		<section>
@@ -36,11 +78,41 @@
 				<span class="check-text">
 					<span class="check-label">Save videos as audio only</span>
 					<span class="desc">
-						Extracts the audio track of each video and saves it as a
-						<code>.wav</code> file instead of the video itself.
+						Extracts the audio track of each video and saves it as an
+						audio file instead of the video itself.
 					</span>
 				</span>
 			</label>
+			<label for="audioFormat">Audio format</label>
+			<select id="audioFormat">
+				<option value="wav">WAV — uncompressed, plays everywhere</option>
+				<option value="mp3">MP3 — much smaller files</option>
+			</select>
+			<label for="mp3Bitrate">MP3 bitrate</label>
+			<select id="mp3Bitrate">
+				<option value="128">128 kbps — smallest</option>
+				<option value="192">192 kbps — balanced</option>
+				<option value="256">256 kbps — best</option>
+			</select>
+			<p class="hint">
+				MP3 is encoded with a bundled encoder (lamejs, CBR) — no online
+				service involved.
+			</p>
+		</section>
+
+		<section>
+			<h2>Batch download</h2>
+			<label for="maxConcurrent">Maximum concurrent downloads</label>
+			<select id="maxConcurrent">
+				<option value="1">1 — one at a time</option>
+				<option value="2">2 at a time</option>
+				<option value="3">3 at a time</option>
+				<option value="4">4 at a time</option>
+			</select>
+			<p class="hint">
+				Used by the "Download all" button in the popup. More at once is faster
+				but uses more bandwidth and memory.
+			</p>
 		</section>
 
 		<p id="status" class="status" role="status"></p>

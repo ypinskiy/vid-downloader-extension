@@ -12,9 +12,14 @@ let tabTitle = 'video';
 let tabHostname = '';
 
 /* Settings (written by the options page, read fresh on every open).
-   audioOnly changes what a Download click asks for; the download folder
-   is applied by the background at save time (no popup involvement). */
+   audioOnly / the naming fields change what a Download click asks for;
+   the download folder, conflict handling and save-as are applied by the
+   background at save time (no popup involvement). */
 let audioOnly = false;
+let filenamePattern = ''; // '' = the built-in naming rules
+let siteFolders = false;  // save into a per-site subfolder (hostname)
+let audioFormat = 'wav';  // 'wav' | 'mp3'
+let maxConcurrent = 1;    // Download-all pool size (1..4)
 
 /* Small helper so all logs are easy to filter in DevTools */
 const log = (...args) => console.log('[video-dl popup]', ...args);
@@ -22,13 +27,25 @@ const logErr = (...args) => console.error('[video-dl popup]', ...args);
 
 $('#refresh').addEventListener('click', () => main());
 $('#settings').addEventListener('click', () => chrome.runtime.openOptionsPage());
+const downloadAllBtn = $('#downloadAll');
+if (downloadAllBtn) downloadAllBtn.addEventListener('click', downloadAll);
 main();
 
 async function loadSettings() {
 	try {
 		const { settings } = await chrome.storage.local.get('settings');
-		audioOnly = !!(settings && settings.audioOnly);
+		const s = settings || {};
+		audioOnly = !!s.audioOnly;
+		filenamePattern = String(s.filenamePattern || '');
+		siteFolders = !!s.siteFolders;
+		audioFormat = s.audioFormat === 'mp3' ? 'mp3' : 'wav';
+		maxConcurrent = Math.max(1, Math.min(4, Number(s.maxConcurrent) || 1));
 		$('#audioNote').hidden = !audioOnly;
+		// The note names the format that will actually be saved.
+		const note = $('#audioNote');
+		if (audioOnly && note && note.textContent) {
+			note.textContent = `♪ Audio-only mode: videos are saved as .${audioExt()} — pick the format in Settings`;
+		}
 	} catch {
 		audioOnly = false;
 	}
@@ -184,6 +201,13 @@ function pickBestTitle(video) {
 
 /* ---------------- rendering ---------------- */
 
+/** Per-row, popup-lifetime choices — never persisted (they die with the
+    view, like the per-video audio toggle): the user's rename of the
+    derived filename, and the video object the row was rendered from
+    (Download-all works on rows, not on a video list). */
+const filenameOverride = new WeakMap(); // row (li) -> name the user typed
+const rowVideo = new WeakMap();         // row (li) -> video object
+
 function renderList(videos) {
 	const list = $('#list');
 	list.innerHTML = '';
@@ -216,6 +240,7 @@ function makeRow(video) {
 	li.className = 'row';
 	li.dataset.frameId = video.frameId; // for applyPushedThumbnail() row matching
 	li.dataset.vidId = video.id;
+	rowVideo.set(li, video); // Download-all works on rows, not on a video list
 
 	const thumb = document.createElement('div');
 	thumb.className = 'thumb';
@@ -244,29 +269,48 @@ function makeRow(video) {
 	title.textContent = video.title;
 	title.title = video.title; // hover caption with the full title when it's clipped
 
-	const filename = displayFilename(video);
-	const badges = document.createElement('div');
-	badges.className = 'badges';
-	// Only badge the filename when it differs from the title above — otherwise
-	// it just repeats the title. A different name (e.g. a direct file URL that
+	// The filename badge always exists (a rename can un-hide it later) but
+	// is only shown when it differs from the title above — otherwise it
+	// just repeats the title. A different name (e.g. a direct file URL that
 	// will need renaming after the download) is worth showing on its own.
-	const showFilenameBadge = !filenameIsTitle(filename, video.title);
-	if (!showFilenameBadge) {
+	const filename = displayedFilename(li, video);
+	const filenameBadgeEl = badge(filename, 'filename');
+	filenameBadgeEl.hidden = filenameIsTitle(filename, video.title);
+	if (filenameBadgeEl.hidden) {
 		log(`filename badge hidden: "${filename}" repeats the title`);
 	}
+	const badges = document.createElement('div');
+	badges.className = 'badges';
 	badges.append(
 		badge(kindLabel(video.kind)),
 		...(video.duration ? [badge(formatDuration(video.duration))] : []),
 		...(video.size ? [badge(formatBytes(video.size), 'size')] : []),
-		...(showFilenameBadge ? [badge(filename, 'filename')] : [])
+		filenameBadgeEl
 	);
+
+	/** Re-point the badge at whatever the row's name is now (a rename
+	    committed in the inline editor wins over the derived one). */
+	function refreshFilenameBadge() {
+		const name = displayedFilename(li, video);
+		filenameBadgeEl.textContent = name;
+		filenameBadgeEl.title = name;
+		filenameBadgeEl.hidden = filenameIsTitle(name, video.title);
+	}
 
 	meta.append(title, badges);
 
 	const btn = document.createElement('button');
 	btn.className = 'download';
 	applyStatusToButton(btn, video.status);
-	btn.addEventListener('click', () => handleDownload(btn, video));
+	btn.addEventListener('click', () => {
+		// While a download is in flight this button IS the cancel button —
+		// the row is the user's only handle on the in-flight transfer.
+		if (btn.classList && btn.classList.contains('cancel')) {
+			cancelDownload(btn, video, li);
+			return;
+		}
+		downloadRow(btn, li, video);
+	});
 
 	// Per-video override of the global audio-only setting: defaults to it,
 	// and resets to it every time the list is re-rendered (refresh button
@@ -282,10 +326,61 @@ function makeRow(video) {
 	audioSpan.textContent = 'audio';
 	audioToggle.append(audioCb, audioSpan);
 	audioCb.addEventListener('change', () => {
-		// Keep the button label in step; terminal states keep their own.
-		if (!btn.disabled && !btn.classList.contains('error')) {
+		// Keep the button label in step; terminal states and the
+		// in-flight "Cancel" state keep their own labels.
+		if (!btn.disabled && !btn.classList.contains('error') && !btn.classList.contains('cancel')) {
 			btn.textContent = audioCb.checked ? 'Audio' : 'Download';
 		}
+	});
+
+	// "Rename before downloading": an inline editor for the derived
+	// filename, in its own line under the row. Temporary like the audio
+	// toggle — it dies with the row (never persisted). Enter / Save / blur
+	// commit; Escape / ✕ close without changes.
+	const renameWrap = document.createElement('div');
+	renameWrap.className = 'rename';
+	renameWrap.hidden = true;
+	const renameInput = document.createElement('input');
+	renameInput.type = 'text';
+	renameInput.className = 'rename-input';
+	renameInput.spellcheck = false;
+	renameInput.placeholder = 'Filename (the extension follows the settings)';
+	const renameSave = document.createElement('button');
+	renameSave.className = 'rename-save';
+	renameSave.textContent = 'Save';
+	renameSave.title = 'Use this name';
+	const renameClose = document.createElement('button');
+	renameClose.className = 'rename-close';
+	renameClose.textContent = '✕';
+	renameClose.title = 'Keep the derived name';
+	renameWrap.append(renameInput, renameSave, renameClose);
+
+	const closeRename = (commit) => {
+		if (renameWrap.hidden) return;
+		const v = renameInput.value.trim();
+		if (commit && v) {
+			filenameOverride.set(li, v);
+			refreshFilenameBadge();
+			log(`row renamed to "${v}"`);
+		}
+		renameWrap.hidden = true;
+	};
+	renameSave.addEventListener('click', () => closeRename(true));
+	renameClose.addEventListener('click', () => closeRename(false));
+	renameInput.addEventListener('keydown', (ev) => {
+		if (ev.key === 'Enter') closeRename(true);
+		else if (ev.key === 'Escape') closeRename(false);
+	});
+	renameInput.addEventListener('blur', () => closeRename(true));
+
+	const renameBtn = document.createElement('button');
+	renameBtn.className = 'rename-open';
+	renameBtn.textContent = '✎';
+	renameBtn.title = 'Rename before downloading';
+	renameBtn.addEventListener('click', () => {
+		renameInput.value = displayedFilename(li, video);
+		renameWrap.hidden = false;
+		if (renameInput.focus) renameInput.focus();
 	});
 
 	// Progress bar below the video's row. Hidden unless this video is
@@ -298,7 +393,7 @@ function makeRow(video) {
 	fill.className = 'fill';
 	progress.appendChild(fill);
 
-	li.append(thumb, meta, audioToggle, btn, progress);
+	li.append(thumb, meta, audioToggle, renameBtn, btn, renameWrap, progress);
 	if (video.status && video.status.state === 'downloading') {
 		startProgressBar(li);
 	}
@@ -319,14 +414,17 @@ function audioModeFor(btn) {
     still shown correctly on the next open. */
 function applyStatusToButton(btn, status) {
 	const st = status || { state: 'idle' };
-	btn.classList.remove('done', 'error');
+	const row = (btn.closest && btn.closest('.row')) || null;
+	btn.classList.remove('done', 'error', 'cancel');
 	btn.disabled = false;
 	btn.title = '';
-	// Audio-only saves a .wav, so the button says so up front.
+	// Audio-only saves a .wav/.mp3, so the button says so up front.
 	btn.textContent = audioModeFor(btn) ? 'Audio' : 'Download';
 	if (st.state === 'downloading') {
-		btn.textContent = 'Working…';
-		btn.disabled = true;
+		// The button doubles as the cancel button while the transfer is
+		// in flight — it stays enabled, and clicking it cancels.
+		btn.textContent = 'Cancel';
+		btn.classList.add('cancel');
 	} else if (st.state === 'done') {
 		btn.textContent = '✓ Saved';
 		btn.disabled = true;
@@ -337,6 +435,9 @@ function applyStatusToButton(btn, status) {
 		btn.classList.add('error');
 		btn.title = st.error || '';
 	}
+	// Row-level state: the cancel settle guard reads it (see
+	// cancelDownload) so a late "done" always wins over a local "canceled".
+	if (row && row.dataset) row.dataset.state = st.state;
 }
 
 function badge(text, cls = '') {
@@ -436,12 +537,74 @@ function extensionFor(mime) {
 	return MIME_EXT[(mime || '').split(';')[0].trim().toLowerCase()] || null;
 }
 
-/** Swap the extension for .wav (audio-only mode saves a WAV file).
-    Mirrors ensureWavName in the background, so the name the button
-    shows is the name that lands on disk. */
-function ensureWavName(filename) {
+/** The audio-only output format the settings page chose. */
+function audioExt() {
+	return audioFormat === 'mp3' ? 'mp3' : 'wav';
+}
+
+/** Swap the extension for the audio-only format (the background encodes
+    to it). Mirrors ensureAudioName in the background, so the name the
+    button shows is the name that lands on disk. */
+function ensureAudioName(filename, ext) {
 	const stem = String(filename || '').replace(/\.[a-z0-9]{2,5}$/i, '').trim();
-	return (stem || 'audio') + '.wav';
+	return (stem || 'audio') + '.' + ext;
+}
+
+/** `name` sanitized and checked against the forbidden/reserved names,
+    with a file extension appended when it has none; null when the name
+    is unusable. */
+function nameWithExt(name, ext) {
+	const base = usableBase(name);
+	if (!base) return null;
+	return /\.[a-z0-9]{2,5}$/i.test(base) ? base : base + '.' + ext;
+}
+
+/** Expand the configured filename pattern for this video. Tokens:
+    {title} {host} {date} {time} {ext} — anything else is kept verbatim.
+    The result still goes through the same sanitization / reserved-name
+    checks as the built-in rules, and gets an extension when missing. */
+function expandFilenamePattern(video, ext) {
+	const d = new Date();
+	const pad = (n) => String(n).padStart(2, '0');
+	const date = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+	const time = `${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`;
+	const title = usableBase(video.title) || usableBase(tabTitle) || 'video';
+	const host = usableBase(tabHostname) || 'video';
+
+	const raw = filenamePattern
+		.replace(/\{title\}/gi, title)
+		.replace(/\{host\}/gi, host)
+		.replace(/\{date\}/gi, date)
+		.replace(/\{time\}/gi, time)
+		.replace(/\{ext\}/gi, ext);
+	return nameWithExt(raw, ext) || 'video.' + ext;
+}
+
+/** The file's name for this row right now (no folder prefixes — those
+    are download-location details, not part of the name): the user's
+    inline rename wins, then the configured pattern, then the built-in
+    rules. */
+function displayedFilename(row, video) {
+	const ext = extensionFor(video.mime) || 'mp4';
+	if (row) {
+		const override = filenameOverride.get(row);
+		if (override) {
+			const n = nameWithExt(override, ext);
+			if (n) return n;
+		}
+	}
+	if (filenamePattern.trim()) return expandFilenamePattern(video, ext);
+	return buildFilename(video);
+}
+
+/** The file to request for this row: the display name, with the audio
+    format's extension swapped in for audio-only saves and the hostname
+    subfolder prefixed when site folders are on (the background prefixes
+    the configured download folder on top of that). */
+function finalFilename(row, video, audio) {
+	let name = displayedFilename(row, video);
+	if (audio) name = ensureAudioName(name, audioExt());
+	return siteFolders && tabHostname ? `${tabHostname}/${name}` : name;
 }
 
 function baseNameFromUrl(src) {
@@ -811,14 +974,17 @@ async function ensureHostPermission() {
 	return hostPermRequest;
 }
 
-async function handleDownload(btn, video) {
+/** Start (or retry) one row's download. Shared by the per-row button
+    and Download-all, so both get identical naming / permission / state
+    handling. */
+async function downloadRow(btn, row, video) {
 	// The row's per-video toggle wins over the global setting for this
 	// download (it defaults to the setting and resets on every re-render).
 	const audio = audioModeFor(btn);
-	// Audio-only mode saves a .wav, so swap the extension now.
-	const filename = audio ? ensureWavName(buildFilename(video)) : buildFilename(video);
-	const row = btn.closest('.row');
-	log(`download requested: frameId=${video.frameId} id=${video.id} kind=${video.kind} audioOnly=${audio}`);
+	// Rename / pattern / site folders / audio format all resolve here,
+	// so the name in the message is the name that lands on disk.
+	const filename = finalFilename(row, video, audio);
+	log(`download requested: frameId=${video.frameId} id=${video.id} kind=${video.kind} audioOnly=${audio} filename="${filename}"`);
 	progressByKey.delete(progressKey(video.frameId, video.id)); // fresh start (also on retry)
 	applyStatusToButton(btn, { state: 'downloading', filename });
 	startProgressBar(row);
@@ -845,6 +1011,75 @@ async function handleDownload(btn, video) {
 		applyStatusToButton(btn, { state: 'error', error: (err && err.message) || String(err) });
 		finishProgressBar(row, 'error');
 	}
+}
+
+/** Cancel this video's in-flight download (any path: chunk stream,
+    browser download, background fetch). The background does the actual
+    stop; the row settles when the normal state machinery reports the
+    outcome. A local "canceled" is applied only if nothing else settles
+    the row first — a download that finished a hair earlier must still
+    show as saved. */
+function cancelDownload(btn, video, row) {
+	if (!row || !video || video.id == null) return;
+	btn.disabled = true; // one cancel request per click
+	btn.textContent = 'Cancel…';
+	const settle = () => {
+		if (!row.dataset || row.dataset.state !== 'downloading') return; // already settled
+		applyStatusToButton(btn, { state: 'error', error: 'Download was canceled.' });
+		finishProgressBar(row, 'error');
+	};
+	try {
+		Promise.resolve(chrome.runtime.sendMessage({ type: 'cancelDownload', videoId: video.id }))
+			.catch(() => { })
+			.then(settle);
+	} catch {
+		settle();
+	}
+	// Safety net: a frozen tab would never settle on its own. A real
+	// settlement after this point overwrites the local state anyway.
+	setTimeout(settle, 5000);
+}
+
+/** Download-all: every idle row, at most `maxConcurrent` (settings)
+    transfers at once. The pool lives here — the background already
+    isolates jobs, progress and keep-alive per transfer, so concurrent
+    downloads are safe as long as the popup paces them. */
+async function downloadAll() {
+	const list = $('#list');
+	const rows = [];
+	if (list && list.children) {
+		for (const el of list.children) {
+			if (el.classList && el.classList.contains('row')) rows.push(el);
+		}
+	}
+	const idle = rows.filter((row) => {
+		const btn = row.querySelector && row.querySelector('.download');
+		const video = rowVideo.get(row);
+		return btn && video
+			&& !btn.disabled
+			&& !(btn.classList && btn.classList.contains('done'))
+			&& !(btn.classList && btn.classList.contains('cancel'));
+	});
+	if (!idle.length) {
+		log('downloadAll: nothing to do (no idle rows)');
+		return;
+	}
+	log(`downloadAll: ${idle.length} row(s), at most ${maxConcurrent} at a time`);
+	const limit = Math.max(1, Math.min(4, maxConcurrent | 0));
+	let next = 0;
+	const worker = async () => {
+		while (next < idle.length) {
+			const i = next++;
+			const row = idle[i];
+			const btn = row.querySelector && row.querySelector('.download');
+			const video = rowVideo.get(row);
+			if (!btn || !video || btn.disabled) continue; // settled in the meantime
+			await downloadRow(btn, row, video);
+		}
+	};
+	const pool = Math.min(limit, idle.length);
+	await Promise.all(Array.from({ length: pool }, () => worker()));
+	log('downloadAll: done');
 }
 
 /* ---------------- download progress ----------------

@@ -1,5 +1,11 @@
 /* Service worker: icon state, download orchestration, byte-stream assembly. */
 
+/* The MP3 encoder (for "audio only, MP3" output) is vendored — no CDN.
+   Guarded: the worker must keep working if the file is missing. */
+if (typeof importScripts === 'function') {
+	try { importScripts('vendor/lame.min.js'); } catch (e) { console.warn('[video-dl bg] MP3 encoder failed to load:', e); }
+}
+
 const ICON_ON = {
 	16: 'icons/icon-on-16.png', 32: 'icons/icon-on-32.png',
 	48: 'icons/icon-on-48.png', 128: 'icons/icon-on-128.png',
@@ -11,6 +17,14 @@ const ICON_OFF = {
 
 /** jobId -> { parts, mime, filename, total, received } */
 const jobs = new Map();
+/** videoId -> jobId of an in-flight chunk stream (for cancel) */
+const jobByVideo = new Map();
+/** jobId -> its stream port (for cancel) */
+const portsByJob = new Map();
+/** videoId -> chrome.downloads id of an in-flight browser save (for cancel) */
+const browserDlByVideo = new Map();
+/** videoId -> { cancelled } flag for an in-flight background fetch */
+const bgFetchByVideo = new Map();
 /** tabId -> Map(frameId -> videoCount) */
 const frameCounts = new Map();
 
@@ -22,7 +36,17 @@ const errMsg = (e) => (e && e.message) || String(e);
    them fresh at save time, so a change applies to the next download
    without a reload. Defaults cover a missing/unset entry. */
 
-const DEFAULT_SETTINGS = { downloadFolder: '', audioOnly: false };
+const DEFAULT_SETTINGS = {
+	downloadFolder: '',
+	audioOnly: false,
+	filenamePattern: '', // '' = the built-in naming rules
+	siteFolders: false,
+	audioFormat: 'wav',  // 'wav' | 'mp3'
+	mp3Bitrate: 192,     // kbps
+	maxConcurrent: 1,    // enforced by the popup, not the worker
+	conflictAction: 'uniquify', // 'uniquify' | 'overwrite' | 'prompt'
+	saveAs: false,       // show the native "save as" dialog
+};
 
 async function getSettings() {
 	try {
@@ -233,6 +257,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 		// other paths): the filename is relative to the browser's download
 		// directory and subfolders are created on the fly.
 		(async () => {
+			const s = await getSettings();
 			const filename = await withDownloadFolder(String(msg.filename || ''));
 			const wanted = filename.split(/[\\/]/).pop() || '';
 
@@ -275,8 +300,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 			const frameId = senderFrameId(sender);
 			const hasOnProgress = typeof chrome.downloads?.onProgress?.addListener === 'function';
 			chrome.downloads
-				.download({ url: msg.url, filename, conflictAction: 'uniquify', saveAs: false })
+				.download({
+					url: msg.url,
+					filename,
+					conflictAction: s.conflictAction || 'uniquify',
+					saveAs: !!s.saveAs,
+				})
 				.then(async (id) => {
+					// Track it so a cancel request can stop it.
+					if (msg.videoId != null) browserDlByVideo.set(msg.videoId, id);
 					const onProgress = hasOnProgress
 						? (delta) => {
 							if (!delta || delta.id !== id) return;
@@ -298,11 +330,45 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 					}
 				})
 				.catch((e) => sendResponse({ ok: false, error: errMsg(e) }))
-				.finally(endTransfer);
+				.finally(() => {
+					endTransfer();
+					// The transfer is over (completed, failed, or canceled):
+					// a later cancel request must not touch this id.
+					if (msg.videoId != null) browserDlByVideo.delete(msg.videoId);
+				});
 		})();
 		return true; // async response
 	}
 
+
+	if (msg.type === 'cancelDownload') {
+		// Stop whatever is in flight for this video: a chunk stream, a
+		// browser-driven download, or a background fetch.
+		const videoId = msg.videoId;
+		if (videoId != null) {
+			const jobId = jobByVideo.get(videoId);
+			if (jobId) {
+				const port = portsByJob.get(jobId);
+				if (port) {
+					// A result first, so the content script reports
+					// "canceled" instead of "lost connection"; the content
+					// script disconnects on the result, which cleans the job.
+					try { port.postMessage({ type: 'result', ok: false, error: 'Download was canceled.' }); } catch { }
+				}
+			}
+			const dlId = browserDlByVideo.get(videoId);
+			if (dlId != null) {
+				try { chrome.downloads.cancel(dlId).catch(() => { }); } catch { }
+			}
+			const flag = bgFetchByVideo.get(videoId);
+			if (flag) {
+				flag.cancelled = true;
+				if (flag.abort) flag.abort(); // stop a pending fetch/read at once
+			}
+		}
+		sendResponse({ ok: true });
+		return;
+	}
 
 	if (msg.type === 'downloadStart') {
 		jobs.set(msg.jobId, {
@@ -314,8 +380,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 			videoId: msg.videoId || null, // for progress attribution in the popup
 			frameId: senderFrameId(sender),
 			lastProgressPush: 0,
-			audioOnly: !!msg.audioOnly, // "save as audio only": decode to WAV on finish
+			audioOnly: !!msg.audioOnly, // "save as audio only": decode on finish
 		});
+		if (msg.videoId != null) jobByVideo.set(msg.videoId, msg.jobId);
 		beginTransfer();
 		sendResponse({ ok: true });
 	}
@@ -339,17 +406,28 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 				pushProgress(frameId, videoId, received, total);
 			};
 		})();
+		// A cancel request flips `cancelled` (checked between reads) and
+		// aborts the fetch (stops a pending read immediately).
+		const aborter = (typeof AbortController === 'function') ? new AbortController() : null;
+		const cancelFlag = {
+			cancelled: false,
+			signal: aborter ? aborter.signal : undefined,
+			abort: aborter ? () => { try { aborter.abort(); } catch { } } : null,
+		};
 		(async () => {
 			beginTransfer();
+			if (videoId != null) bgFetchByVideo.set(videoId, cancelFlag);
 			try {
 				if (!(await ensureHostPermission())) {
 					sendResponse({ ok: false, error: 'No permission to fetch the video from the extension.' });
 					return;
 				}
-				sendResponse(await backgroundFetchDownload(String(msg.url || ''), String(msg.filename || 'video'), report, audioOnly));
+				sendResponse(await backgroundFetchDownload(
+					String(msg.url || ''), String(msg.filename || 'video'), report, audioOnly, videoId, cancelFlag));
 			} catch (e) {
 				sendResponse({ ok: false, error: errMsg(e) });
 			} finally {
+				if (videoId != null) bgFetchByVideo.delete(videoId);
 				endTransfer();
 			}
 		})();
@@ -427,8 +505,12 @@ chrome.runtime.onConnect.addListener((port) => {
 		return;
 	}
 	const job = jobs.get(port.jobId);
+	portsByJob.set(port.jobId, port);
 
 	const dropJob = () => {
+		portsByJob.delete(port.jobId);
+		const j = jobs.get(port.jobId);
+		if (j && j.videoId != null) jobByVideo.delete(j.videoId);
 		if (jobs.delete(port.jobId)) endTransfer();
 	};
 
@@ -692,20 +774,31 @@ function spliceMp4Head(head, moov) {
     drives the popup's progress bar on this path. With `audioOnly`, the
     audio track is decoded and a .wav is saved instead (see
     saveMediaBlob). */
-async function backgroundFetchDownload(url, filename, report, audioOnly) {
+async function backgroundFetchDownload(url, filename, report, audioOnly, videoId, cancelFlag) {
+	const signal = (cancelFlag && cancelFlag.signal) || undefined;
 	let res;
 	try {
-		res = await fetch(url, { credentials: 'include', cache: 'no-store' });
-	} catch {
-		res = await fetch(url, { cache: 'no-store' });
+		try {
+			res = await fetch(url, { credentials: 'include', cache: 'no-store', signal });
+		} catch (e) {
+			// An abort is a user cancel, not a network failure (and must
+			// not be "retried" by the fallback fetch below).
+			if (cancelFlag && cancelFlag.cancelled) throw new Error('Download was canceled.');
+			res = await fetch(url, { cache: 'no-store', signal });
+		}
+	} catch (e) {
+		if (cancelFlag && cancelFlag.cancelled) throw new Error('Download was canceled.');
+		throw e;
 	}
+	if (cancelFlag && cancelFlag.cancelled) throw new Error('Download was canceled.');
 	if (!res.ok) throw new Error(`Fetch failed: HTTP ${res.status}`);
 
 	const canStream = !!(res.body && typeof res.body.getReader === 'function');
 	if (!canStream) {
 		const blob = await res.blob();
+		if (cancelFlag && cancelFlag.cancelled) throw new Error('Download was canceled.');
 		if (!blob.size) throw new Error('The video returned an empty body.');
-		return saveMediaBlob(blob, filename, audioOnly);
+		return saveMediaBlob(blob, filename, audioOnly, videoId);
 	}
 
 	const total = Number(res.headers.get('content-length')) || 0;
@@ -713,7 +806,22 @@ async function backgroundFetchDownload(url, filename, report, audioOnly) {
 	let received = 0;
 	const reader = res.body.getReader();
 	for (;;) {
-		const { value, done } = await reader.read();
+		// A cancel request arrived: stop pulling bytes and report it as a
+		// canceled download (the content script does not retry other paths).
+		if (cancelFlag && cancelFlag.cancelled) {
+			reader.cancel().catch(() => { });
+			throw new Error('Download was canceled.');
+		}
+		let step;
+		try {
+			step = await reader.read();
+		} catch (e) {
+			// An abort (cancel) rejects a pending read; surface it as a
+			// cancel, not a network error.
+			if (cancelFlag && cancelFlag.cancelled) throw new Error('Download was canceled.');
+			throw e;
+		}
+		const { value, done } = step;
 		if (done) break;
 		if (!value || !value.byteLength) continue;
 		parts.push(value);
@@ -723,22 +831,27 @@ async function backgroundFetchDownload(url, filename, report, audioOnly) {
 	const mime = (res.headers.get('content-type') || '').split(';')[0].trim() || 'application/octet-stream';
 	const blob = new Blob(parts, { type: mime });
 	if (!blob.size) throw new Error('The video returned an empty body.');
-	return saveMediaBlob(blob, filename, audioOnly);
+	return saveMediaBlob(blob, filename, audioOnly, videoId);
 }
 
 /** Save a blob through chrome.downloads under the given filename and wait
     for the (local) download to finish. The configured subfolder (settings
     page) is prefixed here — chrome.downloads filenames are relative to
-    the browser's download directory. */
-async function saveBlob(blob, filename) {
+    the browser's download directory. Conflict handling and the "save as"
+    dialog come from the settings page too. With `videoId`, the in-flight
+    download is tracked so a cancel request can stop it. */
+async function saveBlob(blob, filename, videoId) {
 	const objectUrl = URL.createObjectURL(blob);
 	try {
+		const s = await getSettings();
 		const id = await chrome.downloads.download({
 			url: objectUrl,
 			filename: await withDownloadFolder(String(filename || '')),
-			conflictAction: 'uniquify',
-			saveAs: false,
+			conflictAction: s.conflictAction || 'uniquify',
+			saveAs: !!s.saveAs,
 		});
+		// Track it so a cancel request can stop the in-flight save.
+		if (videoId != null) browserDlByVideo.set(videoId, id);
 		const state = await waitDownloadState(id);
 		if (state === 'interrupted') {
 			const item = (await chrome.downloads.search({ id }).catch(() => [])).find((d) => d.id === id);
@@ -749,28 +862,34 @@ async function saveBlob(blob, filename) {
 	} catch (e) {
 		return { ok: false, error: errMsg(e) };
 	} finally {
+		if (videoId != null) browserDlByVideo.delete(videoId);
 		URL.revokeObjectURL(objectUrl);
 	}
 }
 
-/* ---------------- audio-only (WAV) conversion ----------------
+/* ---------------- audio-only conversion (WAV / MP3) ----------------
    "Save videos as audio only" decodes the video's audio track with the
    Web Audio API — decodeAudioData() picks the audio out of MP4/WebM
-   containers — and encodes it as 16-bit PCM WAV. WAV needs no external
-   encoder and plays everywhere; the trade-off is a larger file than
-   MP3/AAC would be. */
+   containers — and encodes it as WAV (16-bit PCM, the zero-dependency
+   default) or MP3 (vendored lamejs, chosen in the settings page). */
 
-/** Swap the extension for .wav (audio-only mode saves a WAV file). */
-function ensureWavName(filename) {
+/** Swap the extension for the audio-only format (`ext` is 'wav' or
+    'mp3'); the stem is kept. */
+function ensureAudioName(filename, ext) {
 	const stem = String(filename || '').replace(/\.[a-z0-9]{2,5}$/i, '').trim();
-	return (stem || 'audio') + '.wav';
+	return (stem || 'audio') + '.' + ext;
 }
 
-/** Decode the audio track of a media blob and return a .wav Blob.
+/** Audio-only used to mean WAV only; keep the old name working. */
+function ensureWavName(filename) {
+	return ensureAudioName(filename, 'wav');
+}
+
+/** Decode the audio track of a media blob into an AudioBuffer.
     AudioContext is worker-scoped in Chromium; OfflineAudioContext is the
     spec-guaranteed worker fallback. Both expose decodeAudioData, and it
     works on a suspended context — no audio output is involved. */
-async function audioOnlyToWavBlob(blob) {
+async function decodeAudioTrack(blob) {
 	const arrayBuffer = await blob.arrayBuffer();
 	let ctx = null;
 	if (typeof AudioContext === 'function') {
@@ -783,8 +902,7 @@ async function audioOnlyToWavBlob(blob) {
 		throw new Error('Audio extraction is not supported in this browser.');
 	}
 	try {
-		const audio = await ctx.decodeAudioData(arrayBuffer);
-		return encodeWav(audio);
+		return await ctx.decodeAudioData(arrayBuffer);
 	} catch (e) {
 		throw new Error('Could not extract audio from this video (no decodable audio track?): '
 			+ ((e && e.message) || e));
@@ -793,6 +911,11 @@ async function audioOnlyToWavBlob(blob) {
 			try { ctx.close().catch(() => { }); } catch { }
 		}
 	}
+}
+
+/** Decode the audio track of a media blob and return a .wav Blob. */
+async function audioOnlyToWavBlob(blob) {
+	return encodeWav(await decodeAudioTrack(blob));
 }
 
 /** Encode a decoded AudioBuffer as a 16-bit PCM WAV file (the standard
@@ -835,19 +958,75 @@ function encodeWav(audio) {
 	return new Blob([out], { type: 'audio/wav' });
 }
 
+/** Encode a decoded AudioBuffer as MP3 with the vendored lamejs encoder
+    (loaded via importScripts at the top of this script — if the vendor
+    file is missing, only MP3 output is unavailable). lamejs's Mp3Encoder
+    takes (channels, sampleRate, kbps) — kbps, NOT bps — and consumes
+    1152 Int16 samples per channel per encodeBuffer() call; its first
+    block may be empty (it buffers a frame before emitting), so blocks are
+    collected until flush() returns the tail. */
+function encodeMp3(audio, bitrateKbps) {
+	const Cls = (typeof globalThis !== 'undefined' && globalThis.lamejs && globalThis.lamejs.Mp3Encoder)
+		|| (typeof lamejs !== 'undefined' && lamejs.Mp3Encoder)
+		|| null;
+	if (!Cls) throw new Error('The MP3 encoder is not available in this browser build.');
+	const numCh = Math.max(1, Math.min(2, audio.numberOfChannels));
+	const frames = audio.length;
+	const sampleRate = audio.sampleRate;
+
+	// lamejs wants 16-bit PCM; decodeAudioData hands out floats in [-1, 1].
+	const toInt16 = (ch) => {
+		const out = new Int16Array(ch.length);
+		for (let i = 0; i < ch.length; i++) {
+			const s = Math.max(-1, Math.min(1, ch[i]));
+			out[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
+		}
+		return out;
+	};
+	const ch0 = toInt16(audio.getChannelData(0));
+	const ch1 = numCh > 1 ? toInt16(audio.getChannelData(1)) : ch0; // mono: same channel twice
+
+	const enc = new Cls(numCh, sampleRate, bitrateKbps);
+	const BLOCK = 1152; // samples per encodeBuffer call (one MP3 frame)
+	const blocks = [];
+	const push = (b) => { if (b && b.length) blocks.push(b); };
+	for (let off = 0; off < frames; off += BLOCK) {
+		push(enc.encodeBuffer(ch0.subarray(off, off + BLOCK), ch1.subarray(off, off + BLOCK)));
+	}
+	push(enc.flush());
+
+	const total = blocks.reduce((n, b) => n + b.length, 0);
+	if (!total) throw new Error('MP3 encoding produced no data.');
+	const out = new Uint8Array(total);
+	let o = 0;
+	for (const b of blocks) {
+		out.set(new Uint8Array(b.buffer, b.byteOffset, b.length), o);
+		o += b.length;
+	}
+	return new Blob([out], { type: 'audio/mpeg' });
+}
+
 /** Save a media blob. With `audioOnly` the audio track is decoded first
-    and a .wav file is saved instead (the configured subfolder is applied
-    by saveBlob either way). */
-async function saveMediaBlob(blob, filename, audioOnly) {
-	if (!audioOnly) return saveBlob(blob, filename);
-	const wav = await audioOnlyToWavBlob(blob);
-	return saveBlob(wav, ensureWavName(filename));
+    and encoded to the configured format (WAV by default, MP3 when the
+    settings page says so) — the filename's extension follows. The
+    configured subfolder is applied by saveBlob either way, and
+    `videoId` lets a cancel request stop the in-flight save. */
+async function saveMediaBlob(blob, filename, audioOnly, videoId) {
+	if (!audioOnly) return saveBlob(blob, filename, videoId);
+	const s = await getSettings();
+	const audio = await decodeAudioTrack(blob);
+	if (s.audioFormat === 'mp3') {
+		const bitrate = Number(s.mp3Bitrate) || 192;
+		const mp3 = encodeMp3(audio, bitrate);
+		return saveBlob(mp3, ensureAudioName(filename, 'mp3'), videoId);
+	}
+	return saveBlob(encodeWav(audio), ensureWavName(filename), videoId);
 }
 
 async function finishJob(job) {
 	const blob = new Blob(job.parts, { type: job.mime });
 	job.parts.length = 0; // the blob owns the bytes now
-	return saveMediaBlob(blob, job.filename, job.audioOnly);
+	return saveMediaBlob(blob, job.filename, job.audioOnly, job.videoId);
 }
 
 function waitDownloadState(id, timeoutMs = 5 * 60 * 1000) {

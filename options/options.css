@@ -47,12 +47,30 @@ section h2 {
 	font-size: 12.5px;
 	color: #9aa0a6;
 }
-label[for="folder"] {
+label[for] {
 	display: block;
-	margin: 0 0 6px;
+	margin: 12px 0 6px;
 	font-size: 12.5px;
 	font-weight: 600;
 	color: #cfd4dc;
+}
+label[for="folder"],
+label[for="pattern"] {
+	margin-top: 0;
+}
+select {
+	width: 100%;
+	box-sizing: border-box;
+	padding: 8px 10px;
+	border-radius: 8px;
+	border: 1px solid #303540;
+	background: #10131a;
+	color: #e8eaed;
+	font: inherit;
+}
+select:focus {
+	outline: none;
+	border-color: #3d6ef0;
 }
 input[type="text"] {
 	width: 100%;

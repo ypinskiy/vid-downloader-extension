@@ -45,21 +45,68 @@ The settings page (gear button in the popup, or the extension's *Options*)
 persists its options in `chrome.storage.local`; they apply to the next
 download, no reload needed.
 
-- **Download location** — files always land in the browser's download
-  folder (an extension cannot change that root); optionally they are filed
-  into a subfolder (e.g. `Videos/MyChannel`), created automatically.
-- **Save videos as audio only** — extracts the audio track of each video
-  and saves it as a `.wav` file (16-bit PCM, decoded with the Web Audio
-  API). The download button is labeled **Audio** while it is on. This
-  path always goes through the in-memory strategies (the browser-driven
-  direct download would save the video file as-is), and fails with a clear
-  error when the video has no decodable audio track.
+### Download location
 
-Each video row in the popup has a per-video **audio** toggle that
-overrides this for that one download (e.g. save just one video as audio
-while the rest stay full video). It defaults to the setting above and is
-deliberately temporary: it resets to the setting every time the popup is
-reopened or the list is re-scanned.
+- **Subfolder** — files always land in the browser's download folder
+  (an extension cannot change that root); optionally they are filed into a
+  subfolder (e.g. `Videos/MyChannel`), created automatically.
+- **Organize into site folders** — each video is additionally saved into a
+  subfolder named after the page's host (`Videos/example.com/clip.mp4`),
+  stacked on top of the subfolder above.
+
+### File naming
+
+- **Filename pattern** — a template for every downloaded file with the
+  tokens `{title}`, `{host}`, `{date}`, `{time}`, `{ext}`
+  (e.g. `{title} [{host}] {date}`). Empty = the built-in naming rules
+  below. Names are sanitized the same way either way.
+- **Conflict handling** — what happens when the filename already exists:
+  number the new file (keep both, the default), replace the existing
+  file, or ask each time.
+- **Ask where to save** — show the browser's "Save as" dialog before
+  every download.
+
+### Audio
+
+- **Save videos as audio only** — extracts the audio track of each video
+  and saves it as an audio file instead of the video itself (decoded with
+  the Web Audio API). The download button is labeled **Audio** while it is
+  on. This path always goes through the in-memory strategies (the
+  browser-driven direct download would save the video file as-is), and
+  fails with a clear error when the video has no decodable audio track.
+- **Audio format** — **WAV** (16-bit PCM, the zero-dependency default) or
+  **MP3**, encoded in the service worker with the bundled [lamejs](https://github.com/chr15m/lamejs)
+  encoder (`vendor/lame.min.js` — no CDN, no online service). MP3 files
+  are much smaller; quality is CBR at the chosen bitrate.
+- **MP3 bitrate** — 128 / 192 / 256 kbps (default 192).
+
+### Batch download
+
+- **Maximum concurrent downloads** — the "Download all" button in the
+  popup downloads every idle row with at most this many transfers at once
+  (default 1 = one at a time, the old behavior). The concurrency lives in
+  the popup; the background already isolates jobs, progress, and
+  keep-alive per transfer.
+
+## Per-video controls
+
+Each video row in the popup has, next to the download button:
+
+- **audio toggle** — overrides the global audio-only setting for that one
+  download (e.g. save just one video as audio while the rest stay full
+  video). It defaults to the setting above and is deliberately temporary:
+  it resets to the setting every time the popup is reopened or the list
+  is re-scanned.
+- **✎ rename** — inline edit of the derived filename for that one
+  download. It wins over the pattern and the built-in rules, dies with
+  the row (never persisted), and the filename badge follows it.
+- **Cancel** — while a download is in flight, the row's button turns into
+  an enabled **Cancel**. It stops whatever is running for that video (the
+  chunk stream, the browser-driven download, or the background fetch),
+  and — unlike a failure — a cancel never falls through to the next
+  download strategy.
+- **Download all** (header, ⬇) — starts every idle row with the
+  configured concurrency.
 
 ## Filenames
 
@@ -82,10 +129,16 @@ forbidden characters (`\ / : * ? " < > |`) are replaced, trailing dots and
 spaces are stripped, and reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
 `COM1`–`COM9`, `LPT1`–`LPT9`, with or without an extension) are rejected.
 
+The resolution order for a download's name: the per-video **rename**
+(✎ button), then the configured **filename pattern**, then these built-in
+rules — and for audio-only saves the extension is swapped for the chosen
+audio format, with the site-folder subfolder prefixed on top.
+
 ## Permissions
 
 - `downloads` — save files (and file them into the configured subfolder).
-- `storage` — persist the settings (download location, audio-only mode).
+- `storage` — persist the settings (location, naming, conflict handling,
+  audio format, batch concurrency).
 - `tabs` — read the active tab.
 - `webNavigation` — keep the icon badge accurate when frames navigate.
 - `alarms` — keep the service worker alive while a download is in flight.
