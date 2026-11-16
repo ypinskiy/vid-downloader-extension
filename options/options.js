@@ -3,7 +3,9 @@
 /* Settings page — writes to chrome.storage.local, which the background
    reads fresh for every download, so a change applies to the next
    download without a reload. The popup reads the naming fields on open
-   (they shape the filename it requests). */
+   (they shape the filename it requests). The form save, the import and
+   the reset all build their settings through normalizeSettings(), so
+   they can never disagree about what a valid object looks like. */
 
 const $ = (s) => document.querySelector(s);
 const folderInput = $('#folder');
@@ -15,6 +17,12 @@ const audioOnlyInput = $('#audioOnly');
 const audioFormatInput = $('#audioFormat');
 const mp3BitrateInput = $('#mp3Bitrate');
 const maxConcurrentInput = $('#maxConcurrent');
+const hideHiddenInput = $('#hideHidden');
+const hideDuplicatesInput = $('#hideDuplicates');
+const exportBtn = $('#exportSettings');
+const importBtn = $('#importSettings');
+const resetBtn = $('#resetSettings');
+const importFileInput = $('#importFile');
 const statusEl = $('#status');
 
 const DEFAULTS = {
@@ -27,10 +35,13 @@ const DEFAULTS = {
 	audioFormat: 'wav',
 	mp3Bitrate: 192,
 	maxConcurrent: 1,
+	hideHidden: false,
+	hideDuplicates: false,
 };
 
 const CONFLICT_ACTIONS = ['uniquify', 'overwrite', 'prompt'];
 const MP3_BITRATES = [128, 192, 256];
+const EXPORT_FILENAME = 'page-video-downloader-settings.json';
 
 let saveTimer = 0;
 let savedTimer = 0;
@@ -46,6 +57,28 @@ function sanitizeFolder(value) {
 		.join('/');
 }
 
+/** Validate any object (form values, an imported JSON, the defaults)
+    into a canonical settings object: only known keys survive, every
+    value is clamped / checked. The background trusts whatever is stored
+    (it only applies light fallbacks), so this is the last line of
+    defense against a half-typed or stale value. */
+function normalizeSettings(raw) {
+	raw = raw && typeof raw === 'object' ? raw : {};
+	return {
+		downloadFolder: sanitizeFolder(raw.downloadFolder),
+		siteFolders: !!raw.siteFolders,
+		filenamePattern: String(raw.filenamePattern || '').trim().slice(0, 200),
+		conflictAction: CONFLICT_ACTIONS.includes(raw.conflictAction) ? raw.conflictAction : 'uniquify',
+		saveAs: !!raw.saveAs,
+		audioOnly: !!raw.audioOnly,
+		audioFormat: raw.audioFormat === 'mp3' ? 'mp3' : 'wav',
+		mp3Bitrate: MP3_BITRATES.includes(Number(raw.mp3Bitrate)) ? Number(raw.mp3Bitrate) : 192,
+		maxConcurrent: Math.max(1, Math.min(4, Number(raw.maxConcurrent) || 1)),
+		hideHidden: !!raw.hideHidden,
+		hideDuplicates: !!raw.hideDuplicates,
+	};
+}
+
 function setStatus(text, isError = false) {
 	statusEl.textContent = text;
 	statusEl.classList.toggle('error', isError);
@@ -56,7 +89,9 @@ function setStatus(text, isError = false) {
 }
 
 /** Push one settings object into every control (load and
-    storage.onChanged share this so they can never drift apart). */
+    storage.onChanged share this so they can never drift apart).
+    Controls absent from this page are skipped, so older test harnesses
+    that stub only part of the form keep working. */
 function applySettings(s) {
 	folderInput.value = s.downloadFolder;
 	siteFoldersInput.checked = !!s.siteFolders;
@@ -67,32 +102,33 @@ function applySettings(s) {
 	audioFormatInput.value = s.audioFormat === 'mp3' ? 'mp3' : 'wav';
 	mp3BitrateInput.value = String(MP3_BITRATES.includes(Number(s.mp3Bitrate)) ? s.mp3Bitrate : 192);
 	maxConcurrentInput.value = String(Math.max(1, Math.min(4, Number(s.maxConcurrent) || 1)));
+	if (hideHiddenInput) hideHiddenInput.checked = !!s.hideHidden;
+	if (hideDuplicatesInput) hideDuplicatesInput.checked = !!s.hideDuplicates;
 }
 
 async function load() {
 	try {
 		const { settings } = await chrome.storage.local.get('settings');
-		applySettings({ ...DEFAULTS, ...(settings || {}) });
+		applySettings(normalizeSettings({ ...DEFAULTS, ...(settings || {}) }));
 	} catch (e) {
 		setStatus('Could not load settings: ' + ((e && e.message) || e), true);
 	}
 }
 
 async function save() {
-	// Every value is validated on the way in: the background trusts
-	// whatever is stored (it only applies light fallbacks), so this page
-	// is the last line of defense against a half-typed or stale value.
-	const settings = {
-		downloadFolder: sanitizeFolder(folderInput.value),
+	const settings = normalizeSettings({
+		downloadFolder: folderInput.value,
 		siteFolders: siteFoldersInput.checked,
-		filenamePattern: String(patternInput.value || '').trim().slice(0, 200),
-		conflictAction: CONFLICT_ACTIONS.includes(conflictInput.value) ? conflictInput.value : 'uniquify',
+		filenamePattern: patternInput.value,
+		conflictAction: conflictInput.value,
 		saveAs: saveAsInput.checked,
 		audioOnly: audioOnlyInput.checked,
-		audioFormat: audioFormatInput.value === 'mp3' ? 'mp3' : 'wav',
-		mp3Bitrate: MP3_BITRATES.includes(Number(mp3BitrateInput.value)) ? Number(mp3BitrateInput.value) : 192,
-		maxConcurrent: Math.max(1, Math.min(4, Number(maxConcurrentInput.value) || 1)),
-	};
+		audioFormat: audioFormatInput.value,
+		mp3Bitrate: mp3BitrateInput.value,
+		maxConcurrent: maxConcurrentInput.value,
+		hideHidden: hideHiddenInput ? hideHiddenInput.checked : false,
+		hideDuplicates: hideDuplicatesInput ? hideDuplicatesInput.checked : false,
+	});
 	try {
 		await chrome.storage.local.set({ settings });
 		applySettings(settings); // reflect the validated values
@@ -109,14 +145,88 @@ function scheduleSave() {
 }
 
 for (const el of [folderInput, patternInput]) el.addEventListener('input', scheduleSave);
-for (const el of [siteFoldersInput, saveAsInput, audioOnlyInput, conflictInput, audioFormatInput, mp3BitrateInput, maxConcurrentInput]) {
-	el.addEventListener('change', scheduleSave);
+const changeEls = [
+	siteFoldersInput, saveAsInput, audioOnlyInput, conflictInput, audioFormatInput,
+	mp3BitrateInput, maxConcurrentInput, hideHiddenInput, hideDuplicatesInput,
+].filter(Boolean);
+for (const el of changeEls) el.addEventListener('change', scheduleSave);
+
+/* ---------------- settings file: export / import / reset ---------------- */
+
+/** Export the current settings as a JSON file. The download goes through
+    chrome.downloads (the extension's own permission) with saveAs, so the
+    user picks where the file lands. */
+if (exportBtn) {
+	exportBtn.addEventListener('click', async () => {
+		try {
+			const { settings } = await chrome.storage.local.get('settings');
+			const out = normalizeSettings({ ...DEFAULTS, ...(settings || {}) });
+			const blob = new Blob([JSON.stringify(out, null, 2) + '\n'], { type: 'application/json' });
+			const url = URL.createObjectURL(blob);
+			try {
+				await chrome.downloads.download({
+					url,
+					filename: EXPORT_FILENAME,
+					conflictAction: 'uniquify',
+					saveAs: true,
+				});
+			} finally {
+				URL.revokeObjectURL(url);
+			}
+			setStatus('Exported.');
+		} catch (e) {
+			setStatus('Could not export settings: ' + ((e && e.message) || e), true);
+		}
+	});
+}
+
+/** Import settings from a JSON file: it replaces the current settings,
+    with the same validation as the form (unknown fields are dropped,
+    every value clamped). A bad file is reported and nothing is saved. */
+if (importBtn && importFileInput) {
+	importBtn.addEventListener('click', () => importFileInput.click());
+	importFileInput.addEventListener('change', async () => {
+		const file = importFileInput.files && importFileInput.files[0];
+		importFileInput.value = ''; // allow re-importing the same file
+		if (!file) return;
+		try {
+			const parsed = JSON.parse(await file.text());
+			// Accept a bare settings object or a wrapped one
+			// ({ settings: {...} }); normalizeSettings keeps known keys.
+			const raw = parsed && typeof parsed === 'object' && parsed.settings && typeof parsed.settings === 'object'
+				? parsed.settings
+				: parsed;
+			if (!raw || typeof raw !== 'object') throw new Error('the file does not contain a settings object');
+			const settings = normalizeSettings(raw);
+			await chrome.storage.local.set({ settings });
+			applySettings(settings);
+			setStatus('Imported.');
+		} catch (e) {
+			setStatus('Could not import: ' + ((e && e.message) || e), true);
+		}
+	});
+}
+
+/** Reset to the built-in defaults (with a confirm, since it discards
+    everything). */
+if (resetBtn) {
+	resetBtn.addEventListener('click', async () => {
+		if (typeof confirm === 'function' && !confirm('Reset all settings to their defaults?')) return;
+		try {
+			const settings = normalizeSettings(DEFAULTS);
+			await chrome.storage.local.set({ settings });
+			applySettings(settings);
+			setStatus('Reset to defaults.');
+		} catch (e) {
+			setStatus('Could not reset settings: ' + ((e && e.message) || e), true);
+		}
+	});
 }
 
 // A change from another window (or another API) should show up here too.
 chrome.storage.onChanged.addListener((changes, area) => {
 	if (area !== 'local' || !changes.settings) return;
-	applySettings({ ...DEFAULTS, ...(changes.settings.newValue || {}) });
+	applySettings(normalizeSettings({ ...DEFAULTS, ...(changes.settings.newValue || {}) }));
 });
 
 load();

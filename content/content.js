@@ -66,6 +66,9 @@
 			thumbnail: null,
 			thumbAnnounced: false,
 			thumbWait: null, // cancel handle of a pending "wait for a first frame"
+			width: null,    // decoded video size ({resolution} token, popup)
+			height: null,
+			isHidden: false, // zero on-screen box: hidden by the "hide hidden" filter
 			status: idleStatus(),
 		};
 		videoState.set(id, entry);
@@ -92,6 +95,15 @@
 			}
 			const cands = collectTitleCandidates(video);
 			const poster = (video.getAttribute('data-poster') || '').trim() || video.poster || null;
+
+			// Displayed size: a zero box means display:none, a hidden iframe,
+			// or a 0×0 player (ads, preloaded backgrounds) — exactly what the
+			// "hide hidden videos" filter targets. videoWidth/Height are the
+			// decoded size (available once the first frame has metadata).
+			const box = video.getBoundingClientRect();
+			entry.width = video.videoWidth || null;
+			entry.height = video.videoHeight || null;
+			entry.isHidden = box.width < 1 || box.height < 1;
 
 			if (entry.src !== src) {
 				// New file: the old thumbnail and any pending capture belong to it.
@@ -122,10 +134,14 @@
 	}
 
 	/** Plain (serializable) snapshot of the current state — what
-	    `listVideos` sends to the popup. */
+	    `listVideos` sends to the popup. `hiddenCount` is how many of the
+	    page's videos the "hide hidden videos" filter excluded, so the popup
+	    can explain an otherwise-empty list. */
 	function snapshotList() {
 		const out = [];
+		let hiddenCount = 0;
 		for (const entry of videoState.values()) {
+			if (listPrefs.hideHidden && entry.isHidden) { hiddenCount++; continue; }
 			out.push({
 				id: entry.id,
 				title: entry.title,
@@ -136,11 +152,12 @@
 				mime: entry.mime,
 				size: entry.size,
 				duration: entry.duration,
+				resolution: entry.width && entry.height ? `${entry.width}x${entry.height}` : null,
 				thumbnail: entry.thumbnail,
 				status: { ...entry.status },
 			});
 		}
-		return out;
+		return { videos: out, hiddenCount };
 	}
 
 	/* ---------- video enumeration ---------- */
@@ -450,6 +467,56 @@
 	}
 
 
+	/* ---------- list filters (from the settings page) ----------
+	   hideHidden — skip players with no on-screen box (display: none, a
+	   hidden iframe, a 0×0 player): ads, preloaded background media.
+	   Off by default. The content script applies it to its own list AND to
+	   the badge count, so both agree with what the popup shows; the popup
+	   additionally applies hideDuplicates (it is the only place that sees
+	   several frames at once). The values are cached: the list must not
+	   wait on a storage read, and a change from the options page arrives
+	   through the onChanged listener below. */
+	let listPrefs = { hideHidden: false, hideDuplicates: false };
+
+	function setListPrefs(s) {
+		s = s && typeof s === 'object' ? s : {};
+		listPrefs = {
+			hideHidden: !!s.hideHidden,
+			hideDuplicates: !!s.hideDuplicates,
+		};
+	}
+
+	if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+		try {
+			chrome.storage.local.get('settings').then(({ settings }) => {
+				setListPrefs(settings);
+				refreshVideoState();
+				notifyChange();
+			}).catch(() => { });
+		} catch { }
+		if (chrome.storage.onChanged && typeof chrome.storage.onChanged.addListener === 'function') {
+			try {
+				chrome.storage.onChanged.addListener((changes, area) => {
+					if (area !== 'local' || !changes.settings) return;
+					setListPrefs(changes.settings.newValue);
+					refreshVideoState();
+					notifyChange();
+				});
+			} catch { }
+		}
+	}
+
+	/** How many of the current videos pass the list filters — what the
+	    badge counts, so it never advertises videos the popup won't show. */
+	function countVisibleVideos() {
+		let n = 0;
+		for (const entry of videoState.values()) {
+			if (listPrefs.hideHidden && entry.isHidden) continue;
+			n++;
+		}
+		return n;
+	}
+
 	/* ---------- keep the toolbar icon up to date ---------- */
 
 	let notifyTimer = 0;
@@ -458,8 +525,7 @@
 		notifyTimer = setTimeout(() => {
 			notifyTimer = 0;
 			refreshVideoState(); // keep the in-memory list in step with the DOM
-			const count = document.querySelectorAll('video').length;
-			chrome.runtime.sendMessage({ type: 'videosChanged', count }).catch(() => { });
+			chrome.runtime.sendMessage({ type: 'videosChanged', count: countVisibleVideos() }).catch(() => { });
 		}, 250);
 	}
 
@@ -788,9 +854,12 @@
 		if (msg.type === 'listVideos') {
 			// The list is kept fresh in the state (page load + mutations), so
 			// this is a cheap refresh + snapshot — no thumbnail waits, no
-			// network. The popup only has to render.
+			// network. The popup only has to render. hiddenCount tells it
+			// how many of the page's videos the "hide hidden videos" filter
+			// excluded (so an otherwise-empty list can explain itself).
 			refreshVideoState();
-			sendResponse({ ok: true, videos: snapshotList() });
+			const { videos, hiddenCount } = snapshotList();
+			sendResponse({ ok: true, videos, hiddenCount });
 			return;
 		}
 

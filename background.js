@@ -46,6 +46,10 @@ const DEFAULT_SETTINGS = {
 	maxConcurrent: 1,    // enforced by the popup, not the worker
 	conflictAction: 'uniquify', // 'uniquify' | 'overwrite' | 'prompt'
 	saveAs: false,       // show the native "save as" dialog
+	// List filters: applied by the content script (hideHidden) and the
+	// popup (hideDuplicates), not here — kept for the canonical shape.
+	hideHidden: false,
+	hideDuplicates: false,
 };
 
 async function getSettings() {

@@ -20,6 +20,7 @@ let filenamePattern = ''; // '' = the built-in naming rules
 let siteFolders = false;  // save into a per-site subfolder (hostname)
 let audioFormat = 'wav';  // 'wav' | 'mp3'
 let maxConcurrent = 1;    // Download-all pool size (1..4)
+let hideDuplicates = false; // collapse repeated sources (same file, several frames)
 
 /* Small helper so all logs are easy to filter in DevTools */
 const log = (...args) => console.log('[video-dl popup]', ...args);
@@ -40,6 +41,7 @@ async function loadSettings() {
 		siteFolders = !!s.siteFolders;
 		audioFormat = s.audioFormat === 'mp3' ? 'mp3' : 'wav';
 		maxConcurrent = Math.max(1, Math.min(4, Number(s.maxConcurrent) || 1));
+		hideDuplicates = !!s.hideDuplicates; // hideHidden is applied by the content script
 		$('#audioNote').hidden = !audioOnly;
 		// The note names the format that will actually be saved.
 		const note = $('#audioNote');
@@ -105,12 +107,19 @@ async function main() {
 			}
 			log(`frame ${frame.frameId}: OK, ${resp.videos.length} video(s)`,
 				resp.videos.map((v) => v.title));
-			return resp.videos.map((v) => ({ ...v, frameId: frame.frameId }));
+			return {
+				videos: resp.videos.map((v) => ({ ...v, frameId: frame.frameId })),
+				hiddenCount: Number(resp.hiddenCount) || 0, // dropped by the content script's filter
+			};
 		})
 	);
 
 	const failedCount = results.filter((r) => r.status === 'rejected').length;
-	const videos = results.filter((r) => r.status === 'fulfilled').flatMap((r) => r.value);
+	const fulfilled = results.filter((r) => r.status === 'fulfilled');
+	const videos = fulfilled.flatMap((r) => r.value.videos);
+	// How many of the page's videos the content scripts hid (zero-size
+	// players): it explains an otherwise-empty list below.
+	const hiddenCount = fulfilled.reduce((n, r) => n + (r.value.hiddenCount || 0), 0);
 	for (const v of videos) {
 		// Weighted pick over the page's candidate names (see pickBestTitle);
 		// falls back to the tab title when the page offers no candidates.
@@ -118,14 +127,51 @@ async function main() {
 		v.title = t.text;
 		v.titleFromPage = t.fromPage;
 	}
-	log(`merged: ${videos.length} video(s) total, ${failedCount}/${frames.length} frame(s) failed`);
+
+	/* hideDuplicates: the same source in two frames (an iframe and the top
+	   page embedding the same file) would otherwise be two rows. An
+	   identical URL is always the same file — a blob: URL can only point at
+	   one blob — so exact-src dedup is safe; rows without a source cannot be
+	   compared and stay. The first occurrence (top frame first) wins. */
+	let duplicatesHidden = 0;
+	if (hideDuplicates) {
+		const seen = new Set();
+		const kept = [];
+		for (const v of videos) {
+			const src = v.src;
+			if (src) {
+				if (seen.has(src)) { duplicatesHidden++; continue; } // an earlier row already carries it
+				seen.add(src);
+			}
+			kept.push(v);
+		}
+		videos.length = 0;
+		videos.push(...kept);
+	}
+
+	/* {index} / {frame} pattern tokens: the row's position in the final
+	   list, and the host of the frame the video lives in (the tab's host
+	   for the top frame). Attached here, after dedup, so indices count the
+	   list the user actually sees. */
+	videos.forEach((v, i) => { v.index = String(i + 1).padStart(2, '0'); });
+	const hostByFrame = new Map();
+	for (const f of frames) {
+		try {
+			const h = new URL(f.url).hostname;
+			if (h) hostByFrame.set(f.frameId, h);
+		} catch { /* frame URL unavailable */ }
+	}
+	for (const v of videos) v.frameHost = hostByFrame.get(v.frameId) || tabHostname;
+
+	log(`merged: ${videos.length} video(s) total, ${failedCount}/${frames.length} frame(s) failed` +
+		` (filtered: ${hiddenCount} hidden, ${duplicatesHidden} duplicate)`);
 
 	if (videos.length === 0 && failedCount === frames.length) {
 		log('all frames failed -> showing reload hint');
 		showReloadHint();
 		return;
 	}
-	renderList(videos);
+	renderList(videos, hiddenCount + duplicatesHidden);
 }
 
 /* ---------------- title selection ----------------
@@ -208,14 +254,16 @@ function pickBestTitle(video) {
 const filenameOverride = new WeakMap(); // row (li) -> name the user typed
 const rowVideo = new WeakMap();         // row (li) -> video object
 
-function renderList(videos) {
+function renderList(videos, filteredCount = 0) {
 	const list = $('#list');
 	list.innerHTML = '';
 	if (!videos.length) {
 		list.hidden = true;
 		log('renderList: empty list');
 		setStatus('No videos detected on this page.');
-		showEmpty('No <video> elements were found on this page.');
+		showEmpty(filteredCount
+			? `${filteredCount} video(s) were found but hidden by the list filters (hidden/zero-size players and/or duplicates) — change that in Settings.`
+			: 'No <video> elements were found on this page.');
 		return;
 	}
 	list.hidden = false;
@@ -560,7 +608,11 @@ function nameWithExt(name, ext) {
 }
 
 /** Expand the configured filename pattern for this video. Tokens:
-    {title} {host} {date} {time} {ext} — anything else is kept verbatim.
+    {title} {host} {frame} {date} {time} {resolution} {duration} {size}
+    {index} {ext} — anything else is kept verbatim. {frame} is the host
+    of the frame the video lives in (= {host} for the top frame);
+    {resolution}, {duration} and {size} expand to an empty string when
+    unknown; {index} is the row's position in the list (01, 02, ...).
     The result still goes through the same sanitization / reserved-name
     checks as the built-in rules, and gets an extension when missing. */
 function expandFilenamePattern(video, ext) {
@@ -570,12 +622,22 @@ function expandFilenamePattern(video, ext) {
 	const time = `${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`;
 	const title = usableBase(video.title) || usableBase(tabTitle) || 'video';
 	const host = usableBase(tabHostname) || 'video';
+	const frame = usableBase(video.frameHost) || host;
+	const resolution = video.resolution ? String(video.resolution) : '';
+	const duration = video.duration ? formatDuration(video.duration) : '';
+	const size = video.size ? formatBytes(video.size) : '';
+	const index = video.index ? String(video.index) : '';
 
 	const raw = filenamePattern
 		.replace(/\{title\}/gi, title)
 		.replace(/\{host\}/gi, host)
+		.replace(/\{frame\}/gi, frame)
 		.replace(/\{date\}/gi, date)
 		.replace(/\{time\}/gi, time)
+		.replace(/\{resolution\}/gi, resolution)
+		.replace(/\{duration\}/gi, duration)
+		.replace(/\{size\}/gi, size)
+		.replace(/\{index\}/gi, index)
 		.replace(/\{ext\}/gi, ext);
 	return nameWithExt(raw, ext) || 'video.' + ext;
 }

@@ -57,9 +57,14 @@ download, no reload needed.
 ### File naming
 
 - **Filename pattern** — a template for every downloaded file with the
-  tokens `{title}`, `{host}`, `{date}`, `{time}`, `{ext}`
+  tokens `{title}`, `{host}`, `{frame}`, `{date}`, `{time}`,
+  `{resolution}`, `{duration}`, `{size}`, `{index}`, `{ext}`
   (e.g. `{title} [{host}] {date}`). Empty = the built-in naming rules
-  below. Names are sanitized the same way either way.
+  below. Names are sanitized the same way either way. `{frame}` is the
+  host of the frame the video lives in (= `{host}` for the top frame);
+  `{resolution}` (`1280x720`), `{duration}` (`1:23`) and `{size}`
+  (`12.3 MB`) stay empty when unknown; `{index}` is the video's position
+  in the popup list (`01`, `02`, …).
 - **Conflict handling** — what happens when the filename already exists:
   number the new file (keep both, the default), replace the existing
   file, or ask each time.
@@ -87,6 +92,33 @@ download, no reload needed.
   (default 1 = one at a time, the old behavior). The concurrency lives in
   the popup; the background already isolates jobs, progress, and
   keep-alive per transfer.
+
+### List
+
+Which of the videos found on a page are shown in the popup. Both filters
+are off by default — everything found is listed.
+
+- **Hide hidden or zero-size videos** — skips players that are not visible
+  on the page (`display: none`, a hidden iframe, a 0×0 player) —
+  typically ads and preloaded background media. Applied by the content
+  script, so the toolbar badge count agrees with the popup list.
+- **Hide duplicate videos (same source)** — when the same file appears in
+  several places (e.g. an iframe and the top page both embedding it), only
+  the first occurrence is shown. An identical URL is always the same file,
+  so the comparison is exact; rows without a source are never collapsed.
+
+When the filters leave the list empty, the popup says how many videos were
+found and hidden instead of "no videos found".
+
+### Settings file
+
+- **Export…** — writes the current settings (defaults included) as a JSON
+  file; the browser's "Save as" dialog lets you pick where it lands.
+- **Import…** — replaces the current settings with a file's. The file's
+  values go through the same validation as the form (unknown fields are
+  dropped, every value clamped), and a malformed file is reported without
+  saving anything.
+- **Reset to defaults** — restores the built-in defaults after a confirm.
 
 ## Per-video controls
 
@@ -138,7 +170,7 @@ audio format, with the site-folder subfolder prefixed on top.
 
 - `downloads` — save files (and file them into the configured subfolder).
 - `storage` — persist the settings (location, naming, conflict handling,
-  audio format, batch concurrency).
+  audio format, batch concurrency, list filters).
 - `tabs` — read the active tab.
 - `webNavigation` — keep the icon badge accurate when frames navigate.
 - `alarms` — keep the service worker alive while a download is in flight.

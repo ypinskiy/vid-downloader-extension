@@ -470,6 +470,7 @@ function makeContentEnv({
 	pageFetch,
 	directResponse = { ok: false, error: 'direct blocked' },
 	streamResult = { type: 'result', ok: true },
+	settings = null,
 }) {
 	const sent = [];
 	const onMessageListeners = [];
@@ -513,6 +514,13 @@ function makeContentEnv({
 				};
 				return port;
 			},
+		},
+		storage: {
+			// The content script caches its list filters (hideHidden) from
+			// here; the .then() bootstrap settles before the test's first
+			// await, so the list is already filtered by the time it is read.
+			local: { get: async () => ({ settings }) },
+			onChanged: { addListener: () => { } },
 		},
 	};
 
@@ -625,15 +633,41 @@ function makeStreamingFetch() {
 	console.log('15) content canceled audio fetch  ->  chain stops, no fallback  OK');
 }
 
+// 15b) hideHidden: the stub player has a 0×0 box, so the filter excludes
+//      it from the list (reporting how many it hid) when on — and keeps it
+//      when off or unset (the default)
+{
+	const hidden = makeContentEnv({ settings: { hideHidden: true } });
+	await flush(); // the storage bootstrap settles (async) before the read
+	const listHidden = await hidden.send({ type: 'listVideos' });
+	assert.strictEqual(listHidden.videos.length, 0, 'zero-size player excluded');
+	assert.strictEqual(listHidden.hiddenCount, 1, 'hiddenCount reported');
+
+	const shown = makeContentEnv({ settings: { hideHidden: false } });
+	await flush();
+	const listShown = await shown.send({ type: 'listVideos' });
+	assert.strictEqual(listShown.videos.length, 1, 'off: the player is still listed');
+	assert.strictEqual(listShown.hiddenCount, 0);
+
+	const unset = makeContentEnv({}); // no settings at all -> the default (off)
+	await flush();
+	const listUnset = await unset.send({ type: 'listVideos' });
+	assert.strictEqual(listUnset.videos.length, 1, 'missing setting: default is off');
+	console.log('15b) content hideHidden  ->  zero-size players filtered, hiddenCount reported  OK');
+}
+
 /* ================= options/options.js ================= */
 
 const OPT = readFileSync(new URL('../options/options.js', import.meta.url), 'utf8');
 
 function makeOptionsEnv({ settings = null } = {}) {
 	const sets = [];
+	const downloadCalls = [];
+	let exportedBlob = null;
 	const input = () => ({ value: '', listeners: {}, addEventListener(t, fn) { this.listeners[t] = fn; } });
 	const check = () => ({ checked: false, listeners: {}, addEventListener(t, fn) { this.listeners[t] = fn; } });
 	const select = () => ({ value: '', listeners: {}, addEventListener(t, fn) { this.listeners[t] = fn; } });
+	const button = () => ({ listeners: {}, addEventListener(t, fn) { this.listeners[t] = fn; } });
 	const els = {
 		'#folder': input(),
 		'#siteFolders': check(),
@@ -644,6 +678,15 @@ function makeOptionsEnv({ settings = null } = {}) {
 		'#audioFormat': select(),
 		'#mp3Bitrate': select(),
 		'#maxConcurrent': select(),
+		'#hideHidden': check(),
+		'#hideDuplicates': check(),
+		'#exportSettings': button(),
+		'#importSettings': button(),
+		'#resetSettings': button(),
+		'#importFile': {
+			files: [], value: '', click: () => { },
+			listeners: {}, addEventListener(t, fn) { this.listeners[t] = fn; },
+		},
 		'#status': { textContent: '', classList: { toggle: () => { } } },
 	};
 	const chrome = {
@@ -654,16 +697,23 @@ function makeOptionsEnv({ settings = null } = {}) {
 			},
 			onChanged: { addListener: () => { } },
 		},
+		downloads: { download: async (opts) => { downloadCalls.push(opts); return 7; } },
 	};
 	const sandbox = {
 		document: { querySelector: (sel) => els[sel] },
 		chrome,
 		console,
 		setTimeout, clearTimeout,
+		Blob,
+		URL: {
+			createObjectURL: (b) => { exportedBlob = b; return 'blob:fake'; },
+			revokeObjectURL: () => { },
+		},
+		confirm: () => true, // the reset button asks; the stub says yes
 	};
 	vm.createContext(sandbox);
 	vm.runInContext(OPT, sandbox);
-	return { els, sets };
+	return { els, sets, downloadCalls, get exportedBlob() { return exportedBlob; } };
 }
 
 // 16) options: existing settings load into the inputs
@@ -737,6 +787,95 @@ function makeOptionsEnv({ settings = null } = {}) {
 	assert.strictEqual(s.mp3Bitrate, 256);
 	assert.strictEqual(s.maxConcurrent, 4, 'maxConcurrent clamped to 4');
 	console.log('19) options save  ->  new settings validated + persisted  OK');
+}
+
+// 20) options: the list-filter settings load into the checkboxes and are
+//     persisted on change
+{
+	const env = makeOptionsEnv({ settings: { hideHidden: true, hideDuplicates: true } });
+	await flush();
+	assert.strictEqual(env.els['#hideHidden'].checked, true, 'hideHidden loaded');
+	assert.strictEqual(env.els['#hideDuplicates'].checked, true, 'hideDuplicates loaded');
+
+	env.els['#hideHidden'].checked = false;
+	env.els['#hideHidden'].listeners.change();
+	await new Promise((r) => setTimeout(r, 450)); // the debounce
+	assert.strictEqual(env.sets.length, 1, 'debounced into one save');
+	assert.strictEqual(env.sets[0].settings.hideHidden, false, 'unchecked value persisted');
+	assert.strictEqual(env.sets[0].settings.hideDuplicates, true, 'the other filter kept');
+	console.log('20) options list filters  ->  loaded + persisted  OK');
+}
+
+// 21) options: reset writes the canonical defaults (the confirm stub says
+//     yes) and the inputs reflect them
+{
+	const env = makeOptionsEnv({
+		settings: { downloadFolder: 'A/B', audioOnly: true, mp3Bitrate: 128, hideHidden: true },
+	});
+	await flush();
+	env.els['#resetSettings'].listeners.click();
+	await flush();
+	assert.strictEqual(env.sets.length, 1, 'one save');
+	const s = env.sets[0].settings;
+	assert.strictEqual(s.downloadFolder, '');
+	assert.strictEqual(s.audioOnly, false);
+	assert.strictEqual(s.mp3Bitrate, 192, 'default bitrate restored');
+	assert.strictEqual(s.hideHidden, false, 'filter off again');
+	assert.strictEqual(s.conflictAction, 'uniquify');
+	assert.strictEqual(env.els['#audioOnly'].checked, false, 'inputs reflect the reset');
+	console.log('21) options reset  ->  canonical defaults written  OK');
+}
+
+// 22) options: import normalizes + persists the file's settings (unknown
+//     fields dropped, invalid values clamped); a malformed file is
+//     reported and saves nothing
+{
+	const env = makeOptionsEnv();
+	await flush();
+	const good = {
+		downloadFolder: '  A/..//B/  ', audioOnly: true,
+		mp3Bitrate: 999, // not a known bitrate -> default
+		maxConcurrent: 99, // clamped to 4
+		filenamePattern: '  {title}  ', unknownField: 'ignored',
+	};
+	env.els['#importFile'].files = [{ name: 's.json', text: async () => JSON.stringify(good) }];
+	env.els['#importFile'].listeners.change();
+	await flush();
+	assert.strictEqual(env.sets.length, 1, 'import saved once');
+	const s = env.sets[0].settings;
+	assert.strictEqual(s.downloadFolder, 'A/B', 'folder sanitized on import');
+	assert.strictEqual(s.audioOnly, true);
+	assert.strictEqual(s.mp3Bitrate, 192, 'invalid bitrate -> default');
+	assert.strictEqual(s.maxConcurrent, 4, 'concurrency clamped');
+	assert.strictEqual(s.filenamePattern, '{title}', 'pattern trimmed');
+	assert.strictEqual('unknownField' in s, false, 'unknown fields dropped');
+	assert.strictEqual(env.els['#audioOnly'].checked, true, 'inputs reflect the import');
+
+	env.els['#importFile'].files = [{ name: 'bad.json', text: async () => 'not json' }];
+	env.els['#importFile'].listeners.change();
+	await flush();
+	assert.strictEqual(env.sets.length, 1, 'the bad file saved nothing');
+	assert(/Could not import/.test(env.els['#status'].textContent), 'the error is surfaced');
+	console.log('22) options import  ->  normalized + persisted, bad file rejected  OK');
+}
+
+// 23) options: export downloads the current settings as a JSON file
+//     (defaults filled in for unset keys)
+{
+	const env = makeOptionsEnv({ settings: { downloadFolder: 'A/B', audioOnly: true, hideDuplicates: true } });
+	await flush();
+	env.els['#exportSettings'].listeners.click();
+	await flush();
+	assert.strictEqual(env.downloadCalls.length, 1, 'one download');
+	assert.strictEqual(env.downloadCalls[0].filename, 'page-video-downloader-settings.json');
+	assert.strictEqual(env.downloadCalls[0].saveAs, true, 'the export lets the user pick a place');
+	assert(env.exportedBlob, 'a blob was handed to the download');
+	const out = JSON.parse(await env.exportedBlob.text());
+	assert.strictEqual(out.downloadFolder, 'A/B');
+	assert.strictEqual(out.audioOnly, true);
+	assert.strictEqual(out.hideDuplicates, true);
+	assert.strictEqual(out.mp3Bitrate, 192, 'defaults filled in for unset keys');
+	console.log('23) options export  ->  JSON blob of the current settings  OK');
 }
 
 console.log('\nall settings tests passed');

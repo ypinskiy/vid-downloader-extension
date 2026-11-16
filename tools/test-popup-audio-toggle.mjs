@@ -378,4 +378,61 @@ const makeV = (id, title) => ({
 	console.log('9) cancel  ->  cancelDownload sent, row settled as canceled  OK');
 }
 
+// 10) hideDuplicates: the same source in two rows collapses to one (the
+//     first occurrence wins); off by default, both rows are shown
+{
+	const dup = [makeV('v1', 'First'), { ...makeV('v2', 'Second'), src: 'blob:http://example.com/v1' }];
+
+	const env = makePopupEnv({ settings: { audioOnly: false, hideDuplicates: true }, videos: dup });
+	await settle();
+	assert.strictEqual(env.rows().length, 1, 'the duplicate row is hidden');
+	assert.strictEqual(env.row.querySelector('.title').textContent, 'First', 'the first occurrence wins');
+
+	const envOff = makePopupEnv({ settings: { audioOnly: false }, videos: dup });
+	await settle();
+	assert.strictEqual(envOff.rows().length, 2, 'off by default: both rows shown');
+	console.log('10) hideDuplicates  ->  same source collapsed to the first row, off by default  OK');
+}
+
+// 11) new pattern tokens: {index} {frame} {resolution} {duration} {size}
+//     expand from the row's data (unknown values would expand to nothing)
+{
+	const v = {
+		...makeV('v1', 'Token Video'),
+		src: 'https://files.example.com/clip.mp4',
+		kind: 'url',
+		size: 2 * 1024 * 1024,
+		duration: 75,
+		resolution: '640x360',
+	};
+	const env = makePopupEnv({
+		settings: { audioOnly: false, filenamePattern: '{index} {title} [{frame} {resolution} {duration} {size}]' },
+		videos: [v],
+	});
+	await settle();
+	env.downloadBtn().listeners.click();
+	await settle();
+	const msg = env.lastDownloadMsg();
+	// 75 s -> "1:15" (the colon is sanitized to "_" for Windows);
+	// 2 MiB -> "2.0 MB"; {frame} of the top frame is the tab's host.
+	assert.strictEqual(msg.filename, '01 Token Video [example.com 640x360 1_15 2.0 MB].mp4');
+	console.log('11) pattern tokens  ->  {index} {frame} {resolution} {duration} {size} expanded  OK');
+}
+
+// 12) two rows: {index} counts the final list position (01, 02, ...)
+{
+	const two = [makeV('v1', 'First'), makeV('v2', 'Second')];
+	const env = makePopupEnv({
+		settings: { audioOnly: false, filenamePattern: '{index}-{title}' },
+		videos: two,
+	});
+	await settle();
+	assert.strictEqual(env.rows().length, 2);
+	env.downloadBtnOf(env.rows()[1]).listeners.click();
+	await settle();
+	const msg = [...env.downloadMsgs()].pop();
+	assert.strictEqual(msg.filename, '02-Second.mp4', 'the second row gets 02');
+	console.log('12) {index}  ->  counts the row position in the list  OK');
+}
+
 console.log('\nall popup tests passed');

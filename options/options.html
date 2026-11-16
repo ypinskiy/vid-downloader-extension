@@ -50,9 +50,15 @@
 			<input id="pattern" type="text" spellcheck="false" autocomplete="off"
 				placeholder="e.g. {title} [{host}] {date}" />
 			<p class="hint">
-				Tokens: <code>{title}</code> <code>{host}</code> <code>{date}</code>
-				<code>{time}</code> <code>{ext}</code>. Leave empty for the built-in
-				naming rules (page title, then source file name, then tab title).
+				Tokens: <code>{title}</code> <code>{host}</code> <code>{frame}</code>
+				<code>{date}</code> <code>{time}</code> <code>{resolution}</code>
+				<code>{duration}</code> <code>{size}</code> <code>{index}</code>
+				<code>{ext}</code>. Leave empty for the built-in naming rules (page
+				title, then source file name, then tab title).
+				<code>{frame}</code> is the iframe's host (<code>{host}</code> for
+				the top frame); <code>{resolution}</code>, <code>{duration}</code>
+				and <code>{size}</code> stay empty when unknown;
+				<code>{index}</code> is the video's position in the list (01, 02, …).
 			</p>
 			<label for="conflict">When the filename already exists</label>
 			<select id="conflict">
@@ -113,6 +119,51 @@
 				Used by the "Download all" button in the popup. More at once is faster
 				but uses more bandwidth and memory.
 			</p>
+		</section>
+
+		<section>
+			<h2>List</h2>
+			<p class="desc">
+				Which of the videos found on a page are shown in the popup. Both
+				filters are off by default — everything found is listed.
+			</p>
+			<label class="check">
+				<input id="hideHidden" type="checkbox" />
+				<span class="check-text">
+					<span class="check-label">Hide hidden or zero-size videos</span>
+					<span class="desc">
+						Skips players that are not visible on the page (<code>display:
+						none</code>, a hidden iframe, a 0×0 player) — typically ads and
+						preloaded background media.
+					</span>
+				</span>
+			</label>
+			<label class="check">
+				<input id="hideDuplicates" type="checkbox" />
+				<span class="check-text">
+					<span class="check-label">Hide duplicate videos (same source)</span>
+					<span class="desc">
+						When the same file appears in several places (e.g. an iframe and
+						the top page both embedding it), show it only once — the first
+						occurrence wins.
+					</span>
+				</span>
+			</label>
+		</section>
+
+		<section>
+			<h2>Settings file</h2>
+			<p class="desc">
+				Move your settings to another browser, or start over. Export writes a
+				JSON file; import replaces the current settings with the file's (unknown
+				fields are ignored).
+			</p>
+			<div class="file-actions">
+				<button id="exportSettings" type="button">Export…</button>
+				<button id="importSettings" type="button">Import…</button>
+				<button id="resetSettings" type="button" class="danger">Reset to defaults</button>
+				<input id="importFile" type="file" accept=".json,application/json" hidden />
+			</div>
 		</section>
 
 		<p id="status" class="status" role="status"></p>

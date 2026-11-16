@@ -120,6 +120,35 @@ label.check input[type="checkbox"] {
 	display: block;
 	margin: 2px 0 0;
 }
+.file-actions {
+	display: flex;
+	gap: 8px;
+	flex-wrap: wrap;
+	margin-top: 4px;
+}
+button {
+	padding: 8px 14px;
+	border-radius: 8px;
+	border: 1px solid #303540;
+	background: #10131a;
+	color: #e8eaed;
+	font: inherit;
+	cursor: pointer;
+}
+button:hover {
+	border-color: #3d6ef0;
+}
+button:focus {
+	outline: none;
+	border-color: #3d6ef0;
+}
+button.danger {
+	color: #d05555;
+	border-color: #4a3038;
+}
+button.danger:hover {
+	border-color: #d05555;
+}
 .status {
 	min-height: 18px;
 	margin: 4px 0 0;
