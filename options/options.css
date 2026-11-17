@@ -86,6 +86,23 @@ input[type="text"]:focus {
 	outline: none;
 	border-color: #3d6ef0;
 }
+textarea {
+	width: 100%;
+	box-sizing: border-box;
+	padding: 8px 10px;
+	border-radius: 8px;
+	border: 1px solid #303540;
+	background: #10131a;
+	color: #e8eaed;
+	font: inherit;
+	font-family: ui-monospace, Consolas, monospace;
+	resize: vertical;
+	min-height: 64px;
+}
+textarea:focus {
+	outline: none;
+	border-color: #3d6ef0;
+}
 .hint {
 	margin: 8px 0 0;
 	font-size: 11.5px;

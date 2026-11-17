@@ -19,6 +19,9 @@ const mp3BitrateInput = $('#mp3Bitrate');
 const maxConcurrentInput = $('#maxConcurrent');
 const hideHiddenInput = $('#hideHidden');
 const hideDuplicatesInput = $('#hideDuplicates');
+const fullCaptureInput = $('#fullCapture');
+const notifyInput = $('#notifyOnComplete');
+const blockedInput = $('#blockedSites');
 const exportBtn = $('#exportSettings');
 const importBtn = $('#importSettings');
 const resetBtn = $('#resetSettings');
@@ -37,11 +40,34 @@ const DEFAULTS = {
 	maxConcurrent: 1,
 	hideHidden: false,
 	hideDuplicates: false,
+	fullCapture: false,
+	notifyOnComplete: false,
+	blockedSites: [],
 };
 
 const CONFLICT_ACTIONS = ['uniquify', 'overwrite', 'prompt'];
 const MP3_BITRATES = [128, 192, 256];
+const MAX_BLOCKED_SITES = 200;
 const EXPORT_FILENAME = 'page-video-downloader-settings.json';
+
+/** The blocked-sites textarea holds one host per line (commas and
+    semicolons work too); users paste full URLs, so strip schemes, paths
+    and ports, keep only real hostnames, and drop duplicates. */
+function parseBlockedSites(value) {
+	if (Array.isArray(value)) value = value.join('\n');
+	const out = [];
+	for (const line of String(value || '').split(/[\n,;]+/)) {
+		let t = line.trim().toLowerCase();
+		if (!t) continue;
+		t = t.replace(/^[a-z][a-z0-9+.-]*:\/\//, ''); // "https://bank.example" -> "bank.example"
+		t = t.split(/[/?#]/)[0];                        // drop a path
+		t = t.split(':')[0];                            // drop a port
+		if (/^[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$/.test(t) && !out.includes(t)) {
+			out.push(t);
+		}
+	}
+	return out.slice(0, MAX_BLOCKED_SITES);
+}
 
 let saveTimer = 0;
 let savedTimer = 0;
@@ -76,6 +102,9 @@ function normalizeSettings(raw) {
 		maxConcurrent: Math.max(1, Math.min(4, Number(raw.maxConcurrent) || 1)),
 		hideHidden: !!raw.hideHidden,
 		hideDuplicates: !!raw.hideDuplicates,
+		fullCapture: !!raw.fullCapture,
+		notifyOnComplete: !!raw.notifyOnComplete,
+		blockedSites: parseBlockedSites(raw.blockedSites),
 	};
 }
 
@@ -104,6 +133,9 @@ function applySettings(s) {
 	maxConcurrentInput.value = String(Math.max(1, Math.min(4, Number(s.maxConcurrent) || 1)));
 	if (hideHiddenInput) hideHiddenInput.checked = !!s.hideHidden;
 	if (hideDuplicatesInput) hideDuplicatesInput.checked = !!s.hideDuplicates;
+	if (fullCaptureInput) fullCaptureInput.checked = !!s.fullCapture;
+	if (notifyInput) notifyInput.checked = !!s.notifyOnComplete;
+	if (blockedInput) blockedInput.value = (s.blockedSites || []).join('\n');
 }
 
 async function load() {
@@ -128,6 +160,9 @@ async function save() {
 		maxConcurrent: maxConcurrentInput.value,
 		hideHidden: hideHiddenInput ? hideHiddenInput.checked : false,
 		hideDuplicates: hideDuplicatesInput ? hideDuplicatesInput.checked : false,
+		fullCapture: fullCaptureInput ? fullCaptureInput.checked : false,
+		notifyOnComplete: notifyInput ? notifyInput.checked : false,
+		blockedSites: blockedInput ? blockedInput.value : '',
 	});
 	try {
 		await chrome.storage.local.set({ settings });
@@ -145,11 +180,33 @@ function scheduleSave() {
 }
 
 for (const el of [folderInput, patternInput]) el.addEventListener('input', scheduleSave);
+if (blockedInput) blockedInput.addEventListener('input', scheduleSave); // one host per line
 const changeEls = [
 	siteFoldersInput, saveAsInput, audioOnlyInput, conflictInput, audioFormatInput,
 	mp3BitrateInput, maxConcurrentInput, hideHiddenInput, hideDuplicatesInput,
+	fullCaptureInput,
 ].filter(Boolean);
 for (const el of changeEls) el.addEventListener('change', scheduleSave);
+
+/* The notifications feature needs an optional permission. Asking for it
+   the moment the user turns the feature on is the least-surprising
+   moment — Chrome shows its own prompt, and if the user denies it the
+   setting stays on but the worker stays silent (it checks the
+   permission at call time). Guarded: a sandbox without the API just
+   never gets the permission, and the toggle still saves. One combined
+   handler (save + request) so both run in every environment. */
+if (notifyInput) {
+	notifyInput.addEventListener('change', () => {
+		scheduleSave();
+		if (!notifyInput.checked) return;
+		try {
+			const p = chrome.permissions
+				&& typeof chrome.permissions.request === 'function'
+				&& chrome.permissions.request({ permissions: ['notifications'] });
+			if (p && typeof p.catch === 'function') p.catch(() => { /* denied: stay silent */ });
+		} catch { /* no permissions API (test sandbox): ignore */ }
+	});
+}
 
 /* ---------------- settings file: export / import / reset ---------------- */
 

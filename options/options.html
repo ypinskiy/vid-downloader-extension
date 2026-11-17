@@ -152,6 +152,57 @@
 		</section>
 
 		<section>
+			<h2>Streams</h2>
+			<label class="check">
+				<input id="fullCapture" type="checkbox" />
+				<span class="check-text">
+					<span class="check-label">Full capture for MSE streams (HLS / DASH)</span>
+					<span class="desc">
+						A stream capture only holds what the player has buffered. With
+						this on, the downloader first mutes the player and fast-seeks it
+						through the remaining timeline, so the whole file is captured —
+						at the cost of waiting (up to about a minute) and of extra
+						bandwidth. Stream rows in the popup have a per-video toggle that
+						overrides this.
+					</span>
+				</span>
+			</label>
+		</section>
+
+		<section>
+			<h2>Notifications</h2>
+			<label class="check">
+				<input id="notifyOnComplete" type="checkbox" />
+				<span class="check-text">
+					<span class="check-label">Notify me when a download finishes or fails</span>
+					<span class="desc">
+						A system notification is shown when a download completes or
+						fails, so a closed popup does not hide an error. Downloads you
+						cancel yourself stay quiet. Uses the optional
+						"notifications" permission — enabling this toggle asks for it
+						once.
+					</span>
+				</span>
+			</label>
+		</section>
+
+		<section>
+			<h2>Blocked sites</h2>
+			<p class="desc">
+				On these sites the extension is completely off: no video list, no
+				badge, nothing read from the page. One host per line; a host also
+				covers its subdomains.
+			</p>
+			<textarea id="blockedSites" rows="3" spellcheck="false"
+				placeholder="bank.example.com&#10;intranet.corp.net"></textarea>
+			<p class="hint">
+				Plain hostnames only — schemes, paths and ports are ignored
+				(<code>https://bank.example.com/pay</code> becomes
+				<code>bank.example.com</code>).
+			</p>
+		</section>
+
+		<section>
 			<h2>Settings file</h2>
 			<p class="desc">
 				Move your settings to another browser, or start over. Export writes a

@@ -15,6 +15,9 @@
 		"http://*/*",
 		"https://*/*"
 	],
+	"optional_permissions": [
+		"notifications"
+	],
 	"background": {
 		"service_worker": "background.js"
 	},

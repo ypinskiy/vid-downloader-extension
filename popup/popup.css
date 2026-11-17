@@ -139,9 +139,11 @@ button {
 	color: #8ab4f8;
 }
 
-/* Per-video "audio only" override. Defaults to the global setting and
-   resets with it on every re-render (see makeRow in popup.js). */
-.audio-toggle {
+/* Per-video "audio only" override and "full capture" override (stream
+   rows). Both default to their global setting and reset with it on
+   every re-render (see makeRow in popup.js). */
+.audio-toggle,
+.fullcap-toggle {
 	flex: 0 0 auto;
 	display: inline-flex;
 	align-items: center;
@@ -152,14 +154,16 @@ button {
 	user-select: none;
 	white-space: nowrap;
 }
-.audio-toggle input {
+.audio-toggle input,
+.fullcap-toggle input {
 	margin: 0;
 	width: 14px;
 	height: 14px;
 	accent-color: #3d6ef0;
 	cursor: pointer;
 }
-.audio-toggle input:checked + span {
+.audio-toggle input:checked + span,
+.fullcap-toggle input:checked + span {
 	color: #8ab4f8;
 }
 

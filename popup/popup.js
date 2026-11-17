@@ -21,6 +21,8 @@ let siteFolders = false;  // save into a per-site subfolder (hostname)
 let audioFormat = 'wav';  // 'wav' | 'mp3'
 let maxConcurrent = 1;    // Download-all pool size (1..4)
 let hideDuplicates = false; // collapse repeated sources (same file, several frames)
+let fullCapture = false; // drive MSE players through the whole stream (per-row toggle)
+let blockedSites = [];   // hosts where the extension is off (subdomains included)
 
 /* Small helper so all logs are easy to filter in DevTools */
 const log = (...args) => console.log('[video-dl popup]', ...args);
@@ -42,6 +44,8 @@ async function loadSettings() {
 		audioFormat = s.audioFormat === 'mp3' ? 'mp3' : 'wav';
 		maxConcurrent = Math.max(1, Math.min(4, Number(s.maxConcurrent) || 1));
 		hideDuplicates = !!s.hideDuplicates; // hideHidden is applied by the content script
+		fullCapture = !!s.fullCapture; // default for the per-row stream toggle
+		blockedSites = Array.isArray(s.blockedSites) ? s.blockedSites : [];
 		$('#audioNote').hidden = !audioOnly;
 		// The note names the format that will actually be saved.
 		const note = $('#audioNote');
@@ -75,6 +79,17 @@ async function main() {
 	}
 
 	await loadSettings(); // before renderList: the button label depends on it
+
+	// Blocked sites: the extension is off there (the content scripts are
+	// too) — a clear notice instead of scanning a page that will answer
+	// with empty lists.
+	if (siteIsBlocked()) {
+		log('site is blocked in Settings -> showing the disabled notice');
+		setStatus('Disabled on this site.');
+		showSiteBlocked();
+		return;
+	}
+
 	setStatus('Scanning…');
 	hideEmpty();
 
@@ -381,6 +396,23 @@ function makeRow(video) {
 		}
 	});
 
+	// Per-video "full capture" override (stream rows only): defaults to
+	// the global setting and resets with it on every re-render, like the
+	// audio toggle. It asks the content script to drive the player
+	// through the remaining timeline before shipping the capture.
+	let fullCapToggle = null;
+	if (video.kind === 'blob') {
+		fullCapToggle = document.createElement('label');
+		fullCapToggle.className = 'fullcap-toggle';
+		const fcCb = document.createElement('input');
+		fcCb.type = 'checkbox';
+		fcCb.checked = !!fullCapture;
+		fcCb.title = 'Drive the player to the end first, so the whole stream is captured (takes longer)';
+		const fcSpan = document.createElement('span');
+		fcSpan.textContent = 'full capture';
+		fullCapToggle.append(fcCb, fcSpan);
+	}
+
 	// "Rename before downloading": an inline editor for the derived
 	// filename, in its own line under the row. Temporary like the audio
 	// toggle — it dies with the row (never persisted). Enter / Save / blur
@@ -441,7 +473,10 @@ function makeRow(video) {
 	fill.className = 'fill';
 	progress.appendChild(fill);
 
-	li.append(thumb, meta, audioToggle, renameBtn, btn, renameWrap, progress);
+	const children = [thumb, meta, audioToggle];
+	if (fullCapToggle) children.push(fullCapToggle); // stream rows only
+	children.push(renameBtn, btn, renameWrap, progress);
+	li.append(...children);
 	if (video.status && video.status.state === 'downloading') {
 		startProgressBar(li);
 	}
@@ -542,6 +577,31 @@ function showReloadHint() {
 	const btn = document.createElement('button');
 	btn.textContent = 'Reload page';
 	btn.addEventListener('click', () => { chrome.tabs.reload(activeTab.id); window.close(); });
+	el.append(p, btn);
+}
+
+/** True when this tab's host is on the blocked-sites list (a host entry
+    also covers its subdomains — bank.example.com blocks app.bank.example.com). */
+function siteIsBlocked() {
+	const h = (tabHostname || '').toLowerCase();
+	if (!h) return false;
+	return blockedSites.some((b) => {
+		b = String(b).toLowerCase();
+		if (!b) return false;
+		return h === b || h.endsWith('.' + b);
+	});
+}
+
+function showSiteBlocked() {
+	$('#list').hidden = true;
+	const el = $('#empty');
+	el.hidden = false;
+	el.textContent = '';
+	const p = document.createElement('p');
+	p.textContent = 'The extension is disabled on this site (it is on the blocked-sites list). Nothing here is read or reported.';
+	const btn = document.createElement('button');
+	btn.textContent = 'Open Settings';
+	btn.addEventListener('click', () => chrome.runtime.openOptionsPage());
 	el.append(p, btn);
 }
 
@@ -1039,14 +1099,24 @@ async function ensureHostPermission() {
 /** Start (or retry) one row's download. Shared by the per-row button
     and Download-all, so both get identical naming / permission / state
     handling. */
+/** The full-capture mode a click on this button would use: the row's
+    per-video toggle when it has one (stream rows), else off. */
+function fullCaptureModeFor(btn) {
+	const row = btn.closest && btn.closest('.row');
+	const cb = row && row.querySelector('.fullcap-toggle input');
+	return cb ? !!cb.checked : false;
+}
+
 async function downloadRow(btn, row, video) {
 	// The row's per-video toggle wins over the global setting for this
 	// download (it defaults to the setting and resets on every re-render).
 	const audio = audioModeFor(btn);
+	// Streams only: drive the player through the whole timeline first.
+	const fullCap = fullCaptureModeFor(btn);
 	// Rename / pattern / site folders / audio format all resolve here,
 	// so the name in the message is the name that lands on disk.
 	const filename = finalFilename(row, video, audio);
-	log(`download requested: frameId=${video.frameId} id=${video.id} kind=${video.kind} audioOnly=${audio} filename="${filename}"`);
+	log(`download requested: frameId=${video.frameId} id=${video.id} kind=${video.kind} audioOnly=${audio} fullCapture=${fullCap} filename="${filename}"`);
 	progressByKey.delete(progressKey(video.frameId, video.id)); // fresh start (also on retry)
 	applyStatusToButton(btn, { state: 'downloading', filename });
 	startProgressBar(row);
@@ -1061,7 +1131,7 @@ async function downloadRow(btn, row, video) {
 
 		const resp = await chrome.tabs.sendMessage(
 			activeTab.id,
-			{ type: 'downloadVideo', id: video.id, filename, audioOnly: audio },
+			{ type: 'downloadVideo', id: video.id, filename, audioOnly: audio, fullCapture: fullCap },
 			{ frameId: video.frameId }
 		);
 		log('download response:', resp);
@@ -1094,6 +1164,17 @@ function cancelDownload(btn, video, row) {
 		Promise.resolve(chrome.runtime.sendMessage({ type: 'cancelDownload', videoId: video.id }))
 			.catch(() => { })
 			.then(settle);
+		// The content script may still be driving a full capture — the
+		// background cannot stop that, only the driver can. Best-effort:
+		// no content script (or a page that went away) means nothing to
+		// stop, and the background cancel above still applies.
+		try {
+			chrome.tabs.sendMessage(
+				activeTab.id,
+				{ type: 'cancelDownload', videoId: video.id },
+				{ frameId: video.frameId }
+			).catch(() => { });
+		} catch { }
 	} catch {
 		settle();
 	}

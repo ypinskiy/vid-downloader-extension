@@ -20,6 +20,9 @@ The extension tries each strategy in order and uses the first one that works:
 
 1. **MediaSource capture** — for MSE/HLS/DASH players, segments recorded from
    `SourceBuffer.appendBuffer` are reassembled into a file (name guaranteed).
+   With *full capture* enabled for that video, the player is first driven
+   through the remaining timeline (see *Streams* below) so the capture holds
+   the whole stream, not just what was buffered.
 2. **Direct browser download** — for directly linked files: the browser
    downloads the URL itself, so the download starts immediately and the bytes
    stream straight to disk (no in-memory buffering). The background waits for
@@ -84,6 +87,10 @@ download, no reload needed.
   encoder (`vendor/lame.min.js` — no CDN, no online service). MP3 files
   are much smaller; quality is CBR at the chosen bitrate.
 - **MP3 bitrate** — 128 / 192 / 256 kbps (default 192).
+- **MP3 tags** — MP3 files are written with ID3v2 tags: the title is the
+  video's name, the artist the host of the page it came from (so the audio
+  stays identifiable after it leaves the site). WAV has no standard title
+  metadata, so tags are MP3-only.
 
 ### Batch download
 
@@ -110,6 +117,41 @@ are off by default — everything found is listed.
 When the filters leave the list empty, the popup says how many videos were
 found and hidden instead of "no videos found".
 
+### Streams
+
+- **Full capture for MSE streams (HLS / DASH)** — off by default. A
+  MediaSource capture only holds the segments the player has buffered, so
+  with this off you get what the player has seen so far. With it on, the
+  downloader first mutes the player and fast-seeks it through the remaining
+  timeline (in ~5% hops, up to about a minute, giving up if the player stops
+  making progress) so the player fetches and appends the rest of the stream
+  — the whole file is captured, at the cost of waiting and of extra
+  bandwidth. Stream rows in the popup carry a per-video **full capture**
+  toggle that overrides this setting for that one download (see below).
+  The player's mute, rate, and pause state are restored afterwards.
+
+### Notifications
+
+- **Notify me when a download finishes or fails** — off by default. A system
+  notification is shown when a download completes or fails, so a closed
+  popup does not hide an error (the filename is in the message; a failure
+  also carries the reason). Downloads you cancel yourself stay quiet. This
+  uses the *optional* `notifications` permission — turning the toggle on
+  asks for it once; if you decline, the setting stays saved but no
+  notification is shown (the worker checks the permission at save time).
+
+### Blocked sites
+
+- **Blocked sites** — empty by default. On a listed host the extension is
+  completely off: the content scripts shut down (nothing is read or
+  reported from the page), the popup shows a "disabled on this site" notice
+  instead of a list, and the toolbar icon stays off. One host per line —
+  schemes, paths, and ports are stripped (`https://bank.example.com/pay`
+  becomes `bank.example.com`), and a host entry also covers its subdomains
+  (`example.com` blocks `app.example.com`). Adding a host turns the icon
+  off on already-open tabs of that site without a reload; removing it
+  re-arms them.
+
 ### Settings file
 
 - **Export…** — writes the current settings (defaults included) as a JSON
@@ -129,14 +171,18 @@ Each video row in the popup has, next to the download button:
   video). It defaults to the setting above and is deliberately temporary:
   it resets to the setting every time the popup is reopened or the list
   is re-scanned.
+- **full capture toggle** — stream rows (MSE/HLS/DASH) only. Overrides the
+  global *full capture for MSE streams* setting for that one download:
+  check it to drive the player through the whole timeline before shipping
+  the capture. Same temporary semantics as the audio toggle.
 - **✎ rename** — inline edit of the derived filename for that one
   download. It wins over the pattern and the built-in rules, dies with
   the row (never persisted), and the filename badge follows it.
 - **Cancel** — while a download is in flight, the row's button turns into
-  an enabled **Cancel**. It stops whatever is running for that video (the
-  chunk stream, the browser-driven download, or the background fetch),
-  and — unlike a failure — a cancel never falls through to the next
-  download strategy.
+  an enabled **Cancel**. It stops whatever is running for that video (a
+  full-capture drive, the chunk stream, the browser-driven download, or the
+  background fetch), and — unlike a failure — a cancel never falls through
+  to the next download strategy.
 - **Download all** (header, ⬇) — starts every idle row with the
   configured concurrency.
 
@@ -170,10 +216,14 @@ audio format, with the site-folder subfolder prefixed on top.
 
 - `downloads` — save files (and file them into the configured subfolder).
 - `storage` — persist the settings (location, naming, conflict handling,
-  audio format, batch concurrency, list filters).
+  audio format, batch concurrency, list filters, streams, notifications,
+  blocked sites).
 - `tabs` — read the active tab.
 - `webNavigation` — keep the icon badge accurate when frames navigate.
 - `alarms` — keep the service worker alive while a download is in flight.
+- **Optional:** `notifications` — shown only when you turn on *notify me
+  when a download finishes or fails*; the worker checks it at save time and
+  stays silent without it.
 - **Optional:** access to `http(s)://*/*` — used for the background-fetch
   path (step 4 above), for generating thumbnails of cross-origin videos
   (the page's canvas is tainted for them), and for reporting the file size

@@ -35,7 +35,8 @@ function makeFakeAudio() {
 	};
 }
 
-function makeBgEnv({ folder = '', fakeAudio = null, pageFetch = null, extraSettings = null, lamejs = null } = {}) {
+function makeBgEnv({ folder = '', fakeAudio = null, pageFetch = null, extraSettings = null, lamejs = null,
+	senderUrl = null, tabUrl = null, notifGranted = true } = {}) {
 	const sent = [];
 	const changeListeners = [];
 	const progressListeners = [];
@@ -44,14 +45,16 @@ function makeBgEnv({ folder = '', fakeAudio = null, pageFetch = null, extraSetti
 	const downloadCalls = [];
 	const updateCalls = [];
 	const cancelCalls = [];
+	const notificationCalls = [];
+	const iconCalls = [];
 	let savedBlob = null;
 
 	const chrome = {
 		alarms: { create: () => { }, clear: () => { }, onAlarm: { addListener: () => { } } },
 		action: {
-			setIcon: async () => { },
+			setIcon: async (d) => { iconCalls.push(d); },
 			setBadgeBackgroundColor: async () => { },
-			setBadgeText: async () => { },
+			setBadgeText: async (d) => { iconCalls.push(d); },
 		},
 		runtime: {
 			onInstalled: { addListener: () => { } },
@@ -60,13 +63,23 @@ function makeBgEnv({ folder = '', fakeAudio = null, pageFetch = null, extraSetti
 			sendMessage: async (msg) => { sent.push(msg); return {}; },
 		},
 		tabs: {
-			get: async () => { throw new Error('no tab'); },
+			// tabUrl (optional): a resolvable tab, for the icon/badge
+			// flows (videosChanged, blocklist). Default: none (old tests).
+			get: async () => { if (tabUrl) return { id: 42, url: tabUrl }; throw new Error('no tab'); },
 			onUpdated: { addListener: () => { } },
 			onRemoved: { addListener: () => { } },
-			query: async () => [],
+			query: async () => (tabUrl ? [{ id: 42, url: tabUrl }] : []),
 		},
 		webNavigation: { onCommitted: { addListener: () => { } } },
-		permissions: { contains: async () => true, request: async () => true },
+		// Only the "notifications" permission is gated; every other
+		// contains() check (host permissions) stays granted.
+		permissions: {
+			contains: async (d) => !(d && d.permissions && d.permissions.includes('notifications')) || notifGranted,
+			request: async () => true,
+		},
+		notifications: {
+			create: async (id, options) => { notificationCalls.push({ id, options }); return id; },
+		},
 		storage: {
 			local: {
 				get: async () => ({ settings: { downloadFolder: folder, audioOnly: false, ...(extraSettings || {}) } }),
@@ -96,10 +109,15 @@ function makeBgEnv({ folder = '', fakeAudio = null, pageFetch = null, extraSetti
 		console,
 		Date,
 		setTimeout, clearTimeout,
-		URL: {
-			createObjectURL: (b) => { savedBlob = b; return 'blob:fake'; },
-			revokeObjectURL: () => { },
-		},
+		// A real URL constructor (the blocklist's hostOf() parses with it)
+		// plus the object-URL statics the save path uses.
+		URL: Object.assign(
+			function URL(input, base) { return new globalThis.URL(input, base); },
+			{
+				createObjectURL: (b) => { savedBlob = b; return 'blob:fake'; },
+				revokeObjectURL: () => { },
+			},
+		),
 		Blob, atob, btoa,
 	};
 	if (fakeAudio) {
@@ -115,14 +133,18 @@ function makeBgEnv({ folder = '', fakeAudio = null, pageFetch = null, extraSetti
 	vm.runInContext(BG, sandbox);
 
 	// A content script in an iframe of tab 42 (sender.frameId is a
-	// top-level sender property in Chrome).
-	const sender = { tab: { id: 42 }, frameId: 3 };
+	// top-level sender property in Chrome). senderUrl (optional) is the
+	// page the content script sits on — the blocklist is checked against
+	// it.
+	const sender = { tab: { id: 42, url: senderUrl }, frameId: 3 };
 
 	return {
 		sent,
 		downloadCalls,
 		updateCalls,
 		cancelCalls,
+		notificationCalls,
+		iconCalls,
 		get savedBlob() { return savedBlob; },
 		callMessage(msg, onResponse, s = sender) {
 			for (const fn of msgListeners) fn(msg, s, onResponse);
@@ -471,17 +493,32 @@ function makeContentEnv({
 	directResponse = { ok: false, error: 'direct blocked' },
 	streamResult = { type: 'result', ok: true },
 	settings = null,
+	host = null,           // the page's hostname (location.hostname)
+	blobSrc = null,        // a blob: source (MSE path) instead of the MP4 URL
+	duration = NaN,        // a finite timeline lets the full-capture drive run
+	buffered = null,       // [start, end] of one buffered range
+	realTimers = false,    // real setTimeout: the drive's sleeps actually elapse
 }) {
 	const sent = [];
 	const onMessageListeners = [];
+	const windowListeners = {};
 
 	const videoEl = {
-		currentSrc: MP4,
-		src: '',
-		duration: NaN,
+		currentSrc: blobSrc || MP4,
+		src: blobSrc || '',
+		duration,
 		readyState: 0,
 		videoWidth: 0,
 		videoHeight: 0,
+		// Full-capture drive fields (the drive mutates + restores these):
+		paused: true,
+		muted: false,
+		playbackRate: 1,
+		maxPlaybackRate: 16,
+		currentTime: 0,
+		playCalls: 0,
+		play() { videoEl.playCalls++; return Promise.resolve(); },
+		pause() { videoEl.paused = true; },
 		getAttribute: () => null,
 		closest: () => null,
 		querySelector: () => null,
@@ -489,6 +526,13 @@ function makeContentEnv({
 		addEventListener: () => { },
 		removeEventListener: () => { },
 	};
+	if (buffered) {
+		videoEl.buffered = {
+			length: 1,
+			start: () => buffered[0],
+			end: () => buffered[1],
+		};
+	}
 
 	const document = {
 		documentElement: {},
@@ -524,21 +568,33 @@ function makeContentEnv({
 		},
 	};
 
+	const sandboxWindow = {
+		// Recorded so tests can (a) inject MSE hook messages and (b)
+		// verify the blocklist shutdown removes the listener.
+		addEventListener: (t, fn) => { (windowListeners[t] = windowListeners[t] || []).push(fn); },
+		removeEventListener: (t, fn) => {
+			const arr = windowListeners[t];
+			if (arr) { const i = arr.indexOf(fn); if (i >= 0) arr.splice(i, 1); }
+		},
+	};
 	const sandbox = {
-		window: { addEventListener: () => { } },
+		window: sandboxWindow,
 		document, chrome,
-		MutationObserver: class { observe() { } },
+		MutationObserver: class { observe() { } disconnect() { } },
 		console,
 		Date,
-		setTimeout: () => 0, clearTimeout: () => { },
+		setTimeout: realTimers ? setTimeout : () => 0,
+		clearTimeout: realTimers ? clearTimeout : () => { },
 		crypto, CSS: { escape: (s) => s }, URL, Blob, atob, btoa,
 		fetch: pageFetch,
 	};
+	if (host) sandbox.location = { hostname: host, href: `https://${host}/` };
 	vm.createContext(sandbox);
 	vm.runInContext(CS, sandbox);
 
 	return {
 		sent,
+		videoEl,
 		send(msg) {
 			return new Promise((resolve) => {
 				let asyncPending = false, done = false;
@@ -549,6 +605,16 @@ function makeContentEnv({
 				if (!done && !asyncPending) resolve(undefined);
 			});
 		},
+		/** Deliver a MAIN-world MSE hook message to the captured
+		    window 'message' listener. */
+		postMse(payload) {
+			for (const fn of (windowListeners['message'] || [])) {
+				fn({ source: sandboxWindow, data: { __pv: '__pageVideoGrabber', ...payload } });
+			}
+		},
+		/** How many window 'message' listeners are still attached
+		    (the blocklist shutdown must remove the MSE one). */
+		mseListenerCount: () => (windowListeners['message'] || []).length,
 	};
 }
 
@@ -663,6 +729,7 @@ const OPT = readFileSync(new URL('../options/options.js', import.meta.url), 'utf
 function makeOptionsEnv({ settings = null } = {}) {
 	const sets = [];
 	const downloadCalls = [];
+	const permissionRequests = [];
 	let exportedBlob = null;
 	const input = () => ({ value: '', listeners: {}, addEventListener(t, fn) { this.listeners[t] = fn; } });
 	const check = () => ({ checked: false, listeners: {}, addEventListener(t, fn) { this.listeners[t] = fn; } });
@@ -680,6 +747,9 @@ function makeOptionsEnv({ settings = null } = {}) {
 		'#maxConcurrent': select(),
 		'#hideHidden': check(),
 		'#hideDuplicates': check(),
+		'#fullCapture': check(),
+		'#notifyOnComplete': check(),
+		'#blockedSites': input(),
 		'#exportSettings': button(),
 		'#importSettings': button(),
 		'#resetSettings': button(),
@@ -698,6 +768,11 @@ function makeOptionsEnv({ settings = null } = {}) {
 			onChanged: { addListener: () => { } },
 		},
 		downloads: { download: async (opts) => { downloadCalls.push(opts); return 7; } },
+		// The options page asks for the optional notifications permission
+		// when the toggle is turned on; record the requests.
+		permissions: {
+			request: async (d) => { permissionRequests.push(d); return true; },
+		},
 	};
 	const sandbox = {
 		document: { querySelector: (sel) => els[sel] },
@@ -713,7 +788,7 @@ function makeOptionsEnv({ settings = null } = {}) {
 	};
 	vm.createContext(sandbox);
 	vm.runInContext(OPT, sandbox);
-	return { els, sets, downloadCalls, get exportedBlob() { return exportedBlob; } };
+	return { els, sets, downloadCalls, permissionRequests, get exportedBlob() { return exportedBlob; } };
 }
 
 // 16) options: existing settings load into the inputs
@@ -876,6 +951,352 @@ function makeOptionsEnv({ settings = null } = {}) {
 	assert.strictEqual(out.hideDuplicates, true);
 	assert.strictEqual(out.mp3Bitrate, 192, 'defaults filled in for unset keys');
 	console.log('23) options export  ->  JSON blob of the current settings  OK');
+}
+
+/* ================= new features: ID3, notifications, blocklist, full capture ================= */
+
+/** Structural check of an ID3v2.3 tag (header + text frames). */
+function readId3(bytes) {
+	if (bytes[0] !== 0x49 || bytes[1] !== 0x44 || bytes[2] !== 0x33) return null; // 'ID3'
+	const size = ((bytes[6] & 0x7f) << 21) | ((bytes[7] & 0x7f) << 14)
+		| ((bytes[8] & 0x7f) << 7) | (bytes[9] & 0x7f);
+	const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	const frames = {};
+	let off = 10;
+	while (off + 10 <= 10 + size) {
+		const id = String.fromCharCode(bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]);
+		const fsz = dv.getUint32(off + 4, false); // frame size incl. the encoding byte
+		frames[id] = new TextDecoder('utf-8').decode(bytes.subarray(off + 11, off + 10 + fsz))
+			.replace(/\0+$/, '');
+		off += 10 + fsz;
+	}
+	return { major: bytes[3], revision: bytes[4], size, frames };
+}
+
+/** The chunk-stream plumbing shared by the MP3 / notification tests. */
+function startChunkJob(env, { jobId, filename = 'clip.mp4', videoId, audioOnly = true, title = null, host = null }) {
+	env.callMessage({
+		type: 'downloadStart', jobId, total: 8,
+		mime: 'video/mp4', filename, videoId, audioOnly, title, host,
+	}, () => { });
+	const port = env.openStreamPort(jobId);
+	port._onMessage({ type: 'chunk', data: new Uint8Array(4) });
+	port._onMessage({ type: 'chunk', data: new Uint8Array(4) });
+	port._onMessage({ type: 'done' });
+	return port;
+}
+
+// 24) MP3 with a title/host on the stream: an ID3v2.3 tag (TIT2 + TPE1)
+//     is written in front of the encoded frames — test 7 above proves the
+//     tag is absent when the stream carries no title/host (size 40)
+{
+	function FakeMp3Encoder() {
+		this.encodeBuffer = () => new Int8Array(32); // one MP3 frame
+		this.flush = () => new Int8Array(8);         // the tail
+	}
+	const title = 'My Streamed Video';   // 17 UTF-8 bytes
+	const artist = 'stream.example.com'; // 18 bytes
+	const env = makeBgEnv({
+		fakeAudio: makeFakeAudio(),
+		extraSettings: { audioFormat: 'mp3' },
+		lamejs: { Mp3Encoder: FakeMp3Encoder },
+	});
+	startChunkJob(env, { jobId: 'jtag', videoId: 'vtag', title, host: artist });
+	await flush();
+	env.fireState(5, 'complete');
+	await flush();
+
+	assert(env.savedBlob, 'a blob was saved');
+	assert.strictEqual(env.savedBlob.type, 'audio/mpeg', 'still an MP3');
+	assert.strictEqual(env.savedBlob.size, 40 + 10 + (11 + 17) + (11 + 18),
+		'encoded bytes (32 + 8) + 10-byte header + the two frames');
+	const bytes = new Uint8Array(await env.savedBlob.arrayBuffer());
+	const id3 = readId3(bytes);
+	assert(id3, 'the blob starts with an ID3 header');
+	// ID3v2.3: major version 3, revision 0 (the "2" is implicit in the ID3 tag)
+	assert.strictEqual(id3.major, 3, 'ID3v2.3 (a version players all read)');
+	assert.strictEqual(id3.revision, 0, 'revision 0');
+	assert.strictEqual(id3.size, 2 * 11 + 17 + 18, 'the tag size covers both frames');
+	assert.strictEqual(id3.frames.TIT2, title, 'TIT2 = the video title');
+	assert.strictEqual(id3.frames.TPE1, artist, 'TPE1 = the page host');
+	assert.strictEqual(env.downloadCalls[0].filename, 'clip.mp3', 'the name is still .mp3');
+	console.log('24) MP3 + title/host  ->  ID3v2 TIT2/TPE1 written before the frames  OK');
+}
+
+// 25) notifyOnComplete on + a finished save: one "Download complete"
+//     notification naming the file
+{
+	const env = makeBgEnv({ extraSettings: { notifyOnComplete: true } });
+	startChunkJob(env, { jobId: 'jno', videoId: 'vno', audioOnly: false });
+	await flush();
+	env.fireState(5, 'complete');
+	await flush();
+	assert.strictEqual(env.notificationCalls.length, 1, 'one notification');
+	assert.strictEqual(env.notificationCalls[0].options.title, 'Download complete');
+	assert(env.notificationCalls[0].options.message.includes('clip.mp4'),
+		'the file name is in the message');
+}
+
+// 26) ... and a failed save: a "Download failed" notification with the reason
+{
+	const env = makeBgEnv({ extraSettings: { notifyOnComplete: true } });
+	startChunkJob(env, { jobId: 'jnf', videoId: 'vnf', audioOnly: false });
+	await flush();
+	env.fireState(5, 'interrupted');
+	await flush();
+	assert.strictEqual(env.notificationCalls.length, 1, 'one notification');
+	assert.strictEqual(env.notificationCalls[0].options.title, 'Download failed');
+	assert(env.notificationCalls[0].options.message.includes('clip.mp4'),
+		'the file name is in the message');
+	assert(/interrupted/i.test(env.notificationCalls[0].options.message),
+		'the failure reason is in the message');
+	console.log('25) notifications  ->  complete and failed saves are announced  OK');
+}
+
+// 27) a deliberate cancel stays quiet, even with the feature on
+{
+	const env = makeBgEnv({ extraSettings: { notifyOnComplete: true } });
+	startChunkJob(env, { jobId: 'jnc', videoId: 'vnc', audioOnly: false });
+	await flush();
+	env.fireState(5, 'canceled');
+	await flush();
+	assert.strictEqual(env.notificationCalls.length, 0, 'cancel: no notification');
+}
+
+// 28) ... and the feature is OFF by default: a finished save stays silent
+{
+	const env = makeBgEnv(); // no notifyOnComplete
+	startChunkJob(env, { jobId: 'jnd', videoId: 'vnd', audioOnly: false });
+	await flush();
+	env.fireState(5, 'complete');
+	await flush();
+	assert.strictEqual(env.notificationCalls.length, 0, 'off by default: silent');
+}
+
+// 29) ... and without the optional permission: still silent (the worker
+//     checks the permission at save time, so nobody is ever prompted)
+{
+	const env = makeBgEnv({ extraSettings: { notifyOnComplete: true }, notifGranted: false });
+	startChunkJob(env, { jobId: 'jng', videoId: 'vng', audioOnly: false });
+	await flush();
+	env.fireState(5, 'complete');
+	await flush();
+	assert.strictEqual(env.notificationCalls.length, 0, 'no permission: silent');
+	console.log('27-29) notifications  ->  quiet on cancel, off, and without permission  OK');
+}
+
+// 30) the site blocklist keeps the icon off: an allowed host still lights
+//     it up (with the badge count), a subdomain of a listed host does not
+{
+	const ok = makeBgEnv({ senderUrl: 'https://example.com/', tabUrl: 'https://example.com/' });
+	await flush(); // the cached blocklist settles (async storage read)
+	ok.callMessage({ type: 'videosChanged', count: 3 }, () => { });
+	await flush();
+	const icon = ok.iconCalls.find((d) => d.path);
+	assert(icon && icon.path['16'] === 'icons/icon-on-16.png', 'allowed host: icon on');
+	const badge = ok.iconCalls.find((d) => d.text !== undefined);
+	assert(badge && badge.text === '3', 'allowed host: the badge count');
+
+	const bad = makeBgEnv({
+		senderUrl: 'https://app.bank.example.com/pay',
+		tabUrl: 'https://app.bank.example.com/',
+		extraSettings: { blockedSites: ['bank.example.com'] },
+	});
+	await flush();
+	bad.callMessage({ type: 'videosChanged', count: 5 }, () => { });
+	await flush();
+	assert.strictEqual(bad.iconCalls.length, 0, 'blocked subdomain: no icon change at all');
+	console.log('30) blocklist (background)  ->  icon on for allowed hosts, off for blocked ones  OK');
+}
+
+// 31) full capture ON with an already-complete buffer: the drive runs
+//     (starts the player), finds the buffer covers the timeline, restores
+//     the element's state, and ships the capture — no waiting involved
+{
+	const BLOB = 'blob:http://example.com/stream1';
+	const env = makeContentEnv({
+		blobSrc: BLOB,
+		host: 'stream.example.com',
+		duration: 100,
+		buffered: [0, 100], // the whole timeline is already buffered
+	});
+	// The MSE hook captured a few segments while the page was playing:
+	env.postMse({ type: 'mse-type', blobUrl: BLOB, mimeType: 'video/mp4' });
+	env.postMse({ type: 'mse-chunk', blobUrl: BLOB, data: new Uint8Array(8) });
+	env.postMse({ type: 'mse-chunk', blobUrl: BLOB, data: new Uint8Array(4) });
+	await flush();
+	const list = await env.send({ type: 'listVideos' });
+	const vid = list.videos[0].id;
+	const resp = await env.send({ type: 'downloadVideo', id: vid, filename: 'full.mp4', fullCapture: true });
+	assert(resp && resp.ok === true, 'the download succeeds');
+	assert.strictEqual(resp.source, 'media-source', 'the MSE capture is used');
+	const start = env.sent.find((m) => m.type === 'downloadStart');
+	assert(start, 'the capture is shipped to the background');
+	assert.strictEqual(start.total, 12, 'the captured bytes');
+	assert.strictEqual(start.host, 'stream.example.com', 'the host rides along (ID3 artist)');
+	assert.strictEqual(start.title, 'Video 1', 'the title rides along (ID3 title)');
+	const v = env.videoEl;
+	assert.strictEqual(v.playCalls, 1, 'the drive started the player');
+	assert.strictEqual(v.muted, false, 'mute restored after the drive');
+	assert.strictEqual(v.playbackRate, 1, 'the rate was restored');
+	assert.strictEqual(v.paused, true, 'the pause state was restored');
+	console.log('31) content full capture (complete buffer)  ->  drive runs, state restored, capture shipped  OK');
+}
+
+// 32) full capture OFF (the default): the partial capture is shipped as-is
+//     and the player is never touched
+{
+	const BLOB = 'blob:http://example.com/stream2';
+	const env = makeContentEnv({
+		blobSrc: BLOB,
+		duration: 100,
+		buffered: [0, 40], // a partial buffer: nothing is fetched on demand
+	});
+	env.postMse({ type: 'mse-type', blobUrl: BLOB, mimeType: 'video/mp4' });
+	env.postMse({ type: 'mse-chunk', blobUrl: BLOB, data: new Uint8Array(8) });
+	await flush();
+	const list = await env.send({ type: 'listVideos' });
+	const vid = list.videos[0].id;
+	const resp = await env.send({ type: 'downloadVideo', id: vid, filename: 'part.mp4' });
+	assert(resp && resp.ok === true, 'the partial capture is shipped');
+	assert.strictEqual(resp.source, 'media-source');
+	assert.strictEqual(env.videoEl.playCalls, 0, 'off: the player is never driven');
+	assert.strictEqual(env.videoEl.muted, false, 'and never muted');
+	assert.strictEqual(env.videoEl.currentTime, 0, 'and never seeked');
+	console.log('32) content full capture OFF  ->  player untouched, partial capture shipped  OK');
+}
+
+// 33) a cancel during the drive (real timers, so the drive's waits elapse)
+//     aborts the download: nothing is shipped, the element is restored
+{
+	const BLOB = 'blob:http://example.com/stream3';
+	const env = makeContentEnv({
+		blobSrc: BLOB,
+		duration: 100,
+		buffered: [0, 40], // partial: the drive has to keep seeking
+		realTimers: true,  // the drive's 600 ms waits actually elapse
+	});
+	env.postMse({ type: 'mse-type', blobUrl: BLOB, mimeType: 'video/mp4' });
+	env.postMse({ type: 'mse-chunk', blobUrl: BLOB, data: new Uint8Array(8) });
+	await flush();
+	const list = await env.send({ type: 'listVideos' });
+	const vid = list.videos[0].id;
+
+	const pending = env.send({ type: 'downloadVideo', id: vid, filename: 'c.mp4', fullCapture: true });
+	// The drive is inside one of its waits now — the user cancels from
+	// the popup (the popup messages the content script for exactly this).
+	await new Promise((r) => setTimeout(r, 700));
+	env.send({ type: 'cancelDownload', videoId: vid });
+	const resp = await pending;
+	assert(resp && resp.ok === false, 'reported as a failure');
+	assert(/cancel/i.test((resp && resp.error) || ''), 'the canceled error is preserved');
+	assert.strictEqual(env.sent.some((m) => m.type === 'downloadStart'), false, 'nothing was shipped');
+	assert.strictEqual(env.videoEl.playCalls, 1, 'the drive had started the player');
+	assert.strictEqual(env.videoEl.muted, false, 'mute restored even on a canceled drive');
+	assert.strictEqual(env.videoEl.playbackRate, 1, 'the rate was restored');
+	assert.strictEqual(env.videoEl.paused, true, 'the pause state was restored');
+	console.log('33) cancel during the drive  ->  download aborted, player restored  OK');
+}
+
+// 34) the content script's side of the blocklist: on a blocked host it
+//     shuts itself down (capture listener removed, empty list, downloads
+//     refused); on an unlisted host it stays fully on
+{
+	const bad = makeContentEnv({
+		settings: { blockedSites: ['example.com'] },
+		host: 'app.example.com', // a subdomain of the listed host
+		blobSrc: 'blob:http://app.example.com/x',
+	});
+	await flush(); // loadSiteBlock() settles (async storage read)
+	assert.strictEqual(bad.mseListenerCount(), 0, 'the MSE capture listener is removed');
+	const list = await bad.send({ type: 'listVideos' });
+	assert(list && list.ok === true, 'the list answers (not an error)');
+	assert.strictEqual(list.videos.length, 0, 'no videos on a blocked site');
+	const resp = await bad.send({ type: 'downloadVideo', id: 'v1', filename: 'x.mp4' });
+	assert(resp && resp.ok === false, 'downloads are refused');
+	assert(/disabled on this site/i.test((resp && resp.error) || ''), 'a clear reason');
+
+	const ok = makeContentEnv({
+		settings: { blockedSites: ['example.com'] },
+		host: 'other-site.org', // not on the list
+	});
+	await flush();
+	const listOk = await ok.send({ type: 'listVideos' });
+	assert.strictEqual(listOk.videos.length, 1, 'the player is still listed elsewhere');
+	assert.strictEqual(ok.mseListenerCount(), 1, 'capture stays armed');
+	console.log('34) blocklist (content)  ->  shuts down on the blocked host, stays on elsewhere  OK');
+}
+
+// 35) options: the new settings load into the controls and are saved
+//     through the same validation (the blocklist is parsed to plain
+//     hostnames, duplicates dropped, junk rejected)
+{
+	const env = makeOptionsEnv({ settings: {
+		fullCapture: true, notifyOnComplete: true,
+		blockedSites: ['bank.example.com', 'intranet.corp.net'],
+	} });
+	await flush();
+	assert.strictEqual(env.els['#fullCapture'].checked, true, 'fullCapture loaded');
+	assert.strictEqual(env.els['#notifyOnComplete'].checked, true, 'notifications loaded');
+	assert.strictEqual(env.els['#blockedSites'].value, 'bank.example.com\nintranet.corp.net',
+		'the blocklist is shown, one host per line');
+
+	// A pasted URL (scheme + path), a duplicate, a port, and junk:
+	env.els['#fullCapture'].checked = false;
+	env.els['#blockedSites'].value =
+		'HTTPS://Bank.Example.com/pay?x=1\nbank.example.com\napp.intranet:8443\nnot a host\n\n';
+	env.els['#fullCapture'].listeners.change();
+	await new Promise((r) => setTimeout(r, 450)); // the debounce
+	assert.strictEqual(env.sets.length, 1, 'debounced into one save');
+	const s = env.sets[0].settings;
+	assert.strictEqual(s.fullCapture, false, 'the unchecked toggle is persisted');
+	// Spread: the array is born in the vm sandbox, so compare a fresh copy.
+	assert.deepStrictEqual([...s.blockedSites], ['bank.example.com', 'app.intranet'],
+		'scheme/path/port stripped, duplicates dropped, junk rejected');
+	assert.strictEqual(env.els['#blockedSites'].value, 'bank.example.com\napp.intranet',
+		'the parsed list is reflected in the textarea');
+	console.log('35) options new settings  ->  loaded, saved, blocklist parsed  OK');
+}
+
+// 36) options: turning the notifications toggle on asks for the optional
+//     permission (and only then)
+{
+	const env = makeOptionsEnv();
+	await flush();
+	env.els['#notifyOnComplete'].checked = true;
+	env.els['#notifyOnComplete'].listeners.change();
+	await new Promise((r) => setTimeout(r, 450)); // the debounce
+	assert.strictEqual(env.sets.length, 1, 'the toggle is saved');
+	assert.strictEqual(env.sets[0].settings.notifyOnComplete, true);
+	assert.strictEqual(env.permissionRequests.length, 1, 'the optional permission is requested');
+	// Spread: the argument is born in the vm sandbox (different Array prototype).
+	assert.deepStrictEqual(Object.keys(env.permissionRequests[0]), ['permissions']);
+	assert.deepStrictEqual([...env.permissionRequests[0].permissions], ['notifications']);
+
+	env.els['#notifyOnComplete'].checked = false;
+	env.els['#notifyOnComplete'].listeners.change();
+	await new Promise((r) => setTimeout(r, 450));
+	assert.strictEqual(env.sets.length, 2, 'disabling it also saves');
+	assert.strictEqual(env.sets[1].settings.notifyOnComplete, false);
+	assert.strictEqual(env.permissionRequests.length, 1, 'no request when turning it off');
+	console.log('36) options notifications  ->  the optional permission is requested on enable  OK');
+}
+
+// 37) options: reset restores the new settings to their safe defaults
+//     (everything off / empty)
+{
+	const env = makeOptionsEnv({ settings: {
+		fullCapture: true, notifyOnComplete: true, blockedSites: ['a.example.com'],
+	} });
+	await flush();
+	env.els['#resetSettings'].listeners.click(); // the confirm stub says yes
+	await flush();
+	assert.strictEqual(env.sets.length, 1, 'one save');
+	const s = env.sets[0].settings;
+	assert.strictEqual(s.fullCapture, false, 'full capture off again');
+	assert.strictEqual(s.notifyOnComplete, false, 'notifications off again');
+	assert.strictEqual(s.blockedSites.length, 0, 'the blocklist is empty again');
+	console.log('37) options reset  ->  the new settings return to their safe defaults  OK');
 }
 
 console.log('\nall settings tests passed');

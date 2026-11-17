@@ -50,6 +50,15 @@ const DEFAULT_SETTINGS = {
 	// popup (hideDuplicates), not here — kept for the canonical shape.
 	hideHidden: false,
 	hideDuplicates: false,
+	// Full capture: the content script drives the player before shipping
+	// the MSE capture (applied there, not here).
+	fullCapture: false,
+	// Completion notifications: the worker applies them at save time
+	// (optional notifications permission).
+	notifyOnComplete: false,
+	// Blocked sites: the content script / popup / icon logic all read
+	// this; the worker uses it to keep the icon off and ignore counts.
+	blockedSites: [],
 };
 
 async function getSettings() {
@@ -132,6 +141,97 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 	if (activeTransfers === 0) chrome.alarms.clear(KEEPALIVE_ALARM);
 });
 
+/* ---------------- site blocklist (settings) ----------------
+   On a blocked site the extension is off: the content script shuts
+   itself down, the popup shows a notice, and here the icon stays off
+   and the frame counts are ignored. A host entry also covers its
+   subdomains (example.com blocks app.example.com). The list is cached;
+   a change from the options page re-applies the icon state of every
+   open tab, so a newly blocked site goes dark without a reload. */
+
+let blockedHosts = [];
+
+function hostOf(url) {
+	try { return new URL(url).hostname.toLowerCase(); } catch { return ''; }
+}
+
+function isBlockedHost(url) {
+	const h = hostOf(url);
+	if (!h || !blockedHosts.length) return false;
+	return blockedHosts.some((b) => h === b || h.endsWith('.' + b));
+}
+
+async function refreshBlockedHosts() {
+	try {
+		const s = await getSettings();
+		blockedHosts = (Array.isArray(s.blockedSites) ? s.blockedSites : [])
+			.map((h) => String(h).toLowerCase())
+			.filter((h) => /^[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$/.test(h));
+	} catch {
+		blockedHosts = [];
+	}
+}
+
+refreshBlockedHosts();
+
+if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
+	chrome.storage.onChanged.addListener((changes, area) => {
+		if (area !== 'local' || !changes.settings) return;
+		refreshBlockedHosts().then(async () => {
+			// The list may have changed under open tabs: a newly blocked
+			// one must lose its icon immediately.
+			try {
+				const tabs = await chrome.tabs.query({});
+				for (const tab of tabs) {
+					if (!tab || tab.id == null || !isBlockedHost(tab.url)) continue;
+					frameCounts.delete(tab.id);
+					try {
+						const fresh = await chrome.tabs.get(tab.id);
+						await applyState(fresh, false, 0);
+					} catch { /* tab may have closed meanwhile */ }
+				}
+			} catch { /* tabs API unavailable */ }
+		}).catch(() => { });
+	});
+}
+
+/* ---------------- completion notifications (optional) ----------------
+   The popup may be closed when a download settles; a system notification
+   makes sure the outcome — especially a failure — is not missed. A
+   canceled download (a deliberate user stop) stays quiet. Two hooks: the
+   browser-driven direct download (its end state is known here) and
+   saveBlob() (the end state of every other path). Gated on the
+   notifyOnComplete setting AND the optional notifications permission
+   (checked at call time, so nobody who never enables the feature is
+   ever prompted). */
+
+function isCancelMessage(e) {
+	return /cancel/i.test(String((e && e.message) || e || ''));
+}
+
+async function notifyDownload(filename, ok, error) {
+	try {
+		const s = await getSettings();
+		if (!s.notifyOnComplete) return;
+		if (typeof chrome === 'undefined' || !chrome.notifications
+			|| typeof chrome.notifications.create !== 'function') return;
+		if (chrome.permissions && typeof chrome.permissions.contains === 'function') {
+			const granted = await chrome.permissions.contains({ permissions: ['notifications'] });
+			if (!granted) return; // not enabled yet: stay silent
+		}
+		if (!ok && isCancelMessage(error)) return;
+		const name = String(filename || 'video').split(/[\\/]/).pop() || 'video';
+		const id = `dl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+		chrome.notifications.create(id, {
+			type: 'basic',
+			iconUrl: 'icons/icon-on-128.png',
+			title: ok ? 'Download complete' : 'Download failed',
+			message: ok ? name : `${name}: ${String(error || 'unknown error')}`,
+			priority: 1,
+		}).catch(() => { });
+	} catch { /* notifications are best-effort: never break the save */ }
+}
+
 /* ---------------- tab icon / badge ---------------- */
 
 async function applyState(tab, hasVideos, count) {
@@ -179,6 +279,14 @@ chrome.tabs.onRemoved.addListener((tabId) => frameCounts.delete(tabId));
 chrome.webNavigation.onCommitted.addListener((details) => {
 	if (typeof details.tabId !== 'number' || typeof details.frameId !== 'number') return;
 	const m = frameCounts.get(details.tabId);
+	// A frame that lands on a blocked site contributes nothing (the
+	// extension is off there) — drop it from the badge counts.
+	if (isBlockedHost(details.url) && m && m.has(details.frameId)) {
+		m.delete(details.frameId);
+		if (m.size === 0) frameCounts.delete(details.tabId);
+		refreshTabState(details.tabId);
+		return;
+	}
 	if (!m || !m.has(details.frameId)) return;
 	m.delete(details.frameId);
 	if (m.size === 0) frameCounts.delete(details.tabId);
@@ -214,7 +322,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 	if (!msg || typeof msg.type !== 'string') return;
 
 	if (msg.type === 'videosChanged' && sender.tab) {
-		recordFrameCount(sender.tab.id, sender.frameId || 0, msg.count);
+		// Blocked sites: the extension is off there (the content script
+		// should not be sending at all) — ignore the count so the icon
+		// never lights up.
+		if (!isBlockedHost(sender.tab.url)) {
+			recordFrameCount(sender.tab.id, sender.frameId || 0, msg.count);
+		}
 		return;
 	}
 
@@ -327,13 +440,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 							throw new Error((item && item.error) || 'The download was interrupted (the server may have blocked it)');
 						}
 						if (state === 'canceled') throw new Error('Download was canceled.');
-						if (state === 'complete') await enforceName(id);
+						if (state === 'complete') {
+							await enforceName(id);
+							notifyDownload(wanted, true); // a "timeout" is still running: no notice yet
+						}
 						sendResponse({ ok: true, id });
 					} finally {
 						if (onProgress) chrome.downloads.onProgress.removeListener(onProgress);
 					}
 				})
-				.catch((e) => sendResponse({ ok: false, error: errMsg(e) }))
+				.catch((e) => {
+					notifyDownload(wanted, false, errMsg(e));
+					sendResponse({ ok: false, error: errMsg(e) });
+				})
 				.finally(() => {
 					endTransfer();
 					// The transfer is over (completed, failed, or canceled):
@@ -385,6 +504,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 			frameId: senderFrameId(sender),
 			lastProgressPush: 0,
 			audioOnly: !!msg.audioOnly, // "save as audio only": decode on finish
+			title: msg.title || null,  // ID3 title (TIT2) for MP3 saves
+			host: msg.host || null,    // ID3 artist (TPE1): the page's host
 		});
 		if (msg.videoId != null) jobByVideo.set(msg.videoId, msg.jobId);
 		beginTransfer();
@@ -426,8 +547,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 					sendResponse({ ok: false, error: 'No permission to fetch the video from the extension.' });
 					return;
 				}
+				// ID3 tags for an audio-only MP3 save: the content script
+				// knows the video's title and the page's host.
+				const tags = { title: msg.title || null, artist: msg.host || null };
 				sendResponse(await backgroundFetchDownload(
-					String(msg.url || ''), String(msg.filename || 'video'), report, audioOnly, videoId, cancelFlag));
+					String(msg.url || ''), String(msg.filename || 'video'), report, audioOnly, videoId, cancelFlag, tags));
 			} catch (e) {
 				sendResponse({ ok: false, error: errMsg(e) });
 			} finally {
@@ -778,7 +902,7 @@ function spliceMp4Head(head, moov) {
     drives the popup's progress bar on this path. With `audioOnly`, the
     audio track is decoded and a .wav is saved instead (see
     saveMediaBlob). */
-async function backgroundFetchDownload(url, filename, report, audioOnly, videoId, cancelFlag) {
+async function backgroundFetchDownload(url, filename, report, audioOnly, videoId, cancelFlag, tags) {
 	const signal = (cancelFlag && cancelFlag.signal) || undefined;
 	let res;
 	try {
@@ -802,7 +926,7 @@ async function backgroundFetchDownload(url, filename, report, audioOnly, videoId
 		const blob = await res.blob();
 		if (cancelFlag && cancelFlag.cancelled) throw new Error('Download was canceled.');
 		if (!blob.size) throw new Error('The video returned an empty body.');
-		return saveMediaBlob(blob, filename, audioOnly, videoId);
+		return saveMediaBlob(blob, filename, audioOnly, videoId, tags);
 	}
 
 	const total = Number(res.headers.get('content-length')) || 0;
@@ -835,7 +959,7 @@ async function backgroundFetchDownload(url, filename, report, audioOnly, videoId
 	const mime = (res.headers.get('content-type') || '').split(';')[0].trim() || 'application/octet-stream';
 	const blob = new Blob(parts, { type: mime });
 	if (!blob.size) throw new Error('The video returned an empty body.');
-	return saveMediaBlob(blob, filename, audioOnly, videoId);
+	return saveMediaBlob(blob, filename, audioOnly, videoId, tags);
 }
 
 /** Save a blob through chrome.downloads under the given filename and wait
@@ -859,11 +983,13 @@ async function saveBlob(blob, filename, videoId) {
 		const state = await waitDownloadState(id);
 		if (state === 'interrupted') {
 			const item = (await chrome.downloads.search({ id }).catch(() => [])).find((d) => d.id === id);
-			throw new Error((item && item.error) || 'Download was interrupted (the server may have blocked it)');
+			throw new Error((item && item.error) || 'The download was interrupted (the server may have blocked it)');
 		}
 		if (state === 'canceled') throw new Error('Download was canceled.');
+		notifyDownload(filename, true);
 		return { ok: true, state };
 	} catch (e) {
+		notifyDownload(filename, false, errMsg(e));
 		return { ok: false, error: errMsg(e) };
 	} finally {
 		if (videoId != null) browserDlByVideo.delete(videoId);
@@ -1010,18 +1136,87 @@ function encodeMp3(audio, bitrateKbps) {
 	return new Blob([out], { type: 'audio/mpeg' });
 }
 
+/* ---------------- ID3 tags (MP3 only) ----------------
+   The vendored lame build is encoder-only, so the tag is a small
+   ID3v2.3 writer of our own: a tag header plus TIT2 (title) and
+   TPE1 (artist) text frames, UTF-8 text (encoding byte 3). The title
+   is the video's name and the artist the host of the page it came
+   from — both ride along in the download messages from the content
+   script. WAV has no standard title metadata, so tags are MP3-only. */
+
+/** UTF-8 encode without TextEncoder (the service worker has one, the
+    test sandbox does not). */
+function utf8Bytes(str) {
+	const out = [];
+	for (const ch of String(str)) {
+		const cp = ch.codePointAt(0);
+		if (cp < 0x80) out.push(cp);
+		else if (cp < 0x800) out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+		else if (cp < 0x10000) out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+		else out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+	}
+	return new Uint8Array(out);
+}
+
+/** Build the tag, or null when there is nothing to write. */
+function buildId3v2(title, artist) {
+	const clean = (s) => String(s || '').trim().slice(0, 120);
+	const t = clean(title);
+	const a = clean(artist);
+	if (!t && !a) return null;
+
+	const frame = (fourcc, value) => {
+		const body = utf8Bytes(value);
+		const out = new Uint8Array(10 + 1 + body.length);
+		for (let i = 0; i < 4; i++) out[i] = fourcc.charCodeAt(i);
+		const dv = new DataView(out.buffer);
+		dv.setUint32(4, body.length + 1, false); // frame size (incl. the encoding byte)
+		// bytes 8..9: frame flags — zero (v2.3)
+		out[10] = 3; // text encoding: UTF-8
+		out.set(body, 11);
+		return out;
+	};
+
+	const frames = [frame('TIT2', t), frame('TPE1', a)].filter(Boolean);
+	const size = frames.reduce((n, f) => n + f.length, 0);
+	const tag = new Uint8Array(10 + size);
+	tag[0] = 0x49; tag[1] = 0x44; tag[2] = 0x33; // 'ID3'
+	tag[3] = 3; tag[4] = 0;                       // version 2.3
+	tag[5] = 0;                                   // flags
+	// tag size as a syncsafe integer (7 bits per byte)
+	tag[6] = (size >>> 21) & 0x7f;
+	tag[7] = (size >>> 14) & 0x7f;
+	tag[8] = (size >>> 7) & 0x7f;
+	tag[9] = size & 0x7f;
+	let off = 10;
+	for (const f of frames) { tag.set(f, off); off += f.length; }
+	return tag;
+}
+
+/** Prepend the ID3 tag to an encoded MP3 (no-op without tags). */
+async function withId3Tags(mp3Blob, tags) {
+	const tag = buildId3v2(tags && tags.title, tags && tags.artist);
+	if (!tag) return mp3Blob;
+	const raw = new Uint8Array(await mp3Blob.arrayBuffer());
+	const out = new Uint8Array(tag.length + raw.length);
+	out.set(tag, 0);
+	out.set(raw, tag.length);
+	return new Blob([out], { type: 'audio/mpeg' });
+}
+
 /** Save a media blob. With `audioOnly` the audio track is decoded first
     and encoded to the configured format (WAV by default, MP3 when the
-    settings page says so) — the filename's extension follows. The
+    settings page says so) — the filename's extension follows, and MP3
+    gets ID3 tags (title / page host) when they were provided. The
     configured subfolder is applied by saveBlob either way, and
     `videoId` lets a cancel request stop the in-flight save. */
-async function saveMediaBlob(blob, filename, audioOnly, videoId) {
+async function saveMediaBlob(blob, filename, audioOnly, videoId, tags) {
 	if (!audioOnly) return saveBlob(blob, filename, videoId);
 	const s = await getSettings();
 	const audio = await decodeAudioTrack(blob);
 	if (s.audioFormat === 'mp3') {
 		const bitrate = Number(s.mp3Bitrate) || 192;
-		const mp3 = encodeMp3(audio, bitrate);
+		const mp3 = await withId3Tags(encodeMp3(audio, bitrate), tags);
 		return saveBlob(mp3, ensureAudioName(filename, 'mp3'), videoId);
 	}
 	return saveBlob(encodeWav(audio), ensureWavName(filename), videoId);
@@ -1030,7 +1225,8 @@ async function saveMediaBlob(blob, filename, audioOnly, videoId) {
 async function finishJob(job) {
 	const blob = new Blob(job.parts, { type: job.mime });
 	job.parts.length = 0; // the blob owns the bytes now
-	return saveMediaBlob(blob, job.filename, job.audioOnly, job.videoId);
+	return saveMediaBlob(blob, job.filename, job.audioOnly, job.videoId,
+		{ title: job.title, artist: job.host });
 }
 
 function waitDownloadState(id, timeoutMs = 5 * 60 * 1000) {

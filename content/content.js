@@ -6,10 +6,22 @@
 	const CHUNK_SIZE = 1024 * 1024;              // 1 MiB per posted chunk
 	const MAX_CAPTURED_BYTES = 1536 * 1024 ** 2; // 1.5 GiB soft cap per MSE video
 
+	/* The host of this frame: the "artist" for ID3 tags (MP3 saves) and
+	   the subject of the site-blocklist check. Guarded: some test
+	   sandboxes have no location at all. */
+	let pageHost = '';
+	try {
+		pageHost = (typeof location !== 'undefined' && location && location.hostname)
+			? String(location.hostname).toLowerCase()
+			: '';
+	} catch { pageHost = ''; }
+
 	/* ---------- MediaSource capture (filled by the MAIN-world hook) ---------- */
 	const mseStore = new Map(); // blobUrl -> { mimeType, chunks, bytes, truncated }
 
-	window.addEventListener('message', (event) => {
+	// Named (not inline) so the site-blocklist shutdown can remove it:
+	// on a blocked page captured segments must not reach the background.
+	const onMseMessage = (event) => {
 		if (event.source !== window) return;
 		const d = event.data;
 		if (!d || typeof d !== 'object' || d.__pv !== HOOK_TAG || !d.blobUrl) return;
@@ -27,7 +39,9 @@
 		if (rec.bytes + d.data.byteLength > MAX_CAPTURED_BYTES) { rec.truncated = true; return; }
 		rec.chunks.push(d.data);
 		rec.bytes += d.data.byteLength;
-	});
+	};
+
+	window.addEventListener('message', onMseMessage);
 
 	/* ---------- video state (kept fresh here, rendered by the popup) ----------
 	   The list is built at page load and whenever the video set changes, so
@@ -498,9 +512,19 @@
 			try {
 				chrome.storage.onChanged.addListener((changes, area) => {
 					if (area !== 'local' || !changes.settings) return;
-					setListPrefs(changes.settings.newValue);
-					refreshVideoState();
-					notifyChange();
+					const nv = changes.settings.newValue || {};
+					setListPrefs(nv);
+					// A blocklist change can turn this page on or off.
+					if (typeof nv.blockedSites !== 'undefined') {
+						setSiteBlocked(hostInBlocklist(nv.blockedSites));
+					}
+					// Refresh the list + badge unless the page is off —
+					// setSiteBlocked(false) already re-armed it, and
+					// notifyChange() debounces the double call.
+					if (!siteBlocked) {
+						refreshVideoState();
+						notifyChange();
+					}
 				});
 			} catch { }
 		}
@@ -524,6 +548,7 @@
 		if (notifyTimer) return;
 		notifyTimer = setTimeout(() => {
 			notifyTimer = 0;
+			if (siteBlocked) return; // off on this site: no badge
 			refreshVideoState(); // keep the in-memory list in step with the DOM
 			chrome.runtime.sendMessage({ type: 'videosChanged', count: countVisibleVideos() }).catch(() => { });
 		}, 250);
@@ -553,6 +578,67 @@
 		attributeFilter: ['src'],
 	});
 
+	/* ---------- site blocklist (from the settings page) ----------
+	   On a blocked site the extension is off: no list, no badge, no
+	   downloads. The check needs the settings (an async storage read), so
+	   the script starts up normally and shuts itself down as soon as the
+	   answer arrives — on a blocked site that is a few milliseconds, and
+	   the shutdown removes everything that could observe or leave the
+	   page (the MSE capture listener, the mutation observer, the state).
+	   The popup shows the same state from its own settings read, and the
+	   background keeps the icon off for blocked tabs. */
+	let siteBlocked = false;
+
+	function hostInBlocklist(hosts) {
+		if (!pageHost) return false;
+		return (hosts || []).some((b) => {
+			b = String(b).toLowerCase();
+			if (!b) return false;
+			return pageHost === b || pageHost.endsWith('.' + b);
+		});
+	}
+
+	function setSiteBlocked(blocked) {
+		if (siteBlocked === blocked) return;
+		siteBlocked = blocked;
+		if (blocked) {
+			// Shed everything that could observe the page or feed data
+			// to the extension, and clear what we have already collected.
+			try { observer.disconnect(); } catch { }
+			try { window.removeEventListener('message', onMseMessage); } catch { }
+			for (const entry of videoState.values()) cancelThumbWait(entry);
+			videoState.clear();
+			// Clear the badge in case the startup notification got there
+			// before this answer did.
+			try { chrome.runtime.sendMessage({ type: 'videosChanged', count: 0 }).catch(() => { }); } catch { }
+		} else {
+			// Re-arm (the site was unblocked while this page was open).
+			try {
+				window.addEventListener('message', onMseMessage);
+				observer.observe(document.documentElement, {
+					childList: true,
+					subtree: true,
+					attributes: true,
+					attributeFilter: ['src'],
+				});
+			} catch { }
+			refreshVideoState();
+			notifyChange();
+		}
+	}
+
+	async function loadSiteBlock() {
+		let hosts = null;
+		try {
+			if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local
+				&& typeof chrome.storage.local.get === 'function') {
+				const { settings } = await chrome.storage.local.get('settings');
+				hosts = (settings && Array.isArray(settings.blockedSites)) ? settings.blockedSites : null;
+			}
+		} catch { hosts = null; }
+		if (hosts) setSiteBlocked(hostInBlocklist(hosts));
+	}
+
 	/* ---------- downloading ---------- */
 
 	/** True when a failed transfer was CANCELED by the user. Unlike an
@@ -561,6 +647,93 @@
 	    video. All cancel paths (stream result, chrome.downloads.cancel,
 	    the background fetch flag) surface with this message. */
 	const isCanceledError = (e) => /cancel/i.test(String((e && e.message) || e || ''));
+
+	/* ---------- full capture (opt-in, MSE streams) ----------
+	   The MSE capture holds only the segments the player has buffered;
+	   for a stream the user has not watched to the end, the rest is
+	   missing. The fix is to make the player fetch it: mute the element
+	   (autoplay policy), run it at high rate, and hop the playhead past
+	   the buffered edge in steps — each hop forces the player to request
+	   (and append) the next segments. Stop when the buffer covers the
+	   whole timeline, the player stops making progress, or the timeout
+	   elapses; the element's state (mute / rate / pause) is restored. */
+
+	const FULL_CAPTURE_TIMEOUT_MS = 60 * 1000; // give up driving after a minute
+	const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+	function bufferedEnd(video) {
+		try {
+			const b = video.buffered;
+			if (!b || !b.length) return null;
+			const end = b.end(b.length - 1);
+			return Number.isFinite(end) ? end : null;
+		} catch { return null; }
+	}
+
+	function bufferedCovers(video, duration) {
+		try {
+			const b = video.buffered;
+			if (!b || !b.length) return false;
+			if (b.start(0) > 1) return false; // a gap at the start: not the whole file
+			return b.end(b.length - 1) >= duration - 1;
+		} catch { return false; }
+	}
+
+	/** Drive `entry`'s player through the remaining timeline. Resolves
+	    true when the buffer covers the whole duration. `isCanceled()` is
+	    polled each step (a cancel during the drive aborts the download).
+	    Live streams (no finite duration) get a single nudge to the live
+	    edge — there is no "rest" to capture. */
+	async function driveFullCapture(entry, isCanceled) {
+		const video = entry.el;
+		if (!video) return false;
+		const duration = Number.isFinite(video.duration) ? video.duration : null;
+		if (!duration || duration <= 0) return false; // no timeline to drive against
+
+		let wasPaused = true, origMuted = false, origRate = 1;
+		try { wasPaused = video.paused; } catch { }
+		try { origMuted = video.muted; } catch { }
+		try { origRate = video.playbackRate; } catch { }
+		video.muted = true; // muted autoplay is allowed without a gesture
+		try {
+			const maxRate = (Number.isFinite(video.maxPlaybackRate) && video.maxPlaybackRate > 1)
+				? video.maxPlaybackRate : 16;
+			video.playbackRate = Math.min(16, maxRate);
+			const p = video.play();
+			if (p && p.catch) p.catch(() => { });
+		} catch { /* a player without play(): the seeks still fetch segments */ }
+
+		const deadline = Date.now() + FULL_CAPTURE_TIMEOUT_MS;
+		let stalled = 0;
+		let lastEnd = -1;
+		try {
+			while (Date.now() < deadline) {
+				if (isCanceled && isCanceled()) throw new Error('Download was canceled.');
+				if (bufferedCovers(video, duration)) break;
+				const end = bufferedEnd(video);
+				const from = end == null ? 0 : Math.min(end, duration - 0.5);
+				// Hop ahead: to show that point the player must fetch the
+				// segments in between and append them to the MediaSource.
+				const hop = Math.max(1, (duration - from) * 0.05);
+				try { video.currentTime = Math.min(duration - 0.5, from + hop); } catch { }
+				await sleep(600);
+				const now = bufferedEnd(video);
+				if (now == null || now - lastEnd < 0.5) {
+					if (++stalled > 12) break; // the player is not fetching: stop driving
+				} else {
+					stalled = 0;
+				}
+				lastEnd = now == null ? lastEnd : now;
+			}
+		} finally {
+			try {
+				video.playbackRate = origRate;
+				video.muted = origMuted;
+				if (wasPaused) video.pause();
+			} catch { }
+		}
+		return bufferedCovers(video, duration);
+	}
 
 	const newJobId = () =>
 		(typeof crypto !== 'undefined' && crypto.randomUUID)
@@ -613,14 +786,21 @@
 		return btoa(bin);
 	}
 
-	function streamDownload(chunks, total, mime, filename, videoId, audioOnly) {
+	function streamDownload(chunks, total, mime, filename, videoId, audioOnly, entry) {
 		const jobId = newJobId();
 		return chrome.runtime
 			// videoId lets the background attribute the transfer's progress
 			// to the right row in the popup. audioOnly ("save as audio
 			// only"): the background decodes the audio track and saves a
-			// .wav when the stream is complete.
-			.sendMessage({ type: 'downloadStart', jobId, total, mime, filename, videoId, audioOnly: !!audioOnly })
+			// .wav when the stream is complete. title / host feed the ID3
+			// tags of an MP3 save (title = the video's name, host = this
+			// frame's host).
+			.sendMessage({
+				type: 'downloadStart', jobId, total, mime, filename, videoId,
+				audioOnly: !!audioOnly,
+				title: entry ? entry.title : null,
+				host: pageHost,
+			})
 			.then(() => new Promise((resolve, reject) => {
 				const port = chrome.runtime.connect({ name: 'videoStream', jobId });
 				let settled = false;
@@ -662,7 +842,7 @@
 	    there) and as a fallback for direct http(s) URLs (best Referer
 	    fidelity). `report` (optional) is called with (received, total) as
 	    the body is read, so the popup's progress bar tracks the fetch. */
-	async function fetchAndShip(url, filename, videoId, report, audioOnly) {
+	async function fetchAndShip(url, filename, videoId, report, audioOnly, entry) {
 		const blob = await fetchVideo(url, report);
 		const mime = blob.type || 'application/octet-stream';
 		const buffer = await blob.arrayBuffer();
@@ -670,7 +850,7 @@
 		for (let i = 0; i < buffer.byteLength; i += CHUNK_SIZE) {
 			chunks.push(new Uint8Array(buffer, i, Math.min(CHUNK_SIZE, buffer.byteLength - i)));
 		}
-		await streamDownload(chunks, buffer.byteLength, mime, filename, videoId, audioOnly);
+		await streamDownload(chunks, buffer.byteLength, mime, filename, videoId, audioOnly, entry);
 	}
 
 	/** Progress callback for the in-page fetch path: the content script
@@ -718,6 +898,8 @@
 		if (entry.status.state === 'downloading') {
 			throw new Error('A download for this video is already running.');
 		}
+		// Fresh start: a cancel from a previous attempt does not count.
+		entry.cancelRequested = false;
 
 		entry.status = {
 			state: 'downloading',
@@ -754,9 +936,23 @@
 		//    from the captured stream and saves a .wav instead.
 		const rec = src.startsWith('blob:') ? mseStore.get(src) : undefined;
 		if (rec && rec.chunks.length) {
-			const mime = (rec.mimeType || 'video/mp4').split(';')[0].trim();
-			await streamDownload(rec.chunks, rec.bytes, mime, filename, entry.id, audioOnly);
-			return { ok: true, source: 'media-source', truncated: rec.truncated };
+			// Full capture (opt-in per video / settings): drive the player
+			// through the remaining timeline first, so the MediaSource ends
+			// up with the whole stream, not just what was buffered. A cancel
+			// during the drive aborts the download; a player that resists
+			// just means we ship what we already have.
+			if (opts && opts.fullCapture) {
+				try {
+					await driveFullCapture(entry, () => entry.cancelRequested);
+				} catch (e) {
+					if (isCanceledError(e)) throw e;
+					console.warn('[video-dl content] full capture drive failed, using the partial capture:', (e && e.message) || e);
+				}
+			}
+			const fresh = mseStore.get(src) || rec; // the drive may have appended more
+			const mime = (fresh.mimeType || 'video/mp4').split(';')[0].trim();
+			await streamDownload(fresh.chunks, fresh.bytes, mime, filename, entry.id, audioOnly, entry);
+			return { ok: true, source: 'media-source', truncated: fresh.truncated };
 		}
 
 		// 2) Direct http(s) file: let the browser download the URL itself —
@@ -773,13 +969,14 @@
 			// bytes here and let the background decode the audio track.
 			if (audioOnly) {
 				try {
-					await fetchAndShip(src, filename, entry.id, report, audioOnly);
+					await fetchAndShip(src, filename, entry.id, report, audioOnly, entry);
 					return { ok: true, source: 'fetch' };
 				} catch (e) {
 					if (isCanceledError(e)) throw e; // canceled: no fallbacks
 					// Cross-origin fetch blocked (CORS) -> the background
 					// fetches the URL in the extension context and converts
-					// the audio track there.
+					// the audio track there. title / host ride along for the
+					// ID3 tags of an MP3 save.
 					try {
 						const resp = await chrome.runtime.sendMessage({
 							type: 'downloadViaBackground',
@@ -787,6 +984,8 @@
 							filename,
 							videoId: entry.id,
 							audioOnly,
+							title: entry.title,
+							host: pageHost,
 						});
 						if (resp && resp.ok) return { ok: true, source: 'background' };
 						throw new Error((resp && resp.error) || 'Background audio extraction failed');
@@ -814,19 +1013,22 @@
 			//    fidelity, keeps cookies) and ship the bytes to the
 			//    background in chunks.
 			try {
-				await fetchAndShip(src, filename, entry.id, report);
+				await fetchAndShip(src, filename, entry.id, report, null, entry);
 				return { ok: true, source: 'fetch' };
 			} catch (e) {
 				if (isCanceledError(e)) throw e; // canceled: no fallbacks
 				// 4) Cross-origin fetch blocked (CORS) -> let the background
 				//    fetch the URL in the extension context. Saving via an
-				//    object URL there guarantees our filename.
+				//    object URL there guarantees our filename. title / host
+				//    ride along for the ID3 tags of an MP3 save.
 				try {
 					const resp = await chrome.runtime.sendMessage({
 						type: 'downloadViaBackground',
 						url: src,
 						filename,
 						videoId: entry.id,
+						title: entry.title,
+						host: pageHost,
 					});
 					if (resp && resp.ok) return { ok: true, source: 'background' };
 					throw new Error((resp && resp.error) || 'Background download failed');
@@ -839,7 +1041,7 @@
 		// 5) blob: (non-MSE) and data: URLs are only readable from the page
 		//    context; ship their bytes to the background in chunks.
 		if (src.startsWith('blob:') || src.startsWith('data:')) {
-			await fetchAndShip(src, filename, entry.id, report);
+			await fetchAndShip(src, filename, entry.id, report, null, entry);
 			return { ok: true, source: src.startsWith('blob:') ? 'blob' : 'fetch' };
 		}
 
@@ -851,7 +1053,23 @@
 	chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 		if (!msg || typeof msg.type !== 'string') return;
 
+		// The popup also tells the content script (it may still be driving
+		// a full capture — the background cannot stop that, only the
+		// driver can).
+		if (msg.type === 'cancelDownload') {
+			const entry = msg.videoId != null ? videoState.get(msg.videoId) : null;
+			if (entry) entry.cancelRequested = true;
+			sendResponse({ ok: true });
+			return;
+		}
+
 		if (msg.type === 'listVideos') {
+			// Blocked site: the extension is off — an empty list, not an
+			// error (the popup shows its own notice from the settings).
+			if (siteBlocked) {
+				sendResponse({ ok: true, videos: [], hiddenCount: 0 });
+				return;
+			}
 			// The list is kept fresh in the state (page load + mutations), so
 			// this is a cheap refresh + snapshot — no thumbnail waits, no
 			// network. The popup only has to render. hiddenCount tells it
@@ -865,6 +1083,10 @@
 
 
 		if (msg.type === 'downloadVideo') {
+			if (siteBlocked) {
+				sendResponse({ ok: false, error: 'The extension is disabled on this site.' });
+				return;
+			}
 			downloadVideo(msg.id, msg)
 				.then((extra) => sendResponse({ ok: true, ...(extra || {}) }))
 				.catch((e) => sendResponse({ ok: false, error: e.message || String(e) }));
@@ -874,4 +1096,7 @@
 
 	refreshVideoState(); // build the list now, at page load — not when the popup opens
 	notifyChange();
+	// Blocklist answer arrives from storage; on a blocked site this shuts
+	// the extension down (see setSiteBlocked).
+	loadSiteBlock().catch(() => { });
 })();

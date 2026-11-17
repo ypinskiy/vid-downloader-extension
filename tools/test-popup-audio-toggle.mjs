@@ -192,6 +192,9 @@ function makePopupEnv({ audioOnly = false, settings = null, videos = null, holdD
 		/** All rendered rows, in DOM order. */
 		rows: () => walk(body).filter((el) => clsOf(el).includes('row')),
 		toggleInput: () => query(query(body, '.row'), '.audio-toggle input'),
+		/** The row's full-capture checkbox (stream rows only; null on
+		    url rows). */
+		fullCapInput: () => query(query(body, '.row'), '.fullcap-toggle input'),
 		downloadBtn: () => query(query(body, '.row'), '.download'),
 		downloadBtnOf: (row) => query(row, '.download'),
 		renameOpen: (row) => query(row, '.rename-open'),
@@ -433,6 +436,72 @@ const makeV = (id, title) => ({
 	const msg = [...env.downloadMsgs()].pop();
 	assert.strictEqual(msg.filename, '02-Second.mp4', 'the second row gets 02');
 	console.log('12) {index}  ->  counts the row position in the list  OK');
+}
+
+// 13) stream rows get a full-capture toggle (off by default); checking it
+//     rides along as fullCapture=true on the download message
+{
+	const env = makePopupEnv({ audioOnly: false });
+	await settle();
+	const cb = env.fullCapInput();
+	assert(cb, 'stream rows get a full-capture toggle');
+	assert.strictEqual(cb.checked, false, 'off by default');
+	cb.checked = true;
+	env.downloadBtn().listeners.click();
+	await settle();
+	const msg = env.lastDownloadMsg();
+	assert.strictEqual(msg.fullCapture, true, 'fullCapture=true on the message');
+	console.log('13) full capture toggle  ->  on stream rows, rides the download message  OK');
+}
+
+// 14) the global fullCapture setting is the row toggle's default
+{
+	const env = makePopupEnv({
+		audioOnly: false,
+		settings: { downloadFolder: '', audioOnly: false, fullCapture: true },
+	});
+	await settle();
+	assert.strictEqual(env.fullCapInput().checked, true, 'the toggle defaults to the setting (on)');
+	env.downloadBtn().listeners.click();
+	await settle();
+	assert.strictEqual(env.lastDownloadMsg().fullCapture, true, 'and rides the message');
+	console.log('14) full capture setting on  ->  the row toggle starts checked  OK');
+}
+
+// 15) non-stream (url) rows: no toggle at all, and the message says
+//     fullCapture=false (a plain file has no player to drive)
+{
+	const v = {
+		...makeV('v1', 'Plain File'),
+		src: 'https://files.example.com/clip.mp4',
+		kind: 'url',
+		size: 2 * 1024 * 1024,
+		duration: 75,
+	};
+	const env = makePopupEnv({ audioOnly: false, videos: [v] });
+	await settle();
+	assert.strictEqual(env.fullCapInput(), null, 'url rows have no full-capture toggle');
+	env.downloadBtn().listeners.click();
+	await settle();
+	assert.strictEqual(env.lastDownloadMsg().fullCapture, false, 'no drive for plain files');
+	console.log('15) full capture on url rows  ->  no toggle, fullCapture=false  OK');
+}
+
+// 16) a blocked site: the popup shows the disabled notice and never scans
+//     the page (no listVideos message at all)
+{
+	const env = makePopupEnv({
+		settings: { downloadFolder: '', audioOnly: false, blockedSites: ['example.com'] },
+	});
+	await settle();
+	assert.strictEqual(env.byId['list'].hidden, true, 'no list');
+	assert.strictEqual(env.byId['empty'].hidden, false, 'the notice is shown');
+	assert(env.byId['empty'].children.some((c) => /disabled on this site/i.test(c.textContent || '')),
+		'it explains why');
+	assert(env.byId['empty'].children.some((c) => c.tagName === 'BUTTON'),
+		'and points at the settings');
+	assert(env.sent.every((m) => m.type !== 'listVideos'), 'the page is never scanned');
+	console.log('16) blocked site  ->  the disabled notice, no scan  OK');
 }
 
 console.log('\nall popup tests passed');
