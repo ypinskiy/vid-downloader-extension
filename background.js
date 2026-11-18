@@ -504,6 +504,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 			frameId: senderFrameId(sender),
 			lastProgressPush: 0,
 			audioOnly: !!msg.audioOnly, // "save as audio only": decode on finish
+			alsoAudio: !!msg.alsoAudio, // "also save audio": video + a separate audio file
 			title: msg.title || null,  // ID3 title (TIT2) for MP3 saves
 			host: msg.host || null,    // ID3 artist (TPE1): the page's host
 		});
@@ -520,6 +521,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 		const videoId = msg.videoId || null;
 		const frameId = senderFrameId(sender);
 		const audioOnly = !!msg.audioOnly;
+		const alsoAudio = !!msg.alsoAudio;
 		// Throttled like the chunk path: a bursty CDN can yield many small
 		// reads, and the popup does not need more than ~10 ticks/s.
 		const report = (() => {
@@ -551,12 +553,55 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 				// knows the video's title and the page's host.
 				const tags = { title: msg.title || null, artist: msg.host || null };
 				sendResponse(await backgroundFetchDownload(
-					String(msg.url || ''), String(msg.filename || 'video'), report, audioOnly, videoId, cancelFlag, tags));
+					String(msg.url || ''), String(msg.filename || 'video'), report, audioOnly, alsoAudio, videoId, cancelFlag, tags));
 			} catch (e) {
 				sendResponse({ ok: false, error: errMsg(e) });
 			} finally {
 				if (videoId != null) bgFetchByVideo.delete(videoId);
 				endTransfer();
+			}
+		})();
+		return true; // async response
+	}
+
+	if (msg.type === 'saveFile') {
+		// A file the popup already has in hand — a subtitle track's text,
+		// a thumbnail's data URL, or a remote poster URL — saved through
+		// the same chrome.downloads funnel as a video, so the download
+		// folder, conflict handling and "save as" all apply. A remote
+		// URL needs the optional host permission: the popup holds the
+		// user gesture, asks on 'no-host-permission', and retries.
+		(async () => {
+			try {
+				const filename = String(msg.filename || 'file');
+				let blob = null;
+				if (typeof msg.text === 'string') {
+					// Subtitles (and other text): the bytes are the message.
+					blob = new Blob([msg.text], { type: (typeof msg.mime === 'string' && msg.mime) || 'text/plain' });
+				} else if (typeof msg.dataUrl === 'string' && /^data:/i.test(msg.dataUrl)) {
+					// A thumbnail: the popup's decoded first frame.
+					const res = await fetch(msg.dataUrl);
+					if (!res.ok) throw new Error(`Fetch failed: HTTP ${res.status}`);
+					blob = await res.blob();
+				} else if (typeof msg.url === 'string' && /^https?:/i.test(msg.url)) {
+					// A remote poster / file: extension-context fetch (the
+					// profile's cookies, no CORS wall) under the host permission.
+					if (!(await hasHostPermission())) {
+						sendResponse({ ok: false, error: 'no-host-permission' });
+						return;
+					}
+					const res = await fetch(msg.url, { credentials: 'include', cache: 'no-store' });
+					if (!res.ok) throw new Error(`Fetch failed: HTTP ${res.status}`);
+					blob = await res.blob();
+				}
+				if (!blob) {
+					sendResponse({ ok: false, error: 'Nothing to save (no text, dataUrl, or url).' });
+					return;
+				}
+				// No videoId: these saves are not part of a tracked download.
+				sendResponse(await saveBlob(blob, filename, null));
+			} catch (e) {
+				sendResponse({ ok: false, error: errMsg(e) });
 			}
 		})();
 		return true; // async response
@@ -900,9 +945,9 @@ function spliceMp4Head(head, moov) {
     body is read through its stream (instead of res.blob()) so `report`
     can be fed with (received, total) as the bytes arrive — that is what
     drives the popup's progress bar on this path. With `audioOnly`, the
-    audio track is decoded and a .wav is saved instead (see
-    saveMediaBlob). */
-async function backgroundFetchDownload(url, filename, report, audioOnly, videoId, cancelFlag, tags) {
+    audio track is decoded and a .wav is saved instead; with `alsoAudio`,
+    the video AND a separate audio file are saved (see saveMediaBlob). */
+async function backgroundFetchDownload(url, filename, report, audioOnly, alsoAudio, videoId, cancelFlag, tags) {
 	const signal = (cancelFlag && cancelFlag.signal) || undefined;
 	let res;
 	try {
@@ -926,7 +971,7 @@ async function backgroundFetchDownload(url, filename, report, audioOnly, videoId
 		const blob = await res.blob();
 		if (cancelFlag && cancelFlag.cancelled) throw new Error('Download was canceled.');
 		if (!blob.size) throw new Error('The video returned an empty body.');
-		return saveMediaBlob(blob, filename, audioOnly, videoId, tags);
+		return saveMediaBlob(blob, filename, audioOnly, videoId, tags, alsoAudio);
 	}
 
 	const total = Number(res.headers.get('content-length')) || 0;
@@ -959,7 +1004,7 @@ async function backgroundFetchDownload(url, filename, report, audioOnly, videoId
 	const mime = (res.headers.get('content-type') || '').split(';')[0].trim() || 'application/octet-stream';
 	const blob = new Blob(parts, { type: mime });
 	if (!blob.size) throw new Error('The video returned an empty body.');
-	return saveMediaBlob(blob, filename, audioOnly, videoId, tags);
+	return saveMediaBlob(blob, filename, audioOnly, videoId, tags, alsoAudio);
 }
 
 /** Save a blob through chrome.downloads under the given filename and wait
@@ -1204,29 +1249,64 @@ async function withId3Tags(mp3Blob, tags) {
 	return new Blob([out], { type: 'audio/mpeg' });
 }
 
-/** Save a media blob. With `audioOnly` the audio track is decoded first
-    and encoded to the configured format (WAV by default, MP3 when the
-    settings page says so) — the filename's extension follows, and MP3
-    gets ID3 tags (title / page host) when they were provided. The
-    configured subfolder is applied by saveBlob either way, and
-    `videoId` lets a cancel request stop the in-flight save. */
-async function saveMediaBlob(blob, filename, audioOnly, videoId, tags) {
-	if (!audioOnly) return saveBlob(blob, filename, videoId);
+/** Decode the audio track of `blob` and encode it to the configured
+    format (WAV by default, MP3 when the settings page says so), with
+    ID3 tags on an MP3 when they were provided. Returns the encoded
+    audio Blob; the caller picks the extension (see audioExtFor). */
+async function encodeAudioBlob(blob, tags) {
 	const s = await getSettings();
 	const audio = await decodeAudioTrack(blob);
 	if (s.audioFormat === 'mp3') {
 		const bitrate = Number(s.mp3Bitrate) || 192;
-		const mp3 = await withId3Tags(encodeMp3(audio, bitrate), tags);
-		return saveBlob(mp3, ensureAudioName(filename, 'mp3'), videoId);
+		return withId3Tags(encodeMp3(audio, bitrate), tags);
 	}
-	return saveBlob(encodeWav(audio), ensureWavName(filename), videoId);
+	return encodeWav(audio);
+}
+
+/** The extension `encodeAudioBlob` will produce, from the settings. */
+async function audioExtFor() {
+	const s = await getSettings();
+	return s.audioFormat === 'mp3' ? 'mp3' : 'wav';
+}
+
+/** Save the video first (primary), then decode + save a separate audio
+    file from the same bytes ("also save audio" mode). If the audio
+    decode fails, the video still counts as saved: the result carries
+    `audioError` so the popup can surface it. */
+async function saveVideoAndAudio(blob, filename, videoId, tags) {
+	const videoResult = await saveBlob(blob, filename, videoId);
+	if (!videoResult || !videoResult.ok) {
+		return { ok: false, error: (videoResult && videoResult.error) || 'The video save failed.' };
+	}
+	try {
+		const audio = await encodeAudioBlob(blob, tags);
+		await saveBlob(audio, ensureAudioName(filename, await audioExtFor()), videoId);
+	} catch (e) {
+		return { ok: true, source: 'saved', audioError: errMsg(e) };
+	}
+	return { ok: true, source: 'saved' };
+}
+
+/** Save a media blob. With `audioOnly` the audio track is decoded first
+    and encoded to the configured format (WAV by default, MP3 when the
+    settings page says so) — the filename's extension follows, and MP3
+    gets ID3 tags (title / page host) when they were provided. With
+    `alsoAudio`, the video AND a separate audio file are saved (the
+    video stays primary: see saveVideoAndAudio). The configured subfolder
+    is applied by saveBlob either way, and `videoId` lets a cancel request
+    stop the in-flight save. */
+async function saveMediaBlob(blob, filename, audioOnly, videoId, tags, alsoAudio = false) {
+	if (alsoAudio) return saveVideoAndAudio(blob, filename, videoId, tags);
+	if (!audioOnly) return saveBlob(blob, filename, videoId);
+	const audio = await encodeAudioBlob(blob, tags);
+	return saveBlob(audio, ensureAudioName(filename, await audioExtFor()), videoId);
 }
 
 async function finishJob(job) {
 	const blob = new Blob(job.parts, { type: job.mime });
 	job.parts.length = 0; // the blob owns the bytes now
 	return saveMediaBlob(blob, job.filename, job.audioOnly, job.videoId,
-		{ title: job.title, artist: job.host });
+		{ title: job.title, artist: job.host }, job.alsoAudio);
 }
 
 function waitDownloadState(id, timeoutMs = 5 * 60 * 1000) {

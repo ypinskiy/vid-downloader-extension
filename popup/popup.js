@@ -384,16 +384,40 @@ function makeRow(video) {
 	const audioCb = document.createElement('input');
 	audioCb.type = 'checkbox';
 	audioCb.checked = audioOnly;
-	audioCb.title = 'Save this video as audio only (.wav)';
+	audioCb.title = 'Save this video as audio only (.wav/.mp3)';
 	const audioSpan = document.createElement('span');
 	audioSpan.textContent = 'audio';
 	audioToggle.append(audioCb, audioSpan);
-	audioCb.addEventListener('change', () => {
-		// Keep the button label in step; terminal states and the
-		// in-flight "Cancel" state keep their own labels.
+
+	// "Also save audio": save the video AND a separate audio file in one
+	// click (the background decodes the audio track at the end). Off by
+	// default and, like the audio toggle, kept in the popup's DOM only —
+	// it resets on every re-render. Mutually exclusive with audio-only:
+	// a video has one primary output, so checking one unchecks the other.
+	const alsoToggle = document.createElement('label');
+	alsoToggle.className = 'also-toggle';
+	const alsoCb = document.createElement('input');
+	alsoCb.type = 'checkbox';
+	alsoCb.checked = false;
+	alsoCb.title = 'Also save a separate audio file (.wav/.mp3) alongside the video';
+	const alsoSpan = document.createElement('span');
+	alsoSpan.textContent = 'also audio';
+	alsoToggle.append(alsoCb, alsoSpan);
+
+	// Keep the button label in step; terminal states and the in-flight
+	// "Cancel" state keep their own labels.
+	const refreshIdleLabel = () => {
 		if (!btn.disabled && !btn.classList.contains('error') && !btn.classList.contains('cancel')) {
-			btn.textContent = audioCb.checked ? 'Audio' : 'Download';
+			btn.textContent = idleButtonLabel(btn);
 		}
+	};
+	audioCb.addEventListener('change', () => {
+		if (audioCb.checked) alsoCb.checked = false; // mutually exclusive
+		refreshIdleLabel();
+	});
+	alsoCb.addEventListener('change', () => {
+		if (alsoCb.checked) audioCb.checked = false; // mutually exclusive
+		refreshIdleLabel();
 	});
 
 	// Per-video "full capture" override (stream rows only): defaults to
@@ -412,6 +436,51 @@ function makeRow(video) {
 		fcSpan.textContent = 'full capture';
 		fullCapToggle.append(fcCb, fcSpan);
 	}
+
+	// Source picker (only when the video has more than one selectable
+	// source): resolveSrc silently takes the first, so offer the rest and
+	// let the user choose. The chosen URL rides the download as srcOverride.
+	let sourcePick = null;
+	if (Array.isArray(video.sources) && video.sources.length > 1) {
+		sourcePick = document.createElement('select');
+		sourcePick.className = 'source-pick';
+		sourcePick.title = 'Choose which source to download';
+		video.sources.forEach((u, i) => {
+			const opt = document.createElement('option');
+			opt.value = u;
+			opt.textContent = sourceLabel(u, i);
+			sourcePick.appendChild(opt);
+		});
+	}
+
+	// Per-row "save thumbnail" (always) and "save subtitles" (only when the
+	// video has textTracks) — small icon buttons next to the row. The
+	// subtitles are read from the page (only the content script can see the
+	// element's cues) and saved as .vtt through the background.
+	const extra = document.createElement('div');
+	extra.className = 'row-extras';
+	const thumbSave = document.createElement('button');
+	thumbSave.className = 'thumb-save';
+	thumbSave.textContent = '🖼';
+	thumbSave.title = 'Save thumbnail';
+	thumbSave.addEventListener('click', () => saveThumbnail(li, video, thumbSave));
+	extra.appendChild(thumbSave);
+	if (video.hasSubtitles) {
+		const ccSave = document.createElement('button');
+		ccSave.className = 'cc-save';
+		ccSave.textContent = 'CC';
+		ccSave.title = 'Save subtitles (.vtt)';
+		ccSave.addEventListener('click', () => saveSubtitles(li, video, ccSave));
+		extra.appendChild(ccSave);
+	}
+
+	// Per-row select checkbox so Download-all is not all-or-nothing. When
+	// any row is checked, Download-all takes only the checked rows; when
+	// none are, it keeps the old "all idle rows" behavior.
+	const selCb = document.createElement('input');
+	selCb.type = 'checkbox';
+	selCb.className = 'row-select';
+	selCb.title = 'Include this row in Download all';
 
 	// "Rename before downloading": an inline editor for the derived
 	// filename, in its own line under the row. Temporary like the audio
@@ -473,9 +542,10 @@ function makeRow(video) {
 	fill.className = 'fill';
 	progress.appendChild(fill);
 
-	const children = [thumb, meta, audioToggle];
+	const children = [selCb, thumb, meta, audioToggle, alsoToggle];
 	if (fullCapToggle) children.push(fullCapToggle); // stream rows only
-	children.push(renameBtn, btn, renameWrap, progress);
+	if (sourcePick) children.push(sourcePick);
+	children.push(extra, renameBtn, btn, renameWrap, progress);
 	li.append(...children);
 	if (video.status && video.status.state === 'downloading') {
 		startProgressBar(li);
@@ -483,12 +553,38 @@ function makeRow(video) {
 	return li;
 }
 
-/** The audio-only mode a click on this button would use: the row's
-    per-video toggle when it has one, else the global setting. */
-function audioModeFor(btn) {
+/** The save mode a click on this button would use: 'audio' (audio only),
+    'both' (video + a separate audio file), or 'video' (the video alone).
+    The row's per-video toggles win over the global audio-only setting; the
+    "also audio" toggle is always off by default. The two toggles are
+    mutually exclusive, so at most one of audio/both is ever active. */
+function saveModeFor(btn) {
 	const row = btn.closest && btn.closest('.row');
-	const cb = row && row.querySelector('.audio-toggle input');
-	return cb ? cb.checked : audioOnly;
+	const audioCb = row && row.querySelector('.audio-toggle input');
+	const audioOn = audioCb ? audioCb.checked : audioOnly;
+	const alsoCb = row && row.querySelector('.also-toggle input');
+	const alsoOn = !!(alsoCb && alsoCb.checked);
+	if (audioOn) return 'audio';
+	if (alsoOn) return 'both';
+	return 'video';
+}
+
+/** The button label for a save mode. */
+function saveModeLabel(mode) {
+	if (mode === 'audio') return 'Audio';
+	if (mode === 'both') return 'Video + Audio';
+	return 'Download';
+}
+
+/** The idle (not in flight, not terminal) label for this button. */
+function idleButtonLabel(btn) {
+	return saveModeLabel(saveModeFor(btn));
+}
+
+/** The audio-only mode a click on this button would use (kept for the
+    call sites that only care whether the primary output is audio). */
+function audioModeFor(btn) {
+	return saveModeFor(btn) === 'audio';
 }
 
 /** Set the download button from the video's stored status. The status
@@ -501,8 +597,8 @@ function applyStatusToButton(btn, status) {
 	btn.classList.remove('done', 'error', 'cancel');
 	btn.disabled = false;
 	btn.title = '';
-	// Audio-only saves a .wav/.mp3, so the button says so up front.
-	btn.textContent = audioModeFor(btn) ? 'Audio' : 'Download';
+	// The mode (video / audio / video+audio) decides the up-front label.
+	btn.textContent = idleButtonLabel(btn);
 	if (st.state === 'downloading') {
 		// The button doubles as the cancel button while the transfer is
 		// in flight — it stays enabled, and clicking it cancels.
@@ -1096,6 +1192,143 @@ async function ensureHostPermission() {
 	return hostPermRequest;
 }
 
+/* ---------------- per-row saves: thumbnail / subtitles ----------------
+   These reuse the background's saveFile handler (the same chrome.downloads
+   funnel as a video, so the folder / conflict / save-as settings apply).
+   The subtitle text comes from the page (only the content script can read
+   the element's cues); the thumbnail is the row's decoded first frame. */
+
+/** The background saveFile handler, with the one-time host-permission
+    prompt + retry (it only matters for a remote URL, but the prompt is
+    harmless for text / dataUrl saves that never trigger it). */
+async function saveFileViaBackground(base) {
+	const send = () => chrome.runtime.sendMessage({ type: 'saveFile', ...base });
+	let resp;
+	try {
+		resp = await send();
+	} catch (e) {
+		throw new Error((e && e.message) || 'Save failed');
+	}
+	if (resp && resp.error === 'no-host-permission') {
+		// One-time prompt (the browser remembers the decision). The popup
+		// holds the user gesture that opened it.
+		const granted = await ensureHostPermission();
+		if (granted) {
+			try { resp = await send(); } catch { resp = null; }
+		}
+	}
+	if (!resp) throw new Error('Save failed (no response from the background)');
+	if (!resp.ok) throw new Error(resp.error || 'Save failed');
+	return resp;
+}
+
+/** Small button states for the per-row save buttons (they are not the
+    download button, so they get their own compact feedback). */
+function setSaving(btn, label) {
+	if (!btn) return;
+	btn.disabled = true;
+	btn.textContent = label || '…';
+	btn.classList.remove('saved', 'failed');
+}
+function flashSaved(btn) {
+	if (!btn) return;
+	btn.disabled = false;
+	btn.textContent = '✓';
+	btn.classList.add('saved');
+	clearTimeout(btn._saveTimer);
+	btn._saveTimer = setTimeout(() => {
+		clearTimeout(btn._saveTimer);
+		btn.classList.remove('saved');
+	}, 1500);
+}
+function showSaveError(btn, msg) {
+	if (!btn) return;
+	btn.disabled = false;
+	btn.classList.add('failed');
+	btn.title = msg || 'Save failed';
+	setStatus(msg || 'Save failed');
+}
+
+/** The thumbnail's name: the row's filename with a .jpg extension, plus
+    the site subfolder when site folders are on (the background prefixes
+    the configured download folder on top). */
+function thumbnailFilename(row, video) {
+	const stem = (displayedFilename(row, video) || '').replace(/\.[a-z0-9]{2,5}$/i, '');
+	const name = (stem || 'thumbnail') + '.jpg';
+	return siteFolders && tabHostname ? `${tabHostname}/${name}` : name;
+}
+
+/** A data URL for this video's first frame: the row's decoded thumbnail
+    when it is already there, else (url videos only) fetch a byte prefix
+    and decode a frame. Null when no frame could be produced. */
+async function getThumbnailDataUrl(video, thumb) {
+	if (thumb) {
+		const img = thumb.querySelector('img');
+		if (img && img.src && /^data:/i.test(img.src)) return img.src;
+	}
+	if (video.kind === 'url' && /^https?:/i.test(video.src || '') && thumb) {
+		// Reuse the late-thumbnail path: it fetches the prefix, decodes a
+		// first frame and swaps it into the img.
+		await fetchThumbnail(video.id, video.src, thumb);
+		const img = thumb.querySelector('img');
+		if (img && img.src && /^data:/i.test(img.src)) return img.src;
+	}
+	return null;
+}
+
+/** Save this row's thumbnail (its decoded first frame) as a JPEG. */
+async function saveThumbnail(row, video, btn) {
+	setSaving(btn);
+	try {
+		const dataUrl = await getThumbnailDataUrl(video, row.querySelector('.thumb'));
+		if (!dataUrl) throw new Error('No thumbnail available yet — play the video briefly and try again.');
+		await saveFileViaBackground({ dataUrl, filename: thumbnailFilename(row, video) });
+		flashSaved(btn);
+	} catch (e) {
+		showSaveError(btn, (e && e.message) || 'Could not save the thumbnail');
+	}
+}
+
+/** Save this row's subtitle tracks (from the page's textTracks) as .vtt
+    files — one per track, named <stem>.<lang|index>.vtt when there is more
+    than one track. */
+async function saveSubtitles(row, video, btn) {
+	setSaving(btn);
+	try {
+		const resp = await chrome.tabs.sendMessage(
+			activeTab.id,
+			{ type: 'getSubtitles', id: video.id },
+			{ frameId: video.frameId }
+		);
+		if (!resp || !resp.ok) throw new Error((resp && resp.error) || 'Could not read the subtitles');
+		const subs = Array.isArray(resp.subs) ? resp.subs : [];
+		if (!subs.length) throw new Error('This video has no subtitle content to save.');
+
+		const stem = ((displayedFilename(row, video) || '').replace(/\.[a-z0-9]{2,5}$/i, '') || 'subtitles');
+		const prefix = (siteFolders && tabHostname) ? `${tabHostname}/` : '';
+		for (let i = 0; i < subs.length; i++) {
+			const s = subs[i];
+			const tag = subs.length > 1 ? (s.lang || String(i + 1)) : '';
+			const filename = tag ? `${prefix}${stem}.${tag}.vtt` : `${prefix}${stem}.vtt`;
+			await saveFileViaBackground({ text: s.text, mime: 'text/vtt', filename });
+		}
+		flashSaved(btn);
+	} catch (e) {
+		showSaveError(btn, (e && e.message) || 'Could not save the subtitles');
+	}
+}
+
+/** A short label for a source in the row's picker: the file's own name
+    when the URL has one, else its host, else a plain ordinal. */
+function sourceLabel(url, i) {
+	const base = baseNameFromUrl(url);
+	if (base) return base;
+	let host = '';
+	try { host = new URL(url).hostname; } catch { }
+	if (host) return host;
+	return `Source ${i + 1}`;
+}
+
 /** Start (or retry) one row's download. Shared by the per-row button
     and Download-all, so both get identical naming / permission / state
     handling. */
@@ -1108,15 +1341,22 @@ function fullCaptureModeFor(btn) {
 }
 
 async function downloadRow(btn, row, video) {
-	// The row's per-video toggle wins over the global setting for this
-	// download (it defaults to the setting and resets on every re-render).
-	const audio = audioModeFor(btn);
+	// The row's per-video toggles win over the global setting for this
+	// download (they default to the setting and reset on every re-render).
+	// 'both' keeps the video's extension (the separate audio file is named
+	// by the background), so finalFilename only swaps for audio-only.
+	const mode = saveModeFor(btn);
+	const audio = mode === 'audio';
+	const alsoAudio = mode === 'both';
 	// Streams only: drive the player through the whole timeline first.
 	const fullCap = fullCaptureModeFor(btn);
+	// The row's source picker (if any) wins over resolveSrc.
+	const pick = row && row.querySelector && row.querySelector('.source-pick');
+	const srcOverride = pick && pick.value ? pick.value : undefined;
 	// Rename / pattern / site folders / audio format all resolve here,
 	// so the name in the message is the name that lands on disk.
 	const filename = finalFilename(row, video, audio);
-	log(`download requested: frameId=${video.frameId} id=${video.id} kind=${video.kind} audioOnly=${audio} fullCapture=${fullCap} filename="${filename}"`);
+	log(`download requested: frameId=${video.frameId} id=${video.id} kind=${video.kind} mode=${mode} fullCapture=${fullCap}${srcOverride ? ` srcOverride=${srcOverride}` : ''} filename="${filename}"`);
 	progressByKey.delete(progressKey(video.frameId, video.id)); // fresh start (also on retry)
 	applyStatusToButton(btn, { state: 'downloading', filename });
 	startProgressBar(row);
@@ -1131,12 +1371,18 @@ async function downloadRow(btn, row, video) {
 
 		const resp = await chrome.tabs.sendMessage(
 			activeTab.id,
-			{ type: 'downloadVideo', id: video.id, filename, audioOnly: audio, fullCapture: fullCap },
+			{ type: 'downloadVideo', id: video.id, filename, audioOnly: audio, alsoAudio, fullCapture: fullCap, srcOverride },
 			{ frameId: video.frameId }
 		);
 		log('download response:', resp);
 		if (!resp || !resp.ok) throw new Error((resp && resp.error) || 'Download failed');
 		applyStatusToButton(btn, { state: 'done', filename });
+		// "Also save audio": the video is saved, but the audio track may have
+		// failed to decode — surface that (the button stays "saved").
+		if (resp.audioError) {
+			btn.title = `Video saved. Audio: ${resp.audioError}`;
+			setStatus(`Saved "${filename}", but the audio track could not be saved: ${resp.audioError}`);
+		}
 		finishProgressBar(row, 'done');
 	} catch (err) {
 		logErr('download failed:', err.message || err);
@@ -1195,19 +1441,30 @@ async function downloadAll() {
 			if (el.classList && el.classList.contains('row')) rows.push(el);
 		}
 	}
+	// Selection (per-row checkbox): when any row is checked, Download-all
+	// takes only the checked idle rows; when none are, it keeps the old
+	// "all idle rows" behavior — so it is never all-or-nothing.
+	const anySelected = rows.some((row) => {
+		const cb = row.querySelector && row.querySelector('.row-select');
+		return !!(cb && cb.checked);
+	});
 	const idle = rows.filter((row) => {
 		const btn = row.querySelector && row.querySelector('.download');
 		const video = rowVideo.get(row);
-		return btn && video
-			&& !btn.disabled
-			&& !(btn.classList && btn.classList.contains('done'))
-			&& !(btn.classList && btn.classList.contains('cancel'));
+		if (!btn || !video) return false;
+		if (btn.disabled) return false;
+		if (btn.classList && (btn.classList.contains('done') || btn.classList.contains('cancel'))) return false;
+		if (anySelected) {
+			const cb = row.querySelector && row.querySelector('.row-select');
+			if (!cb || !cb.checked) return false; // selection mode: checked rows only
+		}
+		return true;
 	});
 	if (!idle.length) {
 		log('downloadAll: nothing to do (no idle rows)');
 		return;
 	}
-	log(`downloadAll: ${idle.length} row(s), at most ${maxConcurrent} at a time`);
+	log(`downloadAll: ${idle.length} row(s)${anySelected ? ' (selected)' : ''}, at most ${maxConcurrent} at a time`);
 	const limit = Math.max(1, Math.min(4, maxConcurrent | 0));
 	let next = 0;
 	const worker = async () => {

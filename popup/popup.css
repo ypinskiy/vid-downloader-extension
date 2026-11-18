@@ -143,7 +143,8 @@ button {
    rows). Both default to their global setting and reset with it on
    every re-render (see makeRow in popup.js). */
 .audio-toggle,
-.fullcap-toggle {
+.fullcap-toggle,
+.also-toggle {
 	flex: 0 0 auto;
 	display: inline-flex;
 	align-items: center;
@@ -155,7 +156,8 @@ button {
 	white-space: nowrap;
 }
 .audio-toggle input,
-.fullcap-toggle input {
+.fullcap-toggle input,
+.also-toggle input {
 	margin: 0;
 	width: 14px;
 	height: 14px;
@@ -163,8 +165,79 @@ button {
 	cursor: pointer;
 }
 .audio-toggle input:checked + span,
-.fullcap-toggle input:checked + span {
+.fullcap-toggle input:checked + span,
+.also-toggle input:checked + span {
 	color: #8ab4f8;
+}
+
+/* Per-row select checkbox (Download-all selection): a compact control on
+   the left edge of the row. */
+.row-select {
+	flex: 0 0 auto;
+	margin: 0;
+	width: 14px;
+	height: 14px;
+	accent-color: #3d6ef0;
+	cursor: pointer;
+}
+
+/* Per-row source picker (offered only when the video has >1 source). */
+.source-pick {
+	flex: 0 0 auto;
+	max-width: 150px;
+	font-size: 11px;
+	color: #cfd4dc;
+	background: #1e222a;
+	border: 1px solid #2b303c;
+	border-radius: 6px;
+	padding: 3px 5px;
+	cursor: pointer;
+}
+
+/* Per-row "save thumbnail" / "save subtitles" icon buttons, grouped to
+   the right of the row. Small, quiet, and they light up on success /
+   failure (the .saved / .failed states below). */
+.row-extras {
+	flex: 0 0 auto;
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+}
+.thumb-save,
+.cc-save {
+	flex: 0 0 auto;
+	min-width: 26px;
+	height: 26px;
+	padding: 0 6px;
+	border-radius: 7px;
+	border: 1px solid #303540;
+	background: #1e222a;
+	color: #cfd4dc;
+	font-size: 12px;
+	font-weight: 600;
+	line-height: 1;
+	cursor: pointer;
+}
+.thumb-save:hover,
+.cc-save:hover {
+	background: #262b34;
+}
+.thumb-save:disabled,
+.cc-save:disabled {
+	opacity: 0.6;
+	cursor: default;
+}
+.thumb-save.saved,
+.cc-save.saved {
+	border-color: #2f6f4f;
+	background: #1d3a2a;
+	color: #7ee2a8;
+}
+.thumb-save.failed,
+.cc-save.failed {
+	border-color: #7a3b3b;
+	background: #3a2020;
+	color: #f2a0a0;
 }
 
 .download {

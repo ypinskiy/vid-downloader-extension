@@ -70,6 +70,8 @@
 			id,
 			el: video,
 			src: null,
+			sources: [],     // every selectable source (resolveSrc takes the first)
+			subtitleCount: 0, // textTracks.length: subtitles offered in the popup
 			kind: 'unknown',
 			mime: null,
 			size: null,
@@ -137,6 +139,16 @@
 			entry.titleFromPage = cands.length > 0;
 			entry.titleCandidates = cands;
 
+			// Every selectable source for the row's picker (resolveSrc uses
+			// the first; the popup can offer the rest). Guarded: the element
+			// may be mid-removal.
+			try { entry.sources = collectSources(video); } catch { entry.sources = []; }
+			// Subtitles: the number of textTracks — the popup offers the
+			// "save subtitles" button only when this is non-zero.
+			let subCount = 0;
+			try { subCount = (video.textTracks && video.textTracks.length) || 0; } catch { subCount = 0; }
+			entry.subtitleCount = subCount;
+
 			startThumbnailCapture(entry);
 		}
 		for (const id of [...videoState.keys()]) {
@@ -162,6 +174,8 @@
 				titleFromPage: entry.titleFromPage,
 				titleCandidates: entry.titleCandidates,
 				src: entry.src,
+				sources: entry.sources, // every selectable source (popup picker)
+				hasSubtitles: entry.subtitleCount > 0, // textTracks exist
 				kind: entry.kind,
 				mime: entry.mime,
 				size: entry.size,
@@ -181,6 +195,23 @@
 		if (video.src) return video.src;
 		const s = video.querySelector('source[src]');
 		return s ? s.src : '';
+	}
+
+	/** Every source a user could reasonably pick, in preference order:
+	    the source the player is actually using (currentSrc), then the
+	    element's own src, then each <source> child. Deduplicated. resolveSrc
+	    takes the first of these silently; the popup offers the rest in a
+	    picker so the user is never locked out of a quality/format they can
+	    see. */
+	function collectSources(video) {
+		const out = [];
+		const push = (u) => { if (u && !out.includes(u)) out.push(u); };
+		try { push(video.currentSrc); } catch { }
+		try { push(video.src); } catch { }
+		try {
+			for (const s of video.querySelectorAll('source[src]')) push(s.src);
+		} catch { }
+		return out;
 	}
 
 	function classify(src) {
@@ -786,18 +817,20 @@
 		return btoa(bin);
 	}
 
-	function streamDownload(chunks, total, mime, filename, videoId, audioOnly, entry) {
+	function streamDownload(chunks, total, mime, filename, videoId, audioOnly, entry, alsoAudio) {
 		const jobId = newJobId();
 		return chrome.runtime
 			// videoId lets the background attribute the transfer's progress
 			// to the right row in the popup. audioOnly ("save as audio
 			// only"): the background decodes the audio track and saves a
-			// .wav when the stream is complete. title / host feed the ID3
-			// tags of an MP3 save (title = the video's name, host = this
-			// frame's host).
+			// .wav when the stream is complete. alsoAudio ("also save
+			// audio"): the background saves the video AND a separate audio
+			// file. title / host feed the ID3 tags of an MP3 save (title =
+			// the video's name, host = this frame's host).
 			.sendMessage({
 				type: 'downloadStart', jobId, total, mime, filename, videoId,
 				audioOnly: !!audioOnly,
+				alsoAudio: !!alsoAudio,
 				title: entry ? entry.title : null,
 				host: pageHost,
 			})
@@ -841,8 +874,10 @@
 	    background in chunks. Used for blob:/data: URLs (only readable
 	    there) and as a fallback for direct http(s) URLs (best Referer
 	    fidelity). `report` (optional) is called with (received, total) as
-	    the body is read, so the popup's progress bar tracks the fetch. */
-	async function fetchAndShip(url, filename, videoId, report, audioOnly, entry) {
+	    the body is read, so the popup's progress bar tracks the fetch.
+	    `audioOnly` / `alsoAudio` ride the downloadStart message (the
+	    background decodes the audio track at the end). */
+	async function fetchAndShip(url, filename, videoId, report, audioOnly, entry, alsoAudio) {
 		const blob = await fetchVideo(url, report);
 		const mime = blob.type || 'application/octet-stream';
 		const buffer = await blob.arrayBuffer();
@@ -850,7 +885,7 @@
 		for (let i = 0; i < buffer.byteLength; i += CHUNK_SIZE) {
 			chunks.push(new Uint8Array(buffer, i, Math.min(CHUNK_SIZE, buffer.byteLength - i)));
 		}
-		await streamDownload(chunks, buffer.byteLength, mime, filename, videoId, audioOnly, entry);
+		await streamDownload(chunks, buffer.byteLength, mime, filename, videoId, audioOnly, entry, alsoAudio);
 	}
 
 	/** Progress callback for the in-page fetch path: the content script
@@ -886,6 +921,112 @@
 			id: entry.id,
 			status: { ...entry.status },
 		}).catch(() => { });
+	}
+
+	/* ---------- subtitles (textTracks -> WebVTT) ----------
+	   The popup offers "save subtitles" only when a video has textTracks
+	   (see hasSubtitles in the list). The actual .vtt is produced here, in
+	   the page, because only this context can read the element's cues:
+	     1) primary — serialize the track's cues (the textTracks content);
+	     2) fallback — fetch the <track>'s src (the canonical .vtt file)
+	        when the cues never populated (some players don't expose them).
+	   A track that yields nothing is dropped, so the popup only gets real
+	   content to save. */
+
+	/** A WebVTT timestamp from seconds (h:mm:ss.mmm, hours only when > 0). */
+	function vttTime(t) {
+		t = Math.max(0, Number(t) || 0);
+		const ms = Math.round((t % 1) * 1000);
+		const s = Math.floor(t % 60);
+		const m = Math.floor(t / 60) % 60;
+		const h = Math.floor(t / 3600);
+		const p2 = (n) => String(n).padStart(2, '0');
+		return `${h ? p2(h) + ':' : ''}${p2(m)}:${p2(s)}.${String(ms).padStart(3, '0')}`;
+	}
+
+	function serializeCuesToVTT(cues) {
+		if (!cues || !cues.length) return '';
+		const lines = ['WEBVTT', ''];
+		for (let i = 0; i < cues.length; i++) {
+			const c = cues[i];
+			if (!c) continue;
+			lines.push(`${vttTime(c.startTime)} --> ${vttTime(c.endTime)}`);
+			lines.push(String(c.text || '').replace(/\r\n?/g, '\n'));
+			lines.push('');
+		}
+		return lines.join('\n');
+	}
+
+	/** Resolve when the track's cues have loaded (readyState 1), errored
+	    (2), or the timeout elapses — whichever comes first. */
+	function waitTrackReady(track, timeoutMs) {
+		return new Promise((resolve) => {
+			if (track.readyState === 1) { resolve(true); return; }
+			let done = false;
+			const finish = (ok) => {
+				if (done) return;
+				done = true;
+				try { clearTimeout(timer); } catch { }
+				try { track.removeEventListener('load', onReady); } catch { }
+				try { track.removeEventListener('addcuechange', onReady); } catch { }
+				resolve(ok);
+			};
+			const onReady = () => {
+				if (track.readyState === 1) finish(true);
+				else if (track.readyState === 2) finish(false);
+			};
+			const timer = setTimeout(() => finish(track.readyState === 1), timeoutMs);
+			try { track.addEventListener('load', onReady); } catch { }
+			try { track.addEventListener('addcuechange', onReady); } catch { }
+		});
+	}
+
+	/** The video's subtitle tracks, each as { label, lang, text } with a
+	    non-empty .vtt body. Tracks without usable content are dropped. */
+	async function getSubtitlesForVideo(entry) {
+		const video = entry.el;
+		let tracks = null;
+		try { tracks = video.textTracks; } catch { tracks = null; }
+		if (!tracks || !tracks.length) return [];
+		let trackEls = [];
+		try { trackEls = Array.from(video.querySelectorAll('track')); } catch { trackEls = []; }
+		const out = [];
+		for (let i = 0; i < tracks.length; i++) {
+			const track = tracks[i];
+			if (!track) continue;
+			const label = track.label || '';
+			const lang = track.language || (trackEls[i] && trackEls[i].srclang) || '';
+			let text = '';
+			// 1) Serialize the cues (the textTracks content).
+			try {
+				const prevMode = track.mode;
+				if (track.mode === 'disabled') track.mode = 'hidden'; // force cue loading
+				await waitTrackReady(track, 2000);
+				if (track.cues && track.cues.length) text = serializeCuesToVTT(track.cues);
+				track.mode = prevMode;
+			} catch { }
+			// 2) Fallback: fetch the <track>'s src (the canonical .vtt).
+			if (!text.trim() && trackEls[i] && trackEls[i].src) {
+				try {
+					const res = await fetch(trackEls[i].src, { credentials: 'include', cache: 'no-store' });
+					if (res.ok) {
+						const t = await res.text();
+						if (t.trim()) text = t;
+					}
+				} catch { }
+			}
+			if (text.trim()) out.push({ label: label || `Track ${i + 1}`, lang, text });
+		}
+		return out;
+	}
+
+	/** An "also save audio" save can succeed for the video yet fail to
+	    decode the audio; the background reports that as `audioError`.
+	    Carry it into the row's result so the popup can surface it. */
+	function withAudioError(base, result) {
+		return (result && result.audioError)
+			? { ...base, audioError: result.audioError }
+			: base;
 	}
 
 	/** Update the download status in the state, then do the transfer.
@@ -925,15 +1066,21 @@
 	async function performDownload(entry, opts) {
 		const video = entry.el;
 
-		const src = resolveSrc(video);
+		// The row's source picker may have chosen a specific source; it
+		// wins over resolveSrc (which silently takes the first).
+		const src = (opts && opts.srcOverride)
+			? String(opts.srcOverride)
+			: resolveSrc(video);
 		if (!src) throw new Error('This video has no source yet. If it is streaming, play it briefly and try again.');
 		const filename = opts.filename || 'video';
 		const audioOnly = !!(opts && opts.audioOnly);
+		const alsoAudio = !!(opts && opts.alsoAudio);
 		const report = makeProgressReporter(entry);
 
 		// 1) MediaSource blob: use the segments captured from appendBuffer.
 		//    For an audio-only save the background decodes the audio track
-		//    from the captured stream and saves a .wav instead.
+		//    from the captured stream and saves a .wav instead; for an
+		//    also-audio save it saves the video AND a separate audio file.
 		const rec = src.startsWith('blob:') ? mseStore.get(src) : undefined;
 		if (rec && rec.chunks.length) {
 			// Full capture (opt-in per video / settings): drive the player
@@ -951,8 +1098,8 @@
 			}
 			const fresh = mseStore.get(src) || rec; // the drive may have appended more
 			const mime = (fresh.mimeType || 'video/mp4').split(';')[0].trim();
-			await streamDownload(fresh.chunks, fresh.bytes, mime, filename, entry.id, audioOnly, entry);
-			return { ok: true, source: 'media-source', truncated: fresh.truncated };
+			const result = await streamDownload(fresh.chunks, fresh.bytes, mime, filename, entry.id, audioOnly, entry, alsoAudio);
+			return withAudioError({ ok: true, source: 'media-source', truncated: fresh.truncated }, result);
 		}
 
 		// 2) Direct http(s) file: let the browser download the URL itself —
@@ -964,17 +1111,18 @@
 		//    slower fallbacks below. videoId rides along so the background
 		//    can push this download's progress to the popup.
 		if (/^https?:/i.test(src)) {
-			// An audio-only save cannot use the browser-driven direct
-			// download (it would save the video file as-is): fetch the
-			// bytes here and let the background decode the audio track.
-			if (audioOnly) {
+			// An audio-only OR also-audio save cannot use the browser-driven
+			// direct download (it would save the video file as-is with nowhere
+			// to decode the audio track): fetch the bytes here and let the
+			// background decode the audio track at the end.
+			if (audioOnly || alsoAudio) {
 				try {
-					await fetchAndShip(src, filename, entry.id, report, audioOnly, entry);
-					return { ok: true, source: 'fetch' };
+					const result = await fetchAndShip(src, filename, entry.id, report, audioOnly, entry, alsoAudio);
+					return withAudioError({ ok: true, source: 'fetch' }, result);
 				} catch (e) {
 					if (isCanceledError(e)) throw e; // canceled: no fallbacks
 					// Cross-origin fetch blocked (CORS) -> the background
-					// fetches the URL in the extension context and converts
+					// fetches the URL in the extension context and decodes
 					// the audio track there. title / host ride along for the
 					// ID3 tags of an MP3 save.
 					try {
@@ -984,13 +1132,14 @@
 							filename,
 							videoId: entry.id,
 							audioOnly,
+							alsoAudio,
 							title: entry.title,
 							host: pageHost,
 						});
-						if (resp && resp.ok) return { ok: true, source: 'background' };
-						throw new Error((resp && resp.error) || 'Background audio extraction failed');
+						if (resp && resp.ok) return withAudioError({ ok: true, source: 'background' }, resp);
+						throw new Error((resp && resp.error) || 'Background download failed');
 					} catch (bgErr) {
-						throw new Error(`Could not extract audio: ${bgErr.message || bgErr}`);
+						throw new Error(`Could not save the video + audio: ${bgErr.message || bgErr}`);
 					}
 				}
 			}
@@ -1039,10 +1188,12 @@
 		}
 
 		// 5) blob: (non-MSE) and data: URLs are only readable from the page
-		//    context; ship their bytes to the background in chunks.
+		//    context; ship their bytes to the background in chunks (the
+		//    audioOnly / alsoAudio flags ride downloadStart, as on the
+		//    other paths).
 		if (src.startsWith('blob:') || src.startsWith('data:')) {
-			await fetchAndShip(src, filename, entry.id, report, null, entry);
-			return { ok: true, source: src.startsWith('blob:') ? 'blob' : 'fetch' };
+			const result = await fetchAndShip(src, filename, entry.id, report, audioOnly, entry, alsoAudio);
+			return withAudioError({ ok: true, source: src.startsWith('blob:') ? 'blob' : 'fetch' }, result);
 		}
 
 		throw new Error('This video has no source the extension can fetch.');
@@ -1090,6 +1241,24 @@
 			downloadVideo(msg.id, msg)
 				.then((extra) => sendResponse({ ok: true, ...(extra || {}) }))
 				.catch((e) => sendResponse({ ok: false, error: e.message || String(e) }));
+			return true; // async response
+		}
+
+		if (msg.type === 'getSubtitles') {
+			// The .vtt is produced in this page (only here can the element's
+			// cues be read). The popup saves the returned text.
+			if (siteBlocked) {
+				sendResponse({ ok: false, error: 'The extension is disabled on this site.' });
+				return;
+			}
+			const entry = videoState.get(msg.id);
+			if (!entry) {
+				sendResponse({ ok: false, error: 'That video element is no longer on the page.' });
+				return;
+			}
+			getSubtitlesForVideo(entry)
+				.then((subs) => sendResponse({ ok: true, subs }))
+				.catch((e) => sendResponse({ ok: false, error: (e && e.message) || String(e) }));
 			return true; // async response
 		}
 	});

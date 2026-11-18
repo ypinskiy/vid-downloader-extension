@@ -82,6 +82,12 @@ download, no reload needed.
   on. This path always goes through the in-memory strategies (the
   browser-driven direct download would save the video file as-is), and
   fails with a clear error when the video has no decodable audio track.
+- **Also save audio** (per-row toggle) — keeps the video *and* adds a
+  separate audio file, in one click. The video is primary and keeps its own
+  extension; the audio file reuses the same decode + encode path above (so
+  the *Audio format*, bitrate and ID3-tag settings apply to it). The button
+  is labeled **Video + Audio**. If the audio track cannot be decoded, the
+  video still counts as saved and the audio failure is surfaced.
 - **Audio format** — **WAV** (16-bit PCM, the zero-dependency default) or
   **MP3**, encoded in the service worker with the bundled [lamejs](https://github.com/chr15m/lamejs)
   encoder (`vendor/lame.min.js` — no CDN, no online service). MP3 files
@@ -171,20 +177,41 @@ Each video row in the popup has, next to the download button:
   video). It defaults to the setting above and is deliberately temporary:
   it resets to the setting every time the popup is reopened or the list
   is re-scanned.
+- **also-audio toggle** — save the video *and* a separate audio file in one
+  click. The video is primary (it keeps its own extension); the background
+  then decodes the audio track and saves a `.wav`/`.mp3` alongside it. If
+  the audio track cannot be decoded, the video still counts as saved and the
+  audio failure is surfaced on the button. It is mutually exclusive with the
+  audio toggle (a video has one primary output) and temporary, like it.
 - **full capture toggle** — stream rows (MSE/HLS/DASH) only. Overrides the
   global *full capture for MSE streams* setting for that one download:
   check it to drive the player through the whole timeline before shipping
   the capture. Same temporary semantics as the audio toggle.
+- **🖼 save thumbnail** — saves the row's decoded first frame as a JPEG,
+  named after the video (`<name>.jpg`). The download-folder / conflict /
+  save-as settings apply, just like a video save.
+- **CC save subtitles** — offered only when the video exposes subtitle
+  tracks. Reads the tracks' cues from the page and saves each one as
+  WebVTT (`.vtt`), one file per track (`<name>.<lang>.vtt` when there is
+  more than one).
+- **source picker** — a dropdown, offered only when a `<video>` has more
+  than one selectable source (`currentSrc`, its `src`, and each `<source>`
+  child). Without it the first source is taken silently; with it you choose
+  which one to download.
 - **✎ rename** — inline edit of the derived filename for that one
   download. It wins over the pattern and the built-in rules, dies with
   the row (never persisted), and the filename badge follows it.
+- **select checkbox** — include this row in *Download all*. When any row is
+  checked, *Download all* starts only the checked idle rows; when none are,
+  it keeps the old "all idle rows" behavior — so a batch is never
+  all-or-nothing.
 - **Cancel** — while a download is in flight, the row's button turns into
   an enabled **Cancel**. It stops whatever is running for that video (a
   full-capture drive, the chunk stream, the browser-driven download, or the
   background fetch), and — unlike a failure — a cancel never falls through
   to the next download strategy.
-- **Download all** (header, ⬇) — starts every idle row with the
-  configured concurrency.
+- **Download all** (header, ⬇) — starts every idle row (or only the
+  selected ones, when any are checked) with the configured concurrency.
 
 ## Filenames
 
