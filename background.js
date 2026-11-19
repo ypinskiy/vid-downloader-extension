@@ -223,25 +223,86 @@ function isCancelMessage(e) {
 	return /cancel/i.test(String((e && e.message) || e || ''));
 }
 
-async function notifyDownload(filename, ok, error) {
+/** Translate a raw error (a downloads-API code such as SERVER_FORBIDDEN,
+    an HTTP status, or a free-form message) into a sentence a user can act
+    on, so the notification explains WHAT happened and — for a server
+    refusal — the likely reason instead of a bare code. */
+function describeError(error) {
+	const raw = String((error && error.message) || error || '').trim();
+	const F = (s) => s[0].toUpperCase() + s.slice(1);
+	// Chrome downloads API error codes (bare, or embedded in a sentence).
+	const codes = {
+		SERVER_FORBIDDEN: 'the server refused the download (HTTP 403 — the site is blocking this request; it may need a fresh page, a login, or a different quality/source)',
+		SERVER_RETURNED_403_ERROR: 'the server refused the download (HTTP 403 — the site is blocking this request; it may need a fresh page, a login, or a different quality/source)',
+		SERVER_UNAUTHORIZED: 'the server refused the download (HTTP 401 — it requires authentication)',
+		FILE_NO_SPACE: 'there is not enough free space in the download folder',
+		FILE_TOO_BIG: 'the file is too large to download',
+		IDENTITY_FAILURE: 'the site failed its security check (a certificate problem)',
+		NETWORK_EMPTY: 'no network connection was available',
+		NETWORK_CHANGED: 'the network changed while the download was running',
+		CANNOT_RESUME: 'the download could not be resumed',
+	};
+	for (const code of Object.keys(codes)) {
+		if (raw.toUpperCase().includes(code)) return F(codes[code]) + '.';
+	}
+	// Any path that surfaced an explicit HTTP status.
+	const m = raw.match(/HTTP\s+(\d{3})/i);
+	if (m) {
+		const code = m[1];
+		if (code === '403') return F(codes.SERVER_FORBIDDEN) + '.';
+		if (code === '401') return F(codes.SERVER_UNAUTHORIZED) + '.';
+		if (code === '404') return `The server could not find the file (HTTP ${code} — the link may have expired).`;
+		if (code === '410') return `The server says the resource is gone (HTTP ${code} — the link has expired).`;
+		if (code === '429') return `The server is rate-limiting (HTTP ${code} — wait a moment and retry).`;
+		if (code === '503') return `The server is temporarily unavailable (HTTP ${code} — try again later).`;
+		return `The server refused the download (HTTP ${code}).`;
+	}
+	return raw || 'unknown error';
+}
+
+/** videoId -> timestamp of its last failure notice. One failed download
+    can be reported from two places (the background's own paths and the
+    content script's backstop) within the SAME message round-trip —
+    milliseconds apart — so a short window dedups that double report while
+    still letting a deliberate RETRY (a later user action) notify again. */
+const recentFailureNotices = new Map();
+const FAILURE_NOTICE_WINDOW_MS = 5000;
+
+/** Claim the failure-notice slot for a video. Returns false when a notice
+    for the same video went out within the window (dedup: skip). */
+function claimFailureNotice(videoId) {
+	if (videoId == null) return true;
+	const t = recentFailureNotices.get(videoId);
+	if (t != null && Date.now() - t < FAILURE_NOTICE_WINDOW_MS) return false;
+	recentFailureNotices.set(videoId, Date.now());
+	return true;
+}
+
+async function notifyDownload(filename, ok, error, videoId) {
 	try {
+		// A FAILED download is a critical event the user must not miss (a
+		// closed popup would hide it), so it is always surfaced when we are
+		// allowed to notify — the "notify on complete" setting only gates
+		// the COMPLETED notice. A canceled download (a deliberate user stop)
+		// stays quiet.
 		const s = await getSettings();
-		if (!s.notifyOnComplete) return;
+		if (ok && !s.notifyOnComplete) return;
+		if (!ok && isCancelMessage(error)) return;
 		if (typeof chrome === 'undefined' || !chrome.notifications
 			|| typeof chrome.notifications.create !== 'function') return;
 		if (chrome.permissions && typeof chrome.permissions.contains === 'function') {
 			const granted = await chrome.permissions.contains({ permissions: ['notifications'] });
 			if (!granted) return; // not enabled yet: stay silent
 		}
-		if (!ok && isCancelMessage(error)) return;
+		if (!ok && !claimFailureNotice(videoId)) return; // already noticed
 		const name = String(filename || 'video').split(/[\\/]/).pop() || 'video';
 		const id = `dl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 		chrome.notifications.create(id, {
 			type: 'basic',
 			iconUrl: 'icons/icon-on-128.png',
 			title: ok ? 'Download complete' : 'Download failed',
-			message: ok ? name : `${name}: ${String(error || 'unknown error')}`,
-			priority: 1,
+			message: ok ? name : `${name}: ${describeError(error)}`,
+			priority: ok ? 1 : 2,
 		}).catch(() => { });
 	} catch { /* notifications are best-effort: never break the save */ }
 }
@@ -383,6 +444,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 		return;
 	}
 
+	if (msg.type === 'downloadFailedNotify' && sender.tab) {
+		// Backstop from the content script: the download failed on a path
+		// the background never completed itself (a blob:/data: fetch that
+		// never reached a save, a dropped chunk stream, ...). The background
+		// dedups against its own failure notice for the same video, so the
+		// user sees at most ONE notification for one failed download.
+		notifyDownload(
+			String(msg.filename || 'video'),
+			false,
+			String(msg.error || 'Download failed'),
+			msg.videoId != null ? msg.videoId : null,
+		);
+		return;
+	}
+
 	if (msg.type === 'downloadDirect') {
 		// The folder setting is applied here (and in saveBlob() for the
 		// other paths): the filename is relative to the browser's download
@@ -476,7 +552,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 					}
 				})
 				.catch((e) => {
-					notifyDownload(wanted, false, errMsg(e));
+					// A failed direct download is INTERMEDIATE: the content
+					// script falls back to the page fetch and then the
+					// background fetch, any of which may still succeed. The
+					// FINAL failure (all paths exhausted) is notified by the
+					// downloadViaBackground / saveBlob paths and the content
+					// script's backstop — notifying here would raise a false
+					// alarm whenever a fallback recovers.
 					sendResponse({ ok: false, error: errMsg(e) });
 				})
 				.finally(() => {
@@ -583,8 +665,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 		(async () => {
 			beginTransfer();
 			if (videoId != null) bgFetchByVideo.set(videoId, cancelFlag);
+			const filename = String(msg.filename || 'video');
 			try {
 				if (!(await ensureHostPermission())) {
+					notifyDownload(filename, false, 'No permission to fetch the video from the extension.', videoId);
 					sendResponse({ ok: false, error: 'No permission to fetch the video from the extension.' });
 					return;
 				}
@@ -592,8 +676,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 				// knows the video's title and the page's host.
 				const tags = { title: msg.title || null, artist: msg.host || null };
 				sendResponse(await backgroundFetchDownload(
-					String(msg.url || ''), String(msg.filename || 'video'), report, audioOnly, alsoAudio, videoId, cancelFlag, tags));
+					String(msg.url || ''), filename, report, audioOnly, alsoAudio, videoId, cancelFlag, tags));
 			} catch (e) {
+				// A throw here is a PRE-save failure (the fetch itself was
+				// refused — e.g. HTTP 403 — or the body was empty) and the
+				// FINAL one: the content script only reaches this path after
+				// its own attempts failed. Surface it so a closed popup
+				// does not hide the error (the content script's backstop
+				// dedups against this notice).
+				notifyDownload(filename, false, errMsg(e), videoId);
 				sendResponse({ ok: false, error: errMsg(e) });
 			} finally {
 				if (videoId != null) bgFetchByVideo.delete(videoId);
@@ -760,9 +851,21 @@ chrome.runtime.onConnect.addListener((port) => {
 			// Final progress push so the popup's bar reaches the final
 			// value (mid-stream pushes are throttled and may lag).
 			pushProgress(job.frameId, job.videoId, job.received, job.total);
-			finishJob(job).then((result) => {
-				try { port.postMessage(result); } catch { }
-			}).finally(dropJob);
+			finishJob(job).then(
+				(result) => {
+					try { port.postMessage(result); } catch { }
+				},
+				(e) => {
+					// A save / encode failure (e.g. the audio track could
+					// not be decoded): report the error so the content
+					// script settles the row as "Retry" instead of hanging
+					// on a result that would never arrive, and surface it
+					// (the content script's backstop dedups against this
+					// notice for the same video).
+					notifyDownload(job.filename, false, errMsg(e), job.videoId);
+					try { port.postMessage({ type: 'result', ok: false, error: errMsg(e) }); } catch { }
+				},
+			).finally(dropJob);
 		} else if (msg.type === 'cancel') {
 			dropJob();
 			try { port.disconnect(); } catch { }
@@ -1088,10 +1191,12 @@ async function saveBlob(blob, filename, videoId) {
 			throw new Error((item && item.error) || 'The download was interrupted (the server may have blocked it)');
 		}
 		if (state === 'canceled') throw new Error('Download was canceled.');
-		notifyDownload(filename, true);
+		notifyDownload(filename, true, null, videoId);
 		return { ok: true, state };
 	} catch (e) {
-		notifyDownload(filename, false, errMsg(e));
+		// A failed save is FINAL (the bytes were already in hand) — the
+		// content script's backstop dedups against this notice.
+		notifyDownload(filename, false, errMsg(e), videoId);
 		return { ok: false, error: errMsg(e) };
 	} finally {
 		if (videoId != null) browserDlByVideo.delete(videoId);

@@ -1073,6 +1073,23 @@
 			entry.status.error = (e && e.message) || String(e);
 			console.warn(`[video-dl content] download failed: "${entry.status.filename}" — ${entry.status.error}`);
 			announceDownloadState(entry);
+			// Backstop notification: this catch is the single place where a
+			// download's FINAL failure is known (every strategy has been
+			// exhausted), so a failed download must reach the user even when
+			// the background never completed a save to notify about (a
+			// blob:/data: fetch that failed, a dropped chunk stream). The
+			// background dedups against its own notice for the same video,
+			// and a canceled download (a deliberate stop) stays quiet.
+			if (!isCanceledError(e)) {
+				try {
+					chrome.runtime.sendMessage({
+						type: 'downloadFailedNotify',
+						videoId: entry.id,
+						filename: entry.status.filename,
+						error: entry.status.error,
+					}).catch(() => { });
+				} catch { /* no background to notify */ }
+			}
 			throw e;
 		}
 	}

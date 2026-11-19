@@ -143,9 +143,11 @@ const download = async (env) => {
 	assert.strictEqual(resp.ok, false, 'all attempts failed');
 	assert.match(resp.error, /direct blocked/, 'error should carry the direct-download failure');
 	assert.match(resp.error, /bg blocked/, 'error should carry the last fallback failure');
+	// The final failure also asks the background for a user notification
+	// (downloadFailedNotify), so a closed popup cannot hide it.
 	assert.deepStrictEqual(env.calls,
-		['videoDownloadState', 'downloadDirect', 'downloadViaBackground', 'videoDownloadState'],
-		'state announcements bookend the attempts, even on failure');
+		['videoDownloadState', 'downloadDirect', 'downloadViaBackground', 'videoDownloadState', 'downloadFailedNotify'],
+		'state announcements bookend the attempts, and the final failure is notified');
 	console.log('3) all paths fail  ->  error mentions both attempts  OK');
 }
 

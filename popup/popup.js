@@ -1204,6 +1204,33 @@ async function ensureHostPermission() {
 	return hostPermRequest;
 }
 
+/** A FAILED download is always worth a system notification (a closed
+    popup would hide the error) — but that needs the optional
+    "notifications" permission. chrome.permissions.request only works from
+    a user gesture, so ask inside the Download click, seconds before a
+    failure could need it. One prompt: concurrent asks (download-all) are
+    coalesced into one, and Chrome remembers the decision afterwards. */
+let notifyPermRequest = null;
+async function ensureNotifyPermission() {
+	if (notifyPermRequest) return notifyPermRequest;
+	notifyPermRequest = (async () => {
+		try {
+			if (chrome.permissions && typeof chrome.permissions.request === 'function') {
+				if (await chrome.permissions.contains({ permissions: ['notifications'] })) return true;
+				const granted = !!(await chrome.permissions.request({ permissions: ['notifications'] }));
+				log(granted ? 'notifications permission granted' : 'notifications permission declined');
+				return granted;
+			}
+		} catch (e) {
+			log('notifications permission request failed:', (e && e.message) || e);
+			return false;
+		} finally {
+			notifyPermRequest = null;
+		}
+	})();
+	return notifyPermRequest;
+}
+
 /* ---------------- per-row saves: thumbnail / subtitles ----------------
    These reuse the background's saveFile handler (the same chrome.downloads
    funnel as a video, so the folder / conflict / save-as settings apply).
@@ -1381,6 +1408,12 @@ async function downloadRow(btn, row, video) {
 		if (video.kind === 'url' && /^https?:/i.test(video.src || '')) {
 			await ensureHostPermission();
 		}
+		// A failure of this download is ALWAYS notified (a closed popup
+		// would hide it) when the optional notifications permission is
+		// available — ask for it now, while this click is still a user
+		// gesture, seconds before a failure could need it. Fire-and-forget:
+		// the download itself does not depend on it.
+		ensureNotifyPermission().catch(() => { });
 
 		const resp = await chrome.tabs.sendMessage(
 			activeTab.id,

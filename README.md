@@ -146,13 +146,19 @@ found and hidden instead of "no videos found".
 
 ### Notifications
 
-- **Notify me when a download finishes or fails** — off by default. A system
-  notification is shown when a download completes or fails, so a closed
-  popup does not hide an error (the filename is in the message; a failure
-  also carries the reason). Downloads you cancel yourself stay quiet. This
-  uses the *optional* `notifications` permission — turning the toggle on
-  asks for it once; if you decline, the setting stays saved but no
-  notification is shown (the worker checks the permission at save time).
+- **A failed download is always notified.** The moment every download path
+  has been exhausted (server refusal such as HTTP 403, a dropped save, a
+  broken stream, …) a system notification is shown naming the file and the
+  reason — translated from codes like `SERVER_FORBIDDEN` into plain
+  language — so a closed popup cannot hide the error. Downloads you cancel
+  yourself stay quiet.
+- **Notify me when a download finishes** — off by default. Adds a
+  "Download complete" notification for successful saves (the toggle only
+  gates the *success* notice; failures are always notified).
+- Both use the *optional* `notifications` permission. The extension asks
+  for it once when a download starts (or when you turn the toggle on); if
+  you decline, the extension stays saved but no notification is shown (the
+  worker checks the permission at save time).
 
 ### Blocked sites
 
@@ -256,9 +262,11 @@ audio format, with the site-folder subfolder prefixed on top.
 - `tabs` — read the active tab.
 - `webNavigation` — keep the icon badge accurate when frames navigate.
 - `alarms` — keep the service worker alive while a download is in flight.
-- **Optional:** `notifications` — shown only when you turn on *notify me
-  when a download finishes or fails*; the worker checks it at save time and
-  stays silent without it.
+- **Optional:** `notifications` — a *failed* download is always announced
+  with it (so a closed popup can't hide the error), and a *completed*
+  download is announced when you also turn on the "notify on finish"
+  toggle; the worker checks it at save time and stays silent without it.
+  The extension asks for it once when a download starts (a user gesture).
 - **Optional:** access to `http(s)://*/*` — used for the background-fetch
   path (step 4 above), for generating thumbnails of cross-origin videos
   (the page's canvas is tainted for them), and for reporting the file size

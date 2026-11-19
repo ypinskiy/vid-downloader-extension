@@ -174,13 +174,15 @@
 			<label class="check">
 				<input id="notifyOnComplete" type="checkbox" />
 				<span class="check-text">
-					<span class="check-label">Notify me when a download finishes or fails</span>
+					<span class="check-label">Notify me when a download finishes</span>
 					<span class="desc">
-						A system notification is shown when a download completes or
-						fails, so a closed popup does not hide an error. Downloads you
-						cancel yourself stay quiet. Uses the optional
-						"notifications" permission — enabling this toggle asks for it
-						once.
+						A system notification is shown when a download completes.
+						A <strong>failed</strong> download is always notified (a
+						closed popup would hide the error), so this toggle only
+						adds the "done" notice. Downloads you cancel yourself stay
+						quiet. Uses the optional "notifications" permission — the
+						extension asks for it once when a download starts, or when
+						you enable this toggle.
 					</span>
 				</span>
 			</label>

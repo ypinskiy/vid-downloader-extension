@@ -1089,6 +1089,47 @@ function startChunkJob(env, { jobId, filename = 'clip.mp4', videoId, audioOnly =
 	console.log('27-29) notifications  ->  quiet on cancel, off, and without permission  OK');
 }
 
+// 29a) a background fetch the server REFUSES (HTTP 403 — the
+//      "Direct download failed (SERVER_FORBIDDEN) ... Fetch failed:
+//      HTTP 403" case): a "Download failed" notification with a
+//      human-readable reason, even with the completion toggle OFF
+//      (failures are always noticed), and the content script's backstop
+//      for the same video must not produce a second one
+{
+	const pageFetch = async () => ({ ok: false, status: 403 });
+	const env = makeBgEnv({ pageFetch }); // notifyOnComplete unset (off)
+	let response = null;
+	env.callMessage({ type: 'downloadViaBackground', url: MP4, filename: 'clip.mp4', videoId: 'v403' },
+		(r) => { response = r; });
+	await flush();
+	assert(response && response.ok === false, 'the 403 is an error response');
+	assert.match(response.error, /HTTP 403/);
+	assert.strictEqual(env.notificationCalls.length, 1, 'failure is notified even with the toggle off');
+	assert.strictEqual(env.notificationCalls[0].options.title, 'Download failed');
+	assert(env.notificationCalls[0].options.message.includes('clip.mp4'), 'the file name is in the message');
+	assert(/HTTP 403/.test(env.notificationCalls[0].options.message), 'the status is explained');
+	// the content script's backstop for the SAME video must dedup
+	env.callMessage({ type: 'downloadFailedNotify', videoId: 'v403', filename: 'clip.mp4',
+		error: 'Direct download failed (SERVER_FORBIDDEN) and the fallbacks failed too: Fetch failed: HTTP 403' }, () => { });
+	await flush();
+	assert.strictEqual(env.notificationCalls.length, 1, 'the backstop dedups against the first notice');
+	console.log('29a) refused background fetch  ->  one friendly "Download failed" notice  OK');
+}
+
+// 29b) ... and the bare downloads-API code (SERVER_FORBIDDEN) is
+//      translated to the same human-readable 403 reason
+{
+	const env = makeBgEnv();
+	env.callMessage({ type: 'downloadFailedNotify', videoId: 'vcode', filename: 'clip.mp4',
+		error: 'SERVER_FORBIDDEN' }, () => { });
+	await flush();
+	assert.strictEqual(env.notificationCalls.length, 1, 'one notification');
+	assert.strictEqual(env.notificationCalls[0].options.title, 'Download failed');
+	assert(/HTTP 403/.test(env.notificationCalls[0].options.message), 'the bare code is translated to the 403 reason');
+	assert(/refus|block/i.test(env.notificationCalls[0].options.message), 'a likely reason is suggested');
+	console.log('29b) SERVER_FORBIDDEN code  ->  translated in the notice  OK');
+}
+
 // 30) the site blocklist keeps the icon off: an allowed host still lights
 //     it up (with the badge count), a subdomain of a listed host does not
 {
