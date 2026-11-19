@@ -36,7 +36,8 @@ function makeFakeAudio() {
 }
 
 function makeBgEnv({ folder = '', fakeAudio = null, pageFetch = null, extraSettings = null, lamejs = null,
-	senderUrl = null, tabUrl = null, notifGranted = true } = {}) {
+	senderUrl = null, tabUrl = null, notifGranted = true,
+	fetchFilename = 'server-forced.mp4', jobConnectTimeoutMs = null } = {}) {
 	const sent = [];
 	const changeListeners = [];
 	const progressListeners = [];
@@ -99,7 +100,7 @@ function makeBgEnv({ folder = '', fakeAudio = null, pageFetch = null, extraSetti
 				removeListener: (fn) => { const i = progressListeners.indexOf(fn); if (i >= 0) progressListeners.splice(i, 1); },
 			},
 			search: async ({ id }) => [{ id }],
-			fetch: async (id) => ({ id, filename: 'server-forced.mp4' }), // forces the rename path
+			fetch: async (id) => ({ id, filename: fetchFilename }), // default forces the rename path
 			update: async (id, props) => { updateCalls.push(props); return { id }; },
 		},
 	};
@@ -129,6 +130,7 @@ function makeBgEnv({ folder = '', fakeAudio = null, pageFetch = null, extraSetti
 	}
 	if (pageFetch) sandbox.fetch = pageFetch;
 	if (lamejs) sandbox.lamejs = lamejs; // stands in for vendor/lame.min.js
+	if (jobConnectTimeoutMs) sandbox.__JOB_CONNECT_TIMEOUT_MS = jobConnectTimeoutMs;
 	vm.createContext(sandbox);
 	vm.runInContext(BG, sandbox);
 
@@ -156,9 +158,11 @@ function makeBgEnv({ folder = '', fakeAudio = null, pageFetch = null, extraSetti
 				name: 'videoStream',
 				jobId,
 				postMessages: [],
+				disconnected: false,
 				onMessage: { addListener: (fn) => { port._onMessage = fn; } },
 				onDisconnect: { addListener: () => { } },
 				postMessage: (m) => port.postMessages.push(m),
+				disconnect: () => { port.disconnected = true; },
 			};
 			for (const fn of connectListeners) fn(port);
 			return port;
@@ -489,7 +493,7 @@ function assertWav(w, { size, dataSize, channels, sampleRate } = {}) {
 const CS = readFileSync(new URL('../content/content.js', import.meta.url), 'utf8');
 
 function makeContentEnv({
-	pageFetch,
+	pageFetch = null,
 	directResponse = { ok: false, error: 'direct blocked' },
 	streamResult = { type: 'result', ok: true },
 	settings = null,
@@ -498,7 +502,7 @@ function makeContentEnv({
 	duration = NaN,        // a finite timeline lets the full-capture drive run
 	buffered = null,       // [start, end] of one buffered range
 	realTimers = false,    // real setTimeout: the drive's sleeps actually elapse
-}) {
+} = {}) {
 	const sent = [];
 	const onMessageListeners = [];
 	const windowListeners = {};
@@ -1299,4 +1303,75 @@ function startChunkJob(env, { jobId, filename = 'clip.mp4', videoId, audioOnly =
 	console.log('37) options reset  ->  the new settings return to their safe defaults  OK');
 }
 
+// 38) A direct download whose fetched name is just our name with Chrome's
+//     uniquify suffix ("v (1).mp4") is a "keep both" collision rename, NOT
+//     a server Content-Disposition override — it must not be renamed back
+{
+	const env = makeBgEnv({ folder: FOLDER, fetchFilename: 'v (1).mp4' });
+	let response = null;
+	env.callMessage({ type: 'downloadDirect', url: MP4, filename: 'v.mp4', videoId: 'v38' },
+		(r) => { response = r; });
+	await flush();
+	assert.strictEqual(env.downloadCalls[0].filename, `${FOLDER}/v.mp4`, 'subfolder prefixed');
+	env.fireState(5, 'complete');
+	await flush();
+	assert(response && response.ok === true, 'still completes');
+	assert.strictEqual(env.updateCalls.length, 0, 'no rename back over the collision name');
+	console.log('38) uniquify collision  ->  Chrome\'s "v (1).mp4" is kept, no rename  OK');
+}
+
+// 39) a stored download folder containing ".." cannot escape the download
+//     directory (the background re-validates what the options page saved)
+{
+	const env = makeBgEnv({ folder: '../../evil' });
+	env.callMessage({ type: 'downloadDirect', url: MP4, filename: 'v.mp4' }, () => { });
+	await flush();
+	assert.strictEqual(env.downloadCalls[0].filename, 'evil/v.mp4',
+		"'..' segments dropped, real segments kept");
+	console.log('39) folder with ".."  ->  traversal segments dropped  OK');
+}
+
+// 40) a chunk job whose stream port never connects is dropped after the
+//     grace period (a leaked job would pin the keep-alive alarm forever);
+//     a late port is refused
+{
+	const env = makeBgEnv({ jobConnectTimeoutMs: 40 });
+	env.callMessage({ type: 'downloadStart', jobId: 'j40', total: 8,
+		mime: 'video/mp4', filename: 'clip.mp4', videoId: 'v40' }, () => { });
+	assert.strictEqual(env.downloadCalls.length, 0, 'nothing saved yet');
+	// Let the grace period elapse — the content script never connected.
+	await new Promise((r) => setTimeout(r, 80));
+	const port = env.openStreamPort('j40');
+	assert.strictEqual(port.disconnected, true, 'the late port is refused (job dropped)');
+	console.log('40) job TTL  ->  a job with no stream port is dropped  OK');
+}
+
+// 41) subtitle cues on a second boundary: the VTT timestamp must not round
+//     into 4 digits (59.99996 s -> 1:00.000, NOT the invalid 0:59.1000)
+{
+	const env = makeContentEnv();
+	await flush(); // list built (v1 exists)
+	env.videoEl.textTracks = [{
+		label: 'English',
+		language: 'en',
+		mode: 'disabled',
+		readyState: 1, // cues loaded
+		cues: [{ startTime: 0, endTime: 59.99996, text: 'hi' }],
+		addEventListener: () => { },
+		removeEventListener: () => { },
+	}];
+	const resp = await env.send({ type: 'getSubtitles', id: 'v1' });
+	assert(resp && resp.ok === true, 'subtitles answered');
+	assert.strictEqual(resp.subs.length, 1, 'one track');
+	const vtt = resp.subs[0].text;
+	assert(vtt.includes('00:00.000 --> 01:00.000'),
+		`expected "00:00.000 --> 01:00.000" in: ${JSON.stringify(vtt)}`);
+	assert(!/\.1000\b/.test(vtt), 'no 4-digit milliseconds anywhere');
+	console.log('41) vttTime carry-over  ->  59.99996 s serializes as 01:00.000  OK');
+}
+
 console.log('\nall settings tests passed');
+// Test 33's real-timers environment leaves a real THUMB_WAIT_MS timer
+// running in its sandbox; exit explicitly so the suite does not linger
+// until that timer fires.
+process.exit(0);

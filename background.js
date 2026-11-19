@@ -21,6 +21,16 @@ const jobs = new Map();
 const jobByVideo = new Map();
 /** jobId -> its stream port (for cancel) */
 const portsByJob = new Map();
+/** jobId -> timer that drops a job whose stream port never connects. A
+    leaked job would keep activeTransfers > 0 and pin the keep-alive
+    alarm (and the whole service worker) alive for the rest of the
+    worker's life, so it must not outlive a missing content script. */
+const jobConnectTimers = new Map();
+/** Grace period for the content script to open its stream port after
+    downloadStart. Overridable from tests via a sandbox global. */
+const JOB_CONNECT_TIMEOUT_MS = (typeof __JOB_CONNECT_TIMEOUT_MS === 'number' && __JOB_CONNECT_TIMEOUT_MS > 0)
+	? __JOB_CONNECT_TIMEOUT_MS
+	: 60 * 1000;
 /** videoId -> chrome.downloads id of an in-flight browser save (for cancel) */
 const browserDlByVideo = new Map();
 /** videoId -> { cancelled } flag for an in-flight background fetch */
@@ -74,14 +84,18 @@ async function getSettings() {
 /** Prefix the configured subfolder (empty = the browser's default
     download location). chrome.downloads filenames are relative to the
     download directory, use forward slashes on every platform, and
-    subfolders are created on the fly. */
+    subfolders are created on the fly. The folder is re-validated HERE
+    as well (the options page sanitizes it too, but the background is the
+    last line of defense: a stored value may be stale or hand-edited) —
+    only real path segments survive, so '..' and '.' cannot resolve
+    outside the download directory. */
 async function withDownloadFolder(filename) {
 	const { downloadFolder } = await getSettings();
 	const folder = String(downloadFolder || '')
 		.replace(/\\/g, '/')
-		.replace(/^\/+/, '')
-		.replace(/\/+/g, '/')
-		.replace(/\/+$/, '');
+		.split('/')
+		.filter((p) => p && p !== '.' && p !== '..')
+		.join('/');
 	return folder ? `${folder}/${String(filename)}` : String(filename);
 }
 
@@ -393,12 +407,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 				try {
 					const item = await chrome.downloads.fetch(id);
 					const actual = String((item && item.filename) || '').split(/[\\/]/).pop() || '';
-					if (actual && actual !== wanted) {
-						// Update to the full (folder-prefixed) path so the
-						// rename keeps the configured subfolder.
-						await chrome.downloads.update(id, { filename });
-						console.log(`[video-dl bg] server forced "${actual}" -> renamed to "${wanted}"`);
+					if (!actual || actual === wanted) return;
+					// A name that is just our wanted name with a uniquify
+					// suffix ("clip (1).mp4") is Chrome's "keep both"
+					// collision rename, NOT a server Content-Disposition
+					// override. Renaming it back would collide with the
+					// file that already exists (and silently defeat the
+					// uniquify conflict action), so leave it.
+					const stem = (n) => String(n).replace(/\.[a-z0-9]{2,5}$/i, '').toLowerCase();
+					if (stem(actual).replace(/\s+\(\d+\)$/, '') === stem(wanted)) {
+						console.log(`[video-dl bg] kept Chrome's uniquified name "${actual}" (collision rename, not a server override)`);
+						return;
 					}
+					// Update to the full (folder-prefixed) path so the
+					// rename keeps the configured subfolder.
+					await chrome.downloads.update(id, { filename });
+					console.log(`[video-dl bg] server forced "${actual}" -> renamed to "${wanted}"`);
 				} catch (e) {
 					console.warn('[video-dl bg] could not enforce filename:', e);
 				}
@@ -409,6 +433,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 			// error and the content script can fall back to another path. The
 			// keep-alive covers the whole transfer (see syncKeepalive).
 			beginTransfer();
+			console.log(`[video-dl bg] direct download started: "${msg.url}" -> "${filename}"`);
 			// While the browser runs the download, relay its live progress to
 			// the popup (the content script cannot see it — the download lives
 			// in the browser, not the page). Guarded: some Chromium builds have
@@ -435,6 +460,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 					if (onProgress) chrome.downloads.onProgress.addListener(onProgress);
 					try {
 						const state = await waitDownloadState(id, DIRECT_DOWNLOAD_WAIT_MS);
+						console.log(`[video-dl bg] direct download settled: state=${state} (id=${id})`);
 						if (state === 'interrupted') {
 							const item = (await chrome.downloads.search({ id }).catch(() => [])).find((d) => d.id === id);
 							throw new Error((item && item.error) || 'The download was interrupted (the server may have blocked it)');
@@ -510,6 +536,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 		});
 		if (msg.videoId != null) jobByVideo.set(msg.videoId, msg.jobId);
 		beginTransfer();
+		// The content script must now open its stream port. If it never
+		// does (the page navigated/reloaded in that window), the job —
+		// and the activeTransfer it holds — would leak forever (see
+		// jobConnectTimers). A real port cancels this timer on connect.
+		const connectTimer = setTimeout(() => {
+			jobConnectTimers.delete(msg.jobId);
+			if (portsByJob.has(msg.jobId)) return; // connected in the meantime
+			console.warn(`[video-dl bg] job ${msg.jobId} never connected its stream port — dropping it (page gone?)`);
+			const j = jobs.get(msg.jobId);
+			if (j && j.videoId != null) jobByVideo.delete(j.videoId);
+			if (jobs.delete(msg.jobId)) endTransfer();
+		}, JOB_CONNECT_TIMEOUT_MS);
+		jobConnectTimers.set(msg.jobId, connectTimer);
 		sendResponse({ ok: true });
 	}
 
@@ -679,12 +718,27 @@ chrome.runtime.onConnect.addListener((port) => {
 	}
 	const job = jobs.get(port.jobId);
 	portsByJob.set(port.jobId, port);
+	// The port is in: cancel the never-connected cleanup timer.
+	const connectTimer = jobConnectTimers.get(port.jobId);
+	if (connectTimer) {
+		clearTimeout(connectTimer);
+		jobConnectTimers.delete(port.jobId);
+	}
+	console.log(`[video-dl bg] stream port connected for job ${port.jobId} (${job.received} bytes received so far)`);
 
 	const dropJob = () => {
 		portsByJob.delete(port.jobId);
+		const pendingConnect = jobConnectTimers.get(port.jobId);
+		if (pendingConnect) {
+			clearTimeout(pendingConnect);
+			jobConnectTimers.delete(port.jobId);
+		}
 		const j = jobs.get(port.jobId);
 		if (j && j.videoId != null) jobByVideo.delete(j.videoId);
-		if (jobs.delete(port.jobId)) endTransfer();
+		if (jobs.delete(port.jobId)) {
+			endTransfer();
+			console.log(`[video-dl bg] job ${port.jobId} dropped (${job.received} bytes received)`);
+		}
 	};
 
 	port.onMessage.addListener((msg) => {
@@ -948,6 +1002,7 @@ function spliceMp4Head(head, moov) {
     audio track is decoded and a .wav is saved instead; with `alsoAudio`,
     the video AND a separate audio file are saved (see saveMediaBlob). */
 async function backgroundFetchDownload(url, filename, report, audioOnly, alsoAudio, videoId, cancelFlag, tags) {
+	console.log(`[video-dl bg] background fetch started: "${url}" -> "${filename}"${audioOnly ? ' (audio only)' : ''}${alsoAudio ? ' (video + audio)' : ''}`);
 	const signal = (cancelFlag && cancelFlag.signal) || undefined;
 	let res;
 	try {
@@ -1015,6 +1070,7 @@ async function backgroundFetchDownload(url, filename, report, audioOnly, alsoAud
     download is tracked so a cancel request can stop it. */
 async function saveBlob(blob, filename, videoId) {
 	const objectUrl = URL.createObjectURL(blob);
+	console.log(`[video-dl bg] saving blob as "${filename}" (${blob.size} bytes)`);
 	try {
 		const s = await getSettings();
 		const id = await chrome.downloads.download({
@@ -1026,6 +1082,7 @@ async function saveBlob(blob, filename, videoId) {
 		// Track it so a cancel request can stop the in-flight save.
 		if (videoId != null) browserDlByVideo.set(videoId, id);
 		const state = await waitDownloadState(id);
+		console.log(`[video-dl bg] save of "${filename}" settled: state=${state}`);
 		if (state === 'interrupted') {
 			const item = (await chrome.downloads.search({ id }).catch(() => [])).find((d) => d.id === id);
 			throw new Error((item && item.error) || 'The download was interrupted (the server may have blocked it)');
@@ -1077,8 +1134,12 @@ async function decodeAudioTrack(blob) {
 		throw new Error('Audio extraction is not supported in this browser.');
 	}
 	try {
-		return await ctx.decodeAudioData(arrayBuffer);
+		const audio = await ctx.decodeAudioData(arrayBuffer);
+		const durSec = (typeof audio.duration === 'number') ? audio.duration : (audio.length / audio.sampleRate);
+		console.log(`[video-dl bg] audio track decoded: ${durSec.toFixed(1)} s, ${audio.numberOfChannels} channel(s), ${audio.sampleRate} Hz`);
+		return audio;
 	} catch (e) {
+		console.warn('[video-dl bg] audio decode failed:', (e && e.message) || e);
 		throw new Error('Could not extract audio from this video (no decodable audio track?): '
 			+ ((e && e.message) || e));
 	} finally {
@@ -1130,6 +1191,7 @@ function encodeWav(audio) {
 			off += 2;
 		}
 	}
+	console.log(`[video-dl bg] WAV encoded: ${out.byteLength} bytes`);
 	return new Blob([out], { type: 'audio/wav' });
 }
 
@@ -1171,13 +1233,17 @@ function encodeMp3(audio, bitrateKbps) {
 	push(enc.flush());
 
 	const total = blocks.reduce((n, b) => n + b.length, 0);
-	if (!total) throw new Error('MP3 encoding produced no data.');
+	if (!total) {
+		console.warn('[video-dl bg] MP3 encoding produced no data');
+		throw new Error('MP3 encoding produced no data.');
+	}
 	const out = new Uint8Array(total);
 	let o = 0;
 	for (const b of blocks) {
 		out.set(new Uint8Array(b.buffer, b.byteOffset, b.length), o);
 		o += b.length;
 	}
+	console.log(`[video-dl bg] MP3 encoded: ${total} bytes @ ${bitrateKbps} kbps`);
 	return new Blob([out], { type: 'audio/mpeg' });
 }
 
@@ -1296,6 +1362,7 @@ async function saveVideoAndAudio(blob, filename, videoId, tags) {
     is applied by saveBlob either way, and `videoId` lets a cancel request
     stop the in-flight save. */
 async function saveMediaBlob(blob, filename, audioOnly, videoId, tags, alsoAudio = false) {
+	console.log(`[video-dl bg] saving media "${filename}" — mode: ${alsoAudio ? 'video + audio' : audioOnly ? 'audio only' : 'video'}`);
 	if (alsoAudio) return saveVideoAndAudio(blob, filename, videoId, tags);
 	if (!audioOnly) return saveBlob(blob, filename, videoId);
 	const audio = await encodeAudioBlob(blob, tags);
@@ -1304,9 +1371,12 @@ async function saveMediaBlob(blob, filename, audioOnly, videoId, tags, alsoAudio
 
 async function finishJob(job) {
 	const blob = new Blob(job.parts, { type: job.mime });
+	console.log(`[video-dl bg] stream job finished: ${job.parts.length} chunk(s), ${job.received} bytes -> saving "${job.filename}"`);
 	job.parts.length = 0; // the blob owns the bytes now
-	return saveMediaBlob(blob, job.filename, job.audioOnly, job.videoId,
+	const result = await saveMediaBlob(blob, job.filename, job.audioOnly, job.videoId,
 		{ title: job.title, artist: job.host }, job.alsoAudio);
+	console.log(`[video-dl bg] stream job saved: ok=${!!(result && result.ok)}${result && result.error ? ` error=${result.error}` : ''}${result && result.audioError ? ` audioError=${result.audioError}` : ''}`);
+	return result;
 }
 
 function waitDownloadState(id, timeoutMs = 5 * 60 * 1000) {

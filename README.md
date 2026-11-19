@@ -136,6 +136,14 @@ found and hidden instead of "no videos found".
   toggle that overrides this setting for that one download (see below).
   The player's mute, rate, and pause state are restored afterwards.
 
+  **Capture cap (1.5 GiB).** To keep memory bounded, a MediaSource
+  capture stops accumulating at 1.5 GiB. A stream longer than that is
+  saved as a **partial capture** — the first 1.5 GiB, playable, but not the
+  whole file. The popup says so: the status bar reports the capture as
+  PARTIAL, and the saved button's hover note explains the cap. (The cap
+  only applies to MSE/blob streams held in memory; direct-file downloads
+  stream straight to disk and are not capped.)
+
 ### Notifications
 
 - **Notify me when a download finishes or fails** — off by default. A system

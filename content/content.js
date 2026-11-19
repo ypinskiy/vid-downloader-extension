@@ -36,7 +36,13 @@
 			return;
 		}
 		if (d.type !== 'mse-chunk') return;
-		if (rec.bytes + d.data.byteLength > MAX_CAPTURED_BYTES) { rec.truncated = true; return; }
+		if (rec.bytes + d.data.byteLength > MAX_CAPTURED_BYTES) {
+			if (!rec.truncated) {
+				rec.truncated = true;
+				console.warn('[video-dl content] MSE capture hit the 1.5 GiB cap — this stream will be saved as a PARTIAL capture');
+			}
+			return;
+		}
 		rec.chunks.push(d.data);
 		rec.bytes += d.data.byteLength;
 	};
@@ -933,13 +939,19 @@
 	   A track that yields nothing is dropped, so the popup only gets real
 	   content to save. */
 
-	/** A WebVTT timestamp from seconds (h:mm:ss.mmm, hours only when > 0). */
+	/** A WebVTT timestamp from seconds (h:mm:ss.mmm, hours only when > 0).
+	    Rounding is done on the TOTAL milliseconds first: rounding the
+	    fractional part in isolation can carry over (59.99996 s -> ms 1000),
+	    which is not a valid WebVTT timestamp (the spec is h:mm:ss.mmm with
+	    ms 000-999) and breaks strict parsers. */
 	function vttTime(t) {
 		t = Math.max(0, Number(t) || 0);
-		const ms = Math.round((t % 1) * 1000);
-		const s = Math.floor(t % 60);
-		const m = Math.floor(t / 60) % 60;
-		const h = Math.floor(t / 3600);
+		const totalMs = Math.round(t * 1000);
+		const ms = totalMs % 1000;
+		const totalSec = Math.floor(totalMs / 1000);
+		const s = totalSec % 60;
+		const m = Math.floor(totalSec / 60) % 60;
+		const h = Math.floor(totalSec / 3600);
 		const p2 = (n) => String(n).padStart(2, '0');
 		return `${h ? p2(h) + ':' : ''}${p2(m)}:${p2(s)}.${String(ms).padStart(3, '0')}`;
 	}
@@ -1053,11 +1065,13 @@
 			entry.status.state = 'done';
 			entry.status.source = (extra && extra.source) || null;
 			entry.status.truncated = !!(extra && extra.truncated);
+			console.log(`[video-dl content] download finished: "${entry.status.filename}" via ${entry.status.source}${entry.status.truncated ? ' (PARTIAL capture)' : ''}`);
 			announceDownloadState(entry);
 			return extra;
 		} catch (e) {
 			entry.status.state = 'error';
 			entry.status.error = (e && e.message) || String(e);
+			console.warn(`[video-dl content] download failed: "${entry.status.filename}" — ${entry.status.error}`);
 			announceDownloadState(entry);
 			throw e;
 		}
@@ -1083,6 +1097,7 @@
 		//    also-audio save it saves the video AND a separate audio file.
 		const rec = src.startsWith('blob:') ? mseStore.get(src) : undefined;
 		if (rec && rec.chunks.length) {
+			console.log(`[video-dl content] strategy 1 (MediaSource capture, ${rec.bytes} bytes${rec.truncated ? ', TRUNCATED at the 1.5 GiB cap' : ''}) for "${filename}"`);
 			// Full capture (opt-in per video / settings): drive the player
 			// through the remaining timeline first, so the MediaSource ends
 			// up with the whole stream, not just what was buffered. A cancel
@@ -1116,11 +1131,13 @@
 			// to decode the audio track): fetch the bytes here and let the
 			// background decode the audio track at the end.
 			if (audioOnly || alsoAudio) {
+				console.log(`[video-dl content] strategy 2a (page fetch + audio decode; audioOnly=${audioOnly}, alsoAudio=${alsoAudio}) for "${filename}"`);
 				try {
 					const result = await fetchAndShip(src, filename, entry.id, report, audioOnly, entry, alsoAudio);
 					return withAudioError({ ok: true, source: 'fetch' }, result);
 				} catch (e) {
 					if (isCanceledError(e)) throw e; // canceled: no fallbacks
+					console.warn(`[video-dl content] page fetch for audio save failed (${(e && e.message) || e}) — falling back to background fetch`);
 					// Cross-origin fetch blocked (CORS) -> the background
 					// fetches the URL in the extension context and decodes
 					// the audio track there. title / host ride along for the
@@ -1144,6 +1161,7 @@
 				}
 			}
 
+			console.log(`[video-dl content] strategy 2 (browser direct download) for "${filename}"`);
 			let directErr = null;
 			try {
 				const resp = await chrome.runtime.sendMessage({
@@ -1157,6 +1175,7 @@
 			// A canceled direct download is final: the user does not want
 			// the file, so the fallbacks must not start downloading it.
 			if (directErr && isCanceledError(directErr)) throw new Error(directErr);
+			console.warn(`[video-dl content] direct download failed (${directErr}) — falling back to page fetch`);
 
 			// 3) Fallback: fetch from the page context (best Referer
 			//    fidelity, keeps cookies) and ship the bytes to the
@@ -1166,6 +1185,7 @@
 				return { ok: true, source: 'fetch' };
 			} catch (e) {
 				if (isCanceledError(e)) throw e; // canceled: no fallbacks
+				console.warn(`[video-dl content] page fetch failed (${(e && e.message) || e}) — falling back to background fetch`);
 				// 4) Cross-origin fetch blocked (CORS) -> let the background
 				//    fetch the URL in the extension context. Saving via an
 				//    object URL there guarantees our filename. title / host
@@ -1192,6 +1212,7 @@
 		//    audioOnly / alsoAudio flags ride downloadStart, as on the
 		//    other paths).
 		if (src.startsWith('blob:') || src.startsWith('data:')) {
+			console.log(`[video-dl content] strategy 5 (page fetch of ${src.slice(0, 5)}: URL) for "${filename}"`);
 			const result = await fetchAndShip(src, filename, entry.id, report, audioOnly, entry, alsoAudio);
 			return withAudioError({ ok: true, source: src.startsWith('blob:') ? 'blob' : 'fetch' }, result);
 		}

@@ -609,6 +609,10 @@ function applyStatusToButton(btn, status) {
 		btn.disabled = true;
 		btn.classList.add('done');
 		btn.title = st.filename || '';
+		// A capture that hit the 1.5 GiB MSE cap is incomplete: the row
+		// still shows "Saved" (the bytes captured are real and playable),
+		// but the hover note says the capture is PARTIAL.
+		if (st.truncated) btn.title += `${btn.title ? ' — ' : ''}PARTIAL capture (the 1.5 GiB stream cap was hit)`;
 	} else if (st.state === 'error') {
 		btn.textContent = 'Retry';
 		btn.classList.add('error');
@@ -882,7 +886,11 @@ function buildFilename(video) {
    blob:/MSE videos instead get their frame pushed in by the content
    script (see the videoThumbnailReady listener). */
 
-const thumbRetries = new Map(); // video.id -> { url, thumb }
+// Keyed by "frameId:vidId", NOT the bare video id: the bare id repeats
+// across frames (v1 in frame 0 and v1 in frame 1 are different elements)
+// and would clobber each other here, so a permission grant would retry
+// only one of the pending thumbnails.
+const thumbRetries = new Map(); // "frameId:vidId" -> { url, thumb }
 
 /* Fetch sizes for the background thumbnail path:
    step 1 — small head; enough for faststart MP4s / WebM.
@@ -897,8 +905,9 @@ const THUMB_STEPS = [
 
 function maybeFetchThumbnail(video, thumb) {
 	if (!thumb || !(video.kind === 'url' && /^https?:/i.test(video.src || ''))) return;
-	thumbRetries.set(video.id, { url: video.src, thumb });
-	fetchThumbnail(video.id, video.src, thumb);
+	const key = progressKey(video.frameId, video.id);
+	thumbRetries.set(key, { url: video.src, thumb });
+	fetchThumbnail(key, video.src, thumb);
 }
 
 async function requestThumbBytes(url, step) {
@@ -1116,12 +1125,15 @@ chrome.permissions.onAdded.addListener(() => {
    thumbnails); the size badge appears as soon as the answer arrives, and
    stays absent when the server does not say. */
 
-const sizeRetries = new Map(); // video.id -> { url, badges }
+// Same "frameId:vidId" key as thumbRetries (see the note there): the bare
+// video id repeats across frames and would clobber pending probes.
+const sizeRetries = new Map(); // "frameId:vidId" -> { url, badges }
 
 function maybeFetchSize(video, badges) {
 	if (!badges) return;
-	sizeRetries.set(video.id, { url: video.src, badges });
-	fetchSize(video.id, video.src, badges);
+	const key = progressKey(video.frameId, video.id);
+	sizeRetries.set(key, { url: video.src, badges });
+	fetchSize(key, video.src, badges);
 }
 
 async function requestSize(url) {
@@ -1268,8 +1280,9 @@ async function getThumbnailDataUrl(video, thumb) {
 	}
 	if (video.kind === 'url' && /^https?:/i.test(video.src || '') && thumb) {
 		// Reuse the late-thumbnail path: it fetches the prefix, decodes a
-		// first frame and swaps it into the img.
-		await fetchThumbnail(video.id, video.src, thumb);
+		// first frame and swaps it into the img. (Same "frameId:vidId"
+		// key as the retry map, so its delete() cleans up the right entry.)
+		await fetchThumbnail(progressKey(video.frameId, video.id), video.src, thumb);
 		const img = thumb.querySelector('img');
 		if (img && img.src && /^data:/i.test(img.src)) return img.src;
 	}
@@ -1376,12 +1389,24 @@ async function downloadRow(btn, row, video) {
 		);
 		log('download response:', resp);
 		if (!resp || !resp.ok) throw new Error((resp && resp.error) || 'Download failed');
+		// (The button's partial-capture note is set below; the
+		// applyStatusToButton note covers the PUSH path — a popup that is
+		// reopened mid-download settles from the content script's state.)
 		applyStatusToButton(btn, { state: 'done', filename });
 		// "Also save audio": the video is saved, but the audio track may have
 		// failed to decode — surface that (the button stays "saved").
 		if (resp.audioError) {
 			btn.title = `Video saved. Audio: ${resp.audioError}`;
 			setStatus(`Saved "${filename}", but the audio track could not be saved: ${resp.audioError}`);
+		}
+		// A stream capture that hit the 1.5 GiB MSE cap is incomplete — the
+		// saved file only contains what was captured before the cap. The
+		// button stays "saved", but the hover note and status say so.
+		if (resp.truncated) {
+			btn.title = btn.title
+				? `${btn.title} PARTIAL capture: the 1.5 GiB stream cap was hit.`
+				: `PARTIAL capture: the 1.5 GiB stream cap was hit (the file is incomplete).`;
+			setStatus(`Saved "${filename}", but the capture is PARTIAL — the 1.5 GiB stream cap was hit and the rest of the stream was dropped.`);
 		}
 		finishProgressBar(row, 'done');
 	} catch (err) {
