@@ -69,6 +69,13 @@ const DEFAULT_SETTINGS = {
 	// Blocked sites: the content script / popup / icon logic all read
 	// this; the worker uses it to keep the icon off and ignore counts.
 	blockedSites: [],
+	// UI mode: where the video list is shown — the toolbar popup (the
+	// default) or the docked side panel. The worker switches
+	// chrome.action's popup on/off and opens the panel on icon click.
+	uiMode: 'popup', // 'popup' | 'sidePanel'
+	// Live mode: the content script pushes newly appearing videos to the
+	// open popup (the worker relays them, tagged with the frame id).
+	liveMode: false,
 };
 
 async function getSettings() {
@@ -191,6 +198,10 @@ refreshBlockedHosts();
 if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
 	chrome.storage.onChanged.addListener((changes, area) => {
 		if (area !== 'local' || !changes.settings) return;
+		// Switching popup <-> side panel applies immediately (no reload).
+		if (changes.settings.newValue && 'uiMode' in changes.settings.newValue) {
+			applyUiMode().catch(() => { });
+		}
 		refreshBlockedHosts().then(async () => {
 			// The list may have changed under open tabs: a newly blocked
 			// one must lose its icon immediately.
@@ -206,6 +217,114 @@ if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged)
 				}
 			} catch { /* tabs API unavailable */ }
 		}).catch(() => { });
+	});
+}
+
+/* ---------------- UI mode: popup vs. side panel ----------------
+   The uiMode setting picks where the video list lives: the classic
+   toolbar popup (the default) or the docked side panel. The panel is a
+   shell page (sidepanel/sidepanel.html) that embeds the SAME popup page,
+   so both modes share one UI. Switching works by toggling the action's
+   popup: with a popup set, an icon click opens it; with the popup
+   removed, action.onClicked fires and we open the side panel for the
+   current tab. Every API is guarded — the test sandboxes (and a
+   hand-built environment) may lack them — and the manifest's
+   default_popup keeps the default mode working with no worker help. */
+async function applyUiMode() {
+	if (typeof chrome === 'undefined' || !chrome.action) return;
+	const s = await getSettings();
+	const sidePanel = s.uiMode === 'sidePanel';
+	try {
+		if (typeof chrome.action.setPopup === 'function') {
+			const p = chrome.action.setPopup({
+				popup: sidePanel ? null : 'popup/popup.html',
+			});
+			if (p && typeof p.catch === 'function') p.catch(() => { });
+		}
+	} catch { /* setPopup unavailable: the manifest default stands */ }
+}
+
+if (typeof chrome !== 'undefined' && chrome.action
+	&& chrome.action.onClicked && typeof chrome.action.onClicked.addListener === 'function') {
+	// Fires only when the action has NO popup — i.e. uiMode is sidePanel
+	// (applyUiMode removed it). Open the panel for this tab.
+	chrome.action.onClicked.addListener((tab) => {
+		const tabId = tab && tab.id != null ? tab.id : undefined;
+		try {
+			if (chrome.sidePanel && typeof chrome.sidePanel.open === 'function') {
+				const p = chrome.sidePanel.open({ tabId });
+				if (p && typeof p.catch === 'function') p.catch(() => { });
+				return;
+			}
+		} catch { /* fall through to the tab fallback */ }
+		// No sidePanel API (older Chrome / restricted environment): open
+		// the same UI in a normal tab rather than doing nothing.
+		try {
+			const t = chrome.tabs.create({ url: chrome.runtime.getURL('popup/popup.html') });
+			if (t && typeof t.catch === 'function') t.catch(() => { });
+		} catch { }
+	});
+}
+
+applyUiMode().catch(() => { });
+
+/* ---------------- right-click context menu ----------------
+   "Download video" and "Save as audio only" on <video> elements. The
+   worker cannot tell which FRAME the user right-clicked in, so on click
+   it broadcasts to every frame of the tab; the frame that DID receive
+   the right-click carries a fresh context-menu mark (a capture-phase
+   contextmenu listener in the content script) and runs the download —
+   the other frames answer "no-mark" and are ignored. Download failures
+   notify through the normal backstop path (the content script's
+   downloadFailedNotify), so no extra notification logic is needed here. */
+function createContextMenu() {
+	if (typeof chrome === 'undefined' || !chrome.contextMenus) return;
+	try {
+		const create = (id, title) =>
+			chrome.contextMenus.create({ id, title, contexts: ['video'] });
+		const done = () => {
+			create('pvd-download', 'Download video');
+			create('pvd-audio', 'Save as audio only');
+		};
+		if (typeof chrome.contextMenus.removeAll === 'function') chrome.contextMenus.removeAll(done);
+		else done();
+	} catch { /* contextMenus unavailable: the popup is the only UI */ }
+}
+
+createContextMenu();
+
+if (typeof chrome !== 'undefined' && chrome.contextMenus
+	&& chrome.contextMenus.onClicked && typeof chrome.contextMenus.onClicked.addListener === 'function') {
+	chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+		if (!tab || tab.id == null) return;
+		const audioOnly = info.menuItemId === 'pvd-audio';
+		// Enumerate the tab's frames; fall back to the top frame when the
+		// API is unavailable (single-frame tabs are the common case).
+		let frames = [{ frameId: 0 }];
+		try {
+			if (chrome.webNavigation && typeof chrome.webNavigation.getAllFrames === 'function') {
+				const all = await chrome.webNavigation.getAllFrames({ tabId: tab.id });
+				if (Array.isArray(all) && all.length) frames = all;
+			}
+		} catch { /* keep the top frame */ }
+		const results = await Promise.allSettled(frames.map((f) =>
+			chrome.tabs.sendMessage(
+				tab.id,
+				{ type: 'contextMenuDownload', audioOnly },
+				{ frameId: f.frameId },
+			).then((r) => ({ ok: !!(r && r.ok), error: r && r.error })))
+		);
+		if (results.some((r) => r.status === 'fulfilled' && r.value && r.value.ok)) return; // a frame took it
+		// Nobody handled it (e.g. the content script is missing). If every
+		// answer was a real error — most notably "the extension is
+		// disabled on this site" — say so; "no-mark" from a frame that
+		// wasn't right-clicked is not an error to surface.
+		const errors = results
+			.filter((r) => r.status === 'fulfilled' && r.value && r.value.error && r.value.error !== 'no-mark')
+			.map((r) => r.value.error);
+		if (errors.length) {
+			notifyDownload('video', false, errors[0], null);
+		}
 	});
 }
 
@@ -440,6 +559,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 			frameId: senderFrameId(sender),
 			id: msg.id,
 			status: msg.status,
+		}).catch(() => { });
+		return;
+	}
+
+	if (msg.type === 'videoLiveAdded' && sender.tab) {
+		// Live mode: a content script saw a NEW <video> element on the
+		// page and pushed its snapshot. Relay it to the open popup (the
+		// same frame-tagging pattern as the thumbnails — video ids repeat
+		// across frames) and let it append a row without re-rendering.
+		// Failing means no popup is open — nothing to do (a later open
+		// lists the video normally).
+		chrome.runtime.sendMessage({
+			type: 'videoLiveAdded',
+			frameId: senderFrameId(sender),
+			video: msg.video,
 		}).catch(() => { });
 		return;
 	}

@@ -17,22 +17,40 @@
 	} catch { pageHost = ''; }
 
 	/* ---------- MediaSource capture (filled by the MAIN-world hook) ---------- */
-	const mseStore = new Map(); // blobUrl -> { mimeType, chunks, bytes, truncated }
+	const mseStore = new Map(); // blobUrl -> { mimeType, mimeTypes, chunks, bytes, truncated }
+	// Page-level DRM flag: the MAIN-world hook sets it the moment the page
+	// asks the browser for a media key system (EME). It cannot say WHICH
+	// player — only that something on the page is DRM-protected, so every
+	// row of the page carries the warning.
+	let drmDetected = false;
 
 	// Named (not inline) so the site-blocklist shutdown can remove it:
 	// on a blocked page captured segments must not reach the background.
 	const onMseMessage = (event) => {
 		if (event.source !== window) return;
 		const d = event.data;
-		if (!d || typeof d !== 'object' || d.__pv !== HOOK_TAG || !d.blobUrl) return;
+		if (!d || typeof d !== 'object' || d.__pv !== HOOK_TAG) return;
+
+		// Page-level DRM flag — it carries no blobUrl, so it is handled
+		// BEFORE the per-blob bookkeeping below.
+		if (d.type === 'drm-detected') {
+			drmDetected = true;
+			return;
+		}
+		if (!d.blobUrl) return;
 
 		let rec = mseStore.get(d.blobUrl);
 		if (!rec) {
-			rec = { mimeType: null, chunks: [], bytes: 0, truncated: false };
+			rec = { mimeType: null, mimeTypes: [], chunks: [], bytes: 0, truncated: false };
 			mseStore.set(d.blobUrl, rec);
 		}
 		if (d.type === 'mse-type') {
-			if (d.mimeType) rec.mimeType = d.mimeType;
+			if (d.mimeType) {
+				rec.mimeType = d.mimeType; // the last one: the row's display MIME
+				// Keep the full set (video + audio buffers): the popup's
+				// codec badge and the "has audio" check read it.
+				if (!rec.mimeTypes.includes(d.mimeType)) rec.mimeTypes.push(d.mimeType);
+			}
 			return;
 		}
 		if (d.type !== 'mse-chunk') return;
@@ -80,6 +98,8 @@
 			subtitleCount: 0, // textTracks.length: subtitles offered in the popup
 			kind: 'unknown',
 			mime: null,
+			mimeTypes: [],   // every SourceBuffer type seen (popup codec / audio badges)
+			hasAudio: null,  // true / false / null (unknown until metadata or types arrive)
 			size: null,
 			duration: null,
 			title: 'video',
@@ -111,9 +131,10 @@
 			const kind = classify(src);
 			let size = null;
 			let mime = null;
+			let mimeTypes = [];
 			if (kind === 'blob') {
 				const rec = mseStore.get(src);
-				if (rec) { size = rec.bytes || null; mime = rec.mimeType; }
+				if (rec) { size = rec.bytes || null; mime = rec.mimeType; mimeTypes = rec.mimeTypes || []; }
 			}
 			const cands = collectTitleCandidates(video);
 			const poster = (video.getAttribute('data-poster') || '').trim() || video.poster || null;
@@ -139,7 +160,20 @@
 			entry.src = src;
 			entry.kind = kind;
 			entry.mime = mime;
+			entry.mimeTypes = mimeTypes;
 			entry.size = size;
+			/* Does it carry an audio track? The popup disables the audio
+			   options up front when the answer is "no". blob:/MSE: an
+			   audio/* SourceBuffer type means yes; types seen but none
+			   audio means no; no types recorded yet means unknown (null).
+			   Direct file: audioTracks — but only once the metadata has
+			   loaded (readyState >= 1); before that it reads 0 even for a
+			   file that has audio, so that is "unknown", not "no". */
+			entry.hasAudio = kind === 'blob'
+				? (mimeTypes.some((m) => String(m || '').toLowerCase().startsWith('audio/'))
+					? true
+					: (mimeTypes.length ? false : null))
+				: (video.readyState >= 1 ? !!(video.audioTracks && video.audioTracks.length) : null);
 			entry.duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : null;
 			entry.title = cands.length ? cands[0].text : `Video ${index}`;
 			entry.titleFromPage = cands.length > 0;
@@ -165,6 +199,30 @@
 		}
 	}
 
+	/** Plain (serializable) snapshot of ONE entry — the shape of a list
+	    row and of a live-mode push (the popup renders both with makeRow). */
+	function snapshotOne(entry) {
+		return {
+			id: entry.id,
+			title: entry.title,
+			titleFromPage: entry.titleFromPage,
+			titleCandidates: entry.titleCandidates,
+			src: entry.src,
+			sources: entry.sources, // every selectable source (popup picker)
+			hasSubtitles: entry.subtitleCount > 0, // textTracks exist
+			kind: entry.kind,
+			mime: entry.mime,
+			mimeTypes: entry.mimeTypes, // codec badge / audio detection (popup)
+			hasAudio: entry.hasAudio,   // true / false / null (unknown)
+			drm: drmDetected,           // page-level EME flag
+			size: entry.size,
+			duration: entry.duration,
+			resolution: entry.width && entry.height ? `${entry.width}x${entry.height}` : null,
+			thumbnail: entry.thumbnail,
+			status: { ...entry.status },
+		};
+	}
+
 	/** Plain (serializable) snapshot of the current state — what
 	    `listVideos` sends to the popup. `hiddenCount` is how many of the
 	    page's videos the "hide hidden videos" filter excluded, so the popup
@@ -174,22 +232,7 @@
 		let hiddenCount = 0;
 		for (const entry of videoState.values()) {
 			if (listPrefs.hideHidden && entry.isHidden) { hiddenCount++; continue; }
-			out.push({
-				id: entry.id,
-				title: entry.title,
-				titleFromPage: entry.titleFromPage,
-				titleCandidates: entry.titleCandidates,
-				src: entry.src,
-				sources: entry.sources, // every selectable source (popup picker)
-				hasSubtitles: entry.subtitleCount > 0, // textTracks exist
-				kind: entry.kind,
-				mime: entry.mime,
-				size: entry.size,
-				duration: entry.duration,
-				resolution: entry.width && entry.height ? `${entry.width}x${entry.height}` : null,
-				thumbnail: entry.thumbnail,
-				status: { ...entry.status },
-			});
+			out.push(snapshotOne(entry));
 		}
 		return { videos: out, hiddenCount };
 	}
@@ -528,12 +571,33 @@
 	   wait on a storage read, and a change from the options page arrives
 	   through the onChanged listener below. */
 	let listPrefs = { hideHidden: false, hideDuplicates: false };
+	// The rest of the settings the content script needs: live mode (push
+	// new videos to the open popup) and the naming / audio options the
+	// right-click context-menu download applies (the popup is not
+	// involved on that path, so it reads them here — same values, the
+	// options page wrote them once).
+	let pageSettings = {
+		liveMode: false,
+		fullCapture: false,
+		audioOnly: false,
+		audioFormat: 'wav',
+		siteFolders: false,
+		filenamePattern: '',
+	};
 
 	function setListPrefs(s) {
 		s = s && typeof s === 'object' ? s : {};
 		listPrefs = {
 			hideHidden: !!s.hideHidden,
 			hideDuplicates: !!s.hideDuplicates,
+		};
+		pageSettings = {
+			liveMode: !!s.liveMode,
+			fullCapture: !!s.fullCapture,
+			audioOnly: !!s.audioOnly,
+			audioFormat: s.audioFormat === 'mp3' ? 'mp3' : 'wav',
+			siteFolders: !!s.siteFolders,
+			filenamePattern: typeof s.filenamePattern === 'string' ? s.filenamePattern : '',
 		};
 	}
 
@@ -588,7 +652,32 @@
 			if (siteBlocked) return; // off on this site: no badge
 			refreshVideoState(); // keep the in-memory list in step with the DOM
 			chrome.runtime.sendMessage({ type: 'videosChanged', count: countVisibleVideos() }).catch(() => { });
+			pushLiveAdditions(); // live mode: new rows for the open popup
 		}, 250);
+	}
+
+	/* ---------- live mode ----------
+	   With live mode on, the list the popup sees keeps growing: whenever
+	   the video set changes, every NEW entry is pushed (through the
+	   background, which tags it with this frame's id) and the popup appends
+	   a row for it without re-rendering. The diff is against the previous
+	   snapshot, so a plain re-scan (a refresh, a settings change) pushes
+	   nothing. The "hide hidden" filter applies to the pushes too — the
+	   popup would drop such rows anyway. */
+	let lastSeenIds = null; // Set of entry ids in the last snapshot
+
+	function pushLiveAdditions() {
+		const ids = new Set(videoState.keys());
+		const prev = lastSeenIds;
+		lastSeenIds = ids;
+		if (!pageSettings.liveMode || !prev) return; // first pass: the initial list already carries them
+		for (const entry of videoState.values()) {
+			if (prev.has(entry.id)) continue; // not new
+			if (listPrefs.hideHidden && entry.isHidden) continue; // the popup would hide it
+			try {
+				chrome.runtime.sendMessage({ type: 'videoLiveAdded', video: snapshotOne(entry) }).catch(() => { });
+			} catch { /* no background (tests) */ }
+		}
 	}
 
 	const observer = new MutationObserver((mutations) => {
@@ -1239,6 +1328,82 @@
 
 	/* ---------- message API used by the popup ---------- */
 
+	/* ---------- right-click context menu ----------
+	   The background creates the menu items ("Download video",
+	   "Save as audio only") and, when one is clicked, broadcasts a
+	   contextMenuDownload message to the tab's frames (it cannot tell
+	   which frame the user right-clicked in). The frame that DID get the
+	   right-click marks the <video> under the cursor first — a
+	   capture-phase contextmenu listener — and only a frame with a fresh
+	   mark acts on the message; the others ignore it. The download then
+	   runs through the SAME downloadVideo() path a popup row uses (same
+	   strategies, same progress), with the filename from the shared
+	   naming rules (shared/naming.js is loaded before this script) so a
+	   right-click save is named exactly like a row save. */
+	let contextMark = null; // { entry, t } — the entry under the last right-click
+	const CONTEXT_MARK_TTL = 10000; // a click older than this is a different action
+
+	try {
+		document.addEventListener('contextmenu', (event) => {
+			// Walk up from the exact target: players wrap the <video> in
+			// overlays, and the right-click can land on any of them.
+			let el = event && event.target;
+			while (el && el.nodeType === 1) {
+				if (el.tagName === 'VIDEO') {
+					contextMark = { entry: entryFor(el), t: Date.now() };
+					return;
+				}
+				el = el.parentElement;
+			}
+			// The right-click was not on a video (the menu items only show
+			// on videos anyway) — drop a stale mark so a click racing an
+			// old right-click cannot hit the wrong element.
+			contextMark = null;
+		}, true);
+	} catch { /* no document.addEventListener (test sandboxes) */ }
+
+	/** The tab's title + hostname — the {title}/{host} context for the
+	    shared naming rules (a row download gets the same values from the
+	    popup). A content script in a cross-origin iframe still sees the
+	    TOP tab's values, which is what the popup would use too. */
+	async function tabContext() {
+		try {
+			if (typeof chrome !== 'undefined' && chrome.tabs && typeof chrome.tabs.query === 'function') {
+				const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+				const tab = tabs && tabs[0];
+				if (tab) {
+					let host = '';
+					try { host = new URL(tab.url || '').hostname; } catch { }
+					return { tabTitle: tab.title || '', tabHostname: host || pageHost };
+				}
+			}
+		} catch { /* fall through */ }
+		return { tabTitle: '', tabHostname: pageHost };
+	}
+
+	/** The name a right-click download asks for: the shared rules (the
+	    configured pattern when set, else the built-in preference order),
+	    with the audio format's extension swapped in for "audio only" and
+	    the site subfolder prefixed when site folders are on — the same
+	    pieces finalFilename() applies in the popup. */
+	async function contextFilename(entry, audioOnly) {
+		const NAMING = (typeof globalThis !== 'undefined' ? globalThis : self).PageVideoDlNaming;
+		if (!NAMING) return 'video.mp4'; // shared script missing: a plain, safe name
+		const video = snapshotOne(entry);
+		video.index = '01';
+		const ext = NAMING.extensionFor(video.mime) || 'mp4';
+		const ctx = await tabContext();
+		let name;
+		if (pageSettings.filenamePattern.trim()) {
+			name = NAMING.expandFilenamePattern(video, ext, pageSettings.filenamePattern, ctx);
+		} else {
+			name = NAMING.buildFilename(video, ctx);
+		}
+		if (audioOnly) name = NAMING.ensureAudioName(name, pageSettings.audioFormat);
+		if (pageSettings.siteFolders && ctx.tabHostname) name = `${ctx.tabHostname}/${name}`;
+		return name;
+	}
+
 	chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 		if (!msg || typeof msg.type !== 'string') return;
 
@@ -1279,6 +1444,43 @@
 			downloadVideo(msg.id, msg)
 				.then((extra) => sendResponse({ ok: true, ...(extra || {}) }))
 				.catch((e) => sendResponse({ ok: false, error: e.message || String(e) }));
+			return true; // async response
+		}
+
+		if (msg.type === 'contextMenuDownload') {
+			// Right-click > Download video / Save as audio only. The
+			// background broadcasts to every frame of the tab — only this
+			// frame, the one the user right-clicked in, carries a fresh
+			// context menu mark; the others answer "no-mark" and the
+			// background reports the first success.
+			if (siteBlocked) {
+				sendResponse({ ok: false, error: 'The extension is disabled on this site.' });
+				return;
+			}
+			if (!contextMark || Date.now() - contextMark.t > CONTEXT_MARK_TTL) {
+				sendResponse({ ok: false, error: 'no-mark' });
+				return;
+			}
+			const entry = contextMark.entry;
+			contextMark = null; // consumed — a second click cannot replay it
+			// The failure-notice path below needs the notifications
+			// permission; ask now, while this is still a user gesture.
+			// Fire-and-forget: the download does not depend on it.
+			try {
+				if (chrome.permissions && typeof chrome.permissions.request === 'function') {
+					chrome.permissions.request({ permissions: ['notifications'] }).catch(() => { });
+				}
+			} catch { }
+			contextFilename(entry, !!msg.audioOnly)
+				.then((filename) =>
+					downloadVideo(entry.id, {
+						filename,
+						audioOnly: !!msg.audioOnly,
+						alsoAudio: false,
+						fullCapture: pageSettings.fullCapture,
+					}))
+				.then((extra) => sendResponse({ ok: true, ...(extra || {}) }))
+				.catch((e) => sendResponse({ ok: false, error: (e && e.message) || String(e) }));
 			return true; // async response
 		}
 

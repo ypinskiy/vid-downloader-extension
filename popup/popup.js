@@ -2,10 +2,23 @@
 
 const $ = (s) => document.querySelector(s);
 
-const MIME_EXT = {
-	'video/mp4': 'mp4', 'video/webm': 'webm', 'video/ogg': 'ogv',
-	'video/quicktime': 'mov', 'video/x-matroska': 'mkv', 'video/mpeg': 'mpg',
-};
+/* The filename rules are shared with the content script (the right-click
+   context menu must name a file exactly like a row download does) —
+   shared/naming.js is loaded before this file (popup.html) and attaches
+   the pure functions to globalThis. */
+const NAMING = (typeof globalThis !== 'undefined' ? globalThis : self).PageVideoDlNaming;
+const MIME_EXT = NAMING.MIME_EXT;
+
+/* Side panel detection: sidepanel/sidepanel.html embeds this page in an
+   iframe; a plain popup has no parent frame. In the panel the page lives
+   on (it is not closed when focus leaves), so it also re-scans on its own
+   when the tab or the page changes. */
+const IN_SIDE_PANEL = (() => {
+	try { return window.self !== window.top; } catch { return false; }
+})();
+if (IN_SIDE_PANEL) {
+	try { document.documentElement.classList.add('side-panel'); } catch { /* no documentElement (tests) */ }
+}
 
 let activeTab = null;
 let tabTitle = 'video';
@@ -23,6 +36,7 @@ let maxConcurrent = 1;    // Download-all pool size (1..4)
 let hideDuplicates = false; // collapse repeated sources (same file, several frames)
 let fullCapture = false; // drive MSE players through the whole stream (per-row toggle)
 let blockedSites = [];   // hosts where the extension is off (subdomains included)
+let liveMode = false;    // the list keeps growing: new videos are pushed in as they appear
 
 /* Small helper so all logs are easy to filter in DevTools */
 const log = (...args) => console.log('[video-dl popup]', ...args);
@@ -33,6 +47,31 @@ $('#settings').addEventListener('click', () => chrome.runtime.openOptionsPage())
 const downloadAllBtn = $('#downloadAll');
 if (downloadAllBtn) downloadAllBtn.addEventListener('click', downloadAll);
 main();
+
+/* The side panel outlives the page: it stays open when the user reloads
+   the page or switches tabs, and a plain popup would be closed by then
+   anyway — so only in the panel do we re-scan on our own (the refresh
+   button works in both). */
+if (IN_SIDE_PANEL) {
+	try {
+		if (chrome.tabs && typeof chrome.tabs.onUpdated === 'object' && chrome.tabs.onUpdated.addListener) {
+			chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
+				if (!info || info.status !== 'complete' || !tab) return;
+				if (!activeTab || tabId !== activeTab.id) return;
+				if (!/^https?:/i.test(tab.url || '')) return;
+				main();
+			});
+		}
+		if (chrome.tabs && typeof chrome.tabs.onActivated === 'object' && chrome.tabs.onActivated.addListener) {
+			chrome.tabs.onActivated.addListener((info) => {
+				chrome.tabs.query({ active: true, windowId: info.windowId }).then(([tab]) => {
+					if (!tab || (activeTab && tab.id === activeTab.id)) return;
+					main();
+				}).catch(() => { });
+			});
+		}
+	} catch { /* older Chrome: the refresh button still works */ }
+}
 
 async function loadSettings() {
 	try {
@@ -46,6 +85,7 @@ async function loadSettings() {
 		hideDuplicates = !!s.hideDuplicates; // hideHidden is applied by the content script
 		fullCapture = !!s.fullCapture; // default for the per-row stream toggle
 		blockedSites = Array.isArray(s.blockedSites) ? s.blockedSites : [];
+		liveMode = !!s.liveMode;
 		$('#audioNote').hidden = !audioOnly;
 		// The note names the format that will actually be saved.
 		const note = $('#audioNote');
@@ -283,6 +323,9 @@ function renderList(videos, filteredCount = 0) {
 	}
 	list.hidden = false;
 	hideEmpty();
+	// In live mode the page keeps being watched: the status line tells the
+	// user that rows will appear here without a re-scan.
+	if (liveMode) setStatus('Live: new videos are added to the list automatically');
 	log(`renderList: rendering ${videos.length} row(s)`);
 	for (const video of videos) {
 		log(`  row -> frameId=${video.frameId} id=${video.id} kind=${video.kind}` +
@@ -342,11 +385,29 @@ function makeRow(video) {
 	if (filenameBadgeEl.hidden) {
 		log(`filename badge hidden: "${filename}" repeats the title`);
 	}
+	/* Richer row metadata: besides kind / duration / size, the row now
+	   carries the decoded resolution, whether the video has an audio track
+	   (so an audio-only save can be ruled out UP FRONT instead of failing
+	   mid-download), the codecs detected in an MSE stream, and a DRM flag
+	   when the page uses EME (a captured stream of such a player would be
+	   encrypted garbage). All of it is reported by the content script;
+	   unknown values simply show no badge. */
 	const badges = document.createElement('div');
 	badges.className = 'badges';
 	badges.append(
 		badge(kindLabel(video.kind)),
 		...(video.duration ? [badge(formatDuration(video.duration))] : []),
+		...(video.resolution ? [badge(video.resolution, 'info')] : []),
+		...(video.hasAudio === true ? [badge('♪ audio', 'info')] : []),
+		...(video.hasAudio === false ? [badge('no audio', 'warn')] : []),
+		...(() => { const c = codecLabel(video.mimeTypes); return c ? [badge(c, 'info')] : []; })()
+	);
+	if (video.drm) {
+		const drm = badge('DRM', 'warn');
+		drm.title = 'This page uses DRM (EME). Stream data captured from a DRM-protected player is encrypted and will not play — only non-DRM videos on the page can be saved.';
+		badges.appendChild(drm);
+	}
+	badges.append(
 		...(video.size ? [badge(formatBytes(video.size), 'size')] : []),
 		filenameBadgeEl
 	);
@@ -403,6 +464,18 @@ function makeRow(video) {
 	const alsoSpan = document.createElement('span');
 	alsoSpan.textContent = 'also audio';
 	alsoToggle.append(alsoCb, alsoSpan);
+
+	/* A video the page reports as having NO audio track cannot yield an
+	   audio file — the decode step would always fail. Disable both audio
+	   options up front instead of letting the download fail with
+	   "no decodable audio track". */
+	if (video.hasAudio === false) {
+		audioCb.disabled = true;
+		audioCb.checked = false;
+		audioCb.title = 'This video has no audio track';
+		alsoCb.disabled = true;
+		alsoCb.title = 'This video has no audio track';
+	}
 
 	// Keep the button label in step; terminal states and the in-flight
 	// "Cancel" state keep their own labels.
@@ -535,6 +608,11 @@ function makeRow(video) {
 	// Progress bar below the video's row. Hidden unless this video is
 	// downloading (and briefly after, to show the end state). Its width
 	// tracks the real transfer — see the "download progress" section.
+	// Above the bar sits a one-line speed/ETA readout ("2.4 MB/s · 12s
+	// left"), shown only while there is something to say.
+	const progressMeta = document.createElement('div');
+	progressMeta.className = 'progress-meta';
+	progressMeta.hidden = true;
 	const progress = document.createElement('div');
 	progress.className = 'progress';
 	progress.hidden = true;
@@ -545,7 +623,7 @@ function makeRow(video) {
 	const children = [selCb, thumb, meta, audioToggle, alsoToggle];
 	if (fullCapToggle) children.push(fullCapToggle); // stream rows only
 	if (sourcePick) children.push(sourcePick);
-	children.push(extra, renameBtn, btn, renameWrap, progress);
+	children.push(extra, renameBtn, btn, renameWrap, progressMeta, progress);
 	li.append(...children);
 	if (video.status && video.status.state === 'downloading') {
 		startProgressBar(li);
@@ -706,100 +784,44 @@ function showSiteBlocked() {
 }
 
 /* ---------------- filename rules ----------------
-   Preference order:
+   The rules (sanitize / reserved names / built-in rules / pattern
+   expansion) live in shared/naming.js — the content script uses the SAME
+   implementation for the right-click context-menu download, so both name
+   a file identically (one code path, no drift). These are thin wrappers
+   that add the popup's context (tab title / hostname) and the
+   audio-format setting. Preference order:
 	 1. Name of the video, from nearby page elements (label / heading / ...)
 	 2. Name of the source file (only for directly linked files, not streams)
 	 3. Tab title
-	 4. Hostname + timestamp
-   The name "file" is never used. An extension is appended when missing. */
+	 4. Hostname + timestamp */
 
-const FORBIDDEN_BASES = new Set(['file']); // add other generic names here if needed
+const __sharedNaming = NAMING; // alias: the wrappers below delegate to it
 
-/* Names Windows refuses to create (with or without an extension), e.g.
-   "con.txt" is just as invalid as "con". */
-const RESERVED_BASES = new Set([
-	'con', 'prn', 'aux', 'nul',
-	...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `com${n}`),
-	...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `lpt${n}`),
-]);
-
-function sanitizeFilename(name) {
-	return (name || '')
-		.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '_')
-		.replace(/\s+/g, ' ')
-		.trim()
-		.slice(0, 150)
-		.replace(/[. ]+$/, ''); // Windows forbids trailing dots/spaces
-}
+function sanitizeFilename(name) { return __sharedNaming.sanitizeFilename(name); }
 
 /** Sanitized name, or null if empty / forbidden (rejects "file", "con.txt", "LPT1", ...) */
-function usableBase(name) {
-	const s = sanitizeFilename(name);
-	if (!s) return null;
-	const base = s.replace(/\.[a-z0-9]{2,5}$/i, '').toLowerCase();
-	if (FORBIDDEN_BASES.has(base) || RESERVED_BASES.has(base)) return null;
-	return s;
-}
+function usableBase(name) { return __sharedNaming.usableBase(name); }
 
-function extensionFor(mime) {
-	return MIME_EXT[(mime || '').split(';')[0].trim().toLowerCase()] || null;
-}
+function extensionFor(mime) { return __sharedNaming.extensionFor(mime); }
 
 /** The audio-only output format the settings page chose. */
 function audioExt() {
 	return audioFormat === 'mp3' ? 'mp3' : 'wav';
 }
 
-/** Swap the extension for the audio-only format (the background encodes
-    to it). Mirrors ensureAudioName in the background, so the name the
-    button shows is the name that lands on disk. */
-function ensureAudioName(filename, ext) {
-	const stem = String(filename || '').replace(/\.[a-z0-9]{2,5}$/i, '').trim();
-	return (stem || 'audio') + '.' + ext;
-}
+function ensureAudioName(filename, ext) { return __sharedNaming.ensureAudioName(filename, ext); }
 
 /** `name` sanitized and checked against the forbidden/reserved names,
     with a file extension appended when it has none; null when the name
     is unusable. */
-function nameWithExt(name, ext) {
-	const base = usableBase(name);
-	if (!base) return null;
-	return /\.[a-z0-9]{2,5}$/i.test(base) ? base : base + '.' + ext;
-}
+function nameWithExt(name, ext) { return __sharedNaming.nameWithExt(name, ext); }
 
-/** Expand the configured filename pattern for this video. Tokens:
-    {title} {host} {frame} {date} {time} {resolution} {duration} {size}
-    {index} {ext} — anything else is kept verbatim. {frame} is the host
-    of the frame the video lives in (= {host} for the top frame);
-    {resolution}, {duration} and {size} expand to an empty string when
-    unknown; {index} is the row's position in the list (01, 02, ...).
-    The result still goes through the same sanitization / reserved-name
-    checks as the built-in rules, and gets an extension when missing. */
+/** Expand the configured filename pattern for this video (delegated to
+    the shared rules — the pattern and the tab context are this page's
+    part). Tokens: {title} {host} {frame} {date} {time} {resolution}
+    {duration} {size} {index} {ext} — see shared/naming.js. */
 function expandFilenamePattern(video, ext) {
-	const d = new Date();
-	const pad = (n) => String(n).padStart(2, '0');
-	const date = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-	const time = `${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`;
-	const title = usableBase(video.title) || usableBase(tabTitle) || 'video';
-	const host = usableBase(tabHostname) || 'video';
-	const frame = usableBase(video.frameHost) || host;
-	const resolution = video.resolution ? String(video.resolution) : '';
-	const duration = video.duration ? formatDuration(video.duration) : '';
-	const size = video.size ? formatBytes(video.size) : '';
-	const index = video.index ? String(video.index) : '';
-
-	const raw = filenamePattern
-		.replace(/\{title\}/gi, title)
-		.replace(/\{host\}/gi, host)
-		.replace(/\{frame\}/gi, frame)
-		.replace(/\{date\}/gi, date)
-		.replace(/\{time\}/gi, time)
-		.replace(/\{resolution\}/gi, resolution)
-		.replace(/\{duration\}/gi, duration)
-		.replace(/\{size\}/gi, size)
-		.replace(/\{index\}/gi, index)
-		.replace(/\{ext\}/gi, ext);
-	return nameWithExt(raw, ext) || 'video.' + ext;
+	return __sharedNaming.expandFilenamePattern(video, ext, filenamePattern, { tabTitle, tabHostname });
 }
 
 /** The file's name for this row right now (no folder prefixes — those
@@ -829,49 +851,15 @@ function finalFilename(row, video, audio) {
 	return siteFolders && tabHostname ? `${tabHostname}/${name}` : name;
 }
 
-function baseNameFromUrl(src) {
-	try {
-		const url = new URL(src);
-		if (!/^https?:$/.test(url.protocol)) return null;
-		const seg = decodeURIComponent(url.pathname.split('/').filter(Boolean).pop() || '');
-		return seg && seg.length <= 120 && /\.[a-z0-9]{2,5}$/i.test(seg) ? seg : null;
-	} catch {
-		return null;
-	}
-}
+function baseNameFromUrl(src) { return __sharedNaming.baseNameFromUrl(src); }
+function timestamp() { return __sharedNaming.timestamp(); }
 
-function timestamp() {
-	const d = new Date();
-	const pad = (n) => String(n).padStart(2, '0');
-	return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` +
-		`-${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`;
-}
-
+/** Built-in filename rules for this video (delegated to the shared
+    implementation — page name, then source file name, then tab title,
+    then hostname+timestamp; see shared/naming.js). */
 function buildFilename(video) {
-	const ext = extensionFor(video.mime) || 'mp4';
-	const hasExt = (s) => /\.[a-z0-9]{2,5}$/i.test(s);
-	const finish = (s) => (hasExt(s) ? s : `${s}.${ext}`);
-
-	// 1. Name of the video, from nearby page elements (real titles only)
-	if (video.titleFromPage) {
-		const s = usableBase(video.title);
-		if (s) { log(`buildFilename: page name -> "${finish(s)}"`); return finish(s); }
-	}
-
-	// 2. Name of the source file (linked files only, not blob:/MSE streams)
-	if (video.kind === 'url') {
-		const s = usableBase(baseNameFromUrl(video.src));
-		if (s) { log(`buildFilename: source file name -> "${finish(s)}"`); return finish(s); }
-	}
-
-	// 3. Tab title
-	const t = usableBase(tabTitle);
-	if (t) { log(`buildFilename: tab title -> "${finish(t)}"`); return finish(t); }
-
-	// 4. Hostname + timestamp
-	const host = usableBase(tabHostname) || 'video';
-	const out = `${host}-${timestamp()}.${ext}`;
-	log(`buildFilename: hostname+time -> "${out}"`);
+	const out = __sharedNaming.buildFilename(video, { tabTitle, tabHostname });
+	log(`buildFilename -> "${out}"`);
 	return out;
 }
 
@@ -964,8 +952,52 @@ chrome.runtime.onMessage.addListener((msg) => {
 	} else if (msg.type === 'videoDownloadState') {
 		if (msg.frameId == null || !msg.id || !msg.status) return;
 		applyPushedState(msg.frameId, msg.id, msg.status);
+	} else if (msg.type === 'videoLiveAdded') {
+		// Live mode: a content script saw a NEW <video> element on the
+		// page and pushed its snapshot (the background tags it with the
+		// sender's frame id, like the other relays).
+		if (!msg.video || msg.video.id == null) return;
+		if (msg.frameId != null) msg.video.frameId = msg.frameId;
+		addLiveVideo(msg.video);
 	}
 });
+
+/** Live mode: append a row for a video that appeared on the page after
+    the initial scan, without re-rendering — the rows already there keep
+    their toggles, renames and progress. The same per-row setup the
+    initial render applies runs here: title selection, thumbnail and
+    size fetch, and the duplicate rule the user configured. */
+function addLiveVideo(video) {
+	if (!liveMode) return; // a late push after the setting was switched off
+	if (video.id == null) return;
+	const list = $('#list');
+	if (!list) return;
+	const rows = Array.from(list.querySelectorAll('.row'));
+	// Already rendered (same id), or — when the user wants duplicates
+	// collapsed — an existing row that already carries this source.
+	if (list.querySelector(`.row[data-vid-id="${video.id}"]`)) return;
+	if (hideDuplicates && video.src) {
+		for (const r of rows) {
+			const v = rowVideo.get(r);
+			if (v && v.id !== video.id && v.src === video.src) return;
+		}
+	}
+	const t = pickBestTitle(video);
+	video.title = t.text;
+	video.titleFromPage = t.fromPage;
+	video.index = String(rows.length + 1).padStart(2, '0');
+	if (!video.frameHost) video.frameHost = tabHostname;
+	list.hidden = false;
+	hideEmpty();
+	const row = makeRow(video);
+	list.appendChild(row);
+	if (!video.thumbnail) maybeFetchThumbnail(video, row.querySelector('.thumb'));
+	if (!video.size && video.kind === 'url' && /^https?:/i.test(video.src || '')) {
+		maybeFetchSize(video, row.querySelector('.badges'));
+	}
+	setStatus(`Live: added "${video.title || 'video'}"`);
+	log(`live mode: added row for frame ${video.frameId} video ${video.id} "${video.title}"`);
+}
 
 function applyPushedThumbnail(frameId, id, dataUrl) {
 	// Note: li.dataset.frameId / .vidId create the dashed attributes
@@ -1571,13 +1603,23 @@ function applyPushedProgress(frameId, vidId, received, total) {
 	if (!row) return;
 	const key = progressKey(frameId, vidId);
 	const prev = progressByKey.get(key);
+	const now = Date.now();
 	const p = {
 		received: Number(received) || 0,
 		// A later tick may carry no total (some paths only report it
 		// once known) — keep the last one seen.
 		total: Number(total) || (prev ? prev.total : 0),
+		speed: prev ? prev.speed : 0, // bytes/s, smoothed
 	};
 	if (prev && p.received < prev.received) p.received = prev.received; // never move backwards
+	/* Speed: bytes gained since the previous tick, over the elapsed time,
+	   smoothed with a 50/50 EMA so one jumpy tick (or a tick burst) does
+	   not make the readout bounce. Only forward movement counts. */
+	if (prev && p.received > prev.received && now > prev.t) {
+		const inst = (p.received - prev.received) / ((now - prev.t) / 1000);
+		p.speed = prev.speed > 0 ? (prev.speed + inst) / 2 : inst;
+	}
+	p.t = now;
 	progressByKey.set(key, p);
 	paintProgressBar(row);
 }
@@ -1590,6 +1632,7 @@ function paintProgressBar(row) {
 	if (t) { clearTimeout(t); barTimers.delete(bar); }
 	bar.hidden = false;
 	bar.classList.remove('done', 'error', 'fade');
+	paintProgressMeta(row);
 	const p = progressByKey.get(progressKey(row.dataset.frameId, row.dataset.vidId));
 	if (p && p.total > 0) {
 		bar.classList.remove('indeterminate');
@@ -1599,8 +1642,27 @@ function paintProgressBar(row) {
 	}
 }
 
+/** The one-line speed / ETA readout above the bar ("2.4 MB/s · 12s
+    left"). Shown only while a download is in flight and there is
+    something to say — no ticks yet, no total and no speed, means the
+    line stays hidden (e.g. right after start, or a stalled transfer). */
+function paintProgressMeta(row) {
+	const meta = row && row.querySelector('.progress-meta');
+	if (!meta) return;
+	const p = progressByKey.get(progressKey(row.dataset.frameId, row.dataset.vidId));
+	const parts = [];
+	if (p && p.speed > 0) parts.push(formatBytes(p.speed) + '/s');
+	if (p && p.total > 0 && p.received < p.total && p.speed > 0) {
+		parts.push(etaText((p.total - p.received) / p.speed));
+	}
+	if (!parts.length) { meta.textContent = ''; meta.hidden = true; return; }
+	meta.textContent = parts.join(' · ');
+	meta.hidden = false;
+}
+
 /** Show the bar for a download that just started: indeterminate until
-    the first tick with a known total arrives. */
+    the first tick with a known total arrives. No speed yet, so the
+    readout line is hidden until the first ticks arrive. */
 function startProgressBar(row) {
 	const bar = row && row.querySelector('.progress');
 	if (!bar) return;
@@ -1611,14 +1673,18 @@ function startProgressBar(row) {
 	bar.classList.remove('done', 'error', 'fade');
 	bar.classList.add('indeterminate');
 	fill.style.width = '0%';
+	paintProgressMeta(row);
 }
 
 /** End state: fill to 100% on success, keep the reached fill on error,
-    then fade the bar out — the button keeps the final state. */
+    then fade the bar out — the button keeps the final state. The
+    speed/ETA line shows the last measured speed briefly, then fades
+    with the bar. */
 function finishProgressBar(row, kind) {
 	const bar = row && row.querySelector('.progress');
 	if (!bar) return;
 	const fill = bar.querySelector('.fill');
+	const meta = row.querySelector('.progress-meta');
 	const t = barTimers.get(bar);
 	if (t) { clearTimeout(t); barTimers.delete(bar); }
 	bar.hidden = false;
@@ -1629,10 +1695,19 @@ function finishProgressBar(row, kind) {
 		// no progress at all -> give the error state a visible sliver
 		fill.style.width = '12%';
 	}
+	if (meta) {
+		// Keep a last speed reading for the fade window, if there was one.
+		const p = progressByKey.get(progressKey(row.dataset.frameId, row.dataset.vidId));
+		if (p && p.speed > 0) { meta.textContent = formatBytes(p.speed) + '/s'; meta.hidden = false; }
+		else { meta.textContent = ''; meta.hidden = true; }
+	}
 	bar.classList.add(kind, 'fade');
 	barTimers.set(bar, setTimeout(() => {
 		barTimers.delete(bar);
-		if (bar.classList.contains('fade')) bar.hidden = true;
+		if (bar.classList.contains('fade')) {
+			bar.hidden = true;
+			if (meta) { meta.textContent = ''; meta.hidden = true; }
+		}
 	}, 1200));
 }
 
@@ -1642,9 +1717,11 @@ function applyPushedState(frameId, vidId, status) {
 	log(`download state for frame ${frameId} video ${vidId}: ${status.state}`);
 	const btn = row.querySelector('.download');
 	if (btn) applyStatusToButton(btn, status);
-	progressByKey.delete(progressKey(frameId, vidId));
+	// finishProgressBar() reads the entry for its last speed reading —
+	// drop it only afterwards.
 	if (status.state === 'done') finishProgressBar(row, 'done');
 	else if (status.state === 'error') finishProgressBar(row, 'error');
+	progressByKey.delete(progressKey(frameId, vidId));
 }
 
 /* ---------------- helpers ---------------- */
@@ -1654,15 +1731,40 @@ function kindLabel(kind) {
 	if (kind === 'blob') return 'blob: stream';
 	return 'no source yet';
 }
-function formatDuration(sec) {
-	sec = Math.round(sec);
-	const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
-	const mm = String(m).padStart(2, '0'), ss = String(s).padStart(2, '0');
-	return h ? `${h}:${mm}:${ss}` : `${m}:${ss}`;
+function formatDuration(sec) { return __sharedNaming.formatDuration(sec); }
+function formatBytes(n) { return __sharedNaming.formatBytes(n); }
+/** A short codec label for the row badges ("H.264 + AAC") from the MIME
+    types the MSE hook recorded (e.g. "video/mp4;codecs=avc1.4d401f,
+    mp4a.40.2"). Only codec tokens are labeled — a bare container MIME
+    ("video/mp4") says nothing about the codec, so it yields no badge.
+    null when there is nothing recognizable to show. */
+function codecLabel(mimeTypes) {
+	if (!Array.isArray(mimeTypes) || !mimeTypes.length) return null;
+	const labels = [];
+	for (const raw of mimeTypes) {
+		const m = String(raw || '').toLowerCase();
+		const c =
+			m.includes('avc1') || m.includes('h.264') ? 'H.264'
+				: m.includes('hevc') || m.includes('h.265') ? 'HEVC'
+					: m.includes('vp9') ? 'VP9'
+						: m.includes('av01') ? 'AV1'
+							: m.includes('vp8') ? 'VP8'
+								: m.includes('opus') ? 'Opus'
+									: m.includes('mp4a') || m.includes('adts') || m.includes('aac') ? 'AAC'
+										: m.includes('mp3') ? 'MP3'
+											: null;
+		if (c && !labels.includes(c)) labels.push(c);
+	}
+	// Keep the badge short: video codec first, then one audio codec.
+	return labels.length ? labels.slice(0, 2).join(' + ') : null;
 }
-function formatBytes(n) {
-	const units = ['B', 'KB', 'MB', 'GB'];
-	let i = 0;
-	while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
-	return `${n >= 100 ? Math.round(n) : n.toFixed(1)} ${units[i]}`;
+/** "12s left" / "3m 20s left" / "1h 05m left" for the progress readout. */
+function etaText(secs) {
+	secs = Math.max(0, Math.ceil(secs));
+	if (secs < 60) return `${secs}s left`;
+	const m = Math.floor(secs / 60);
+	if (m < 60) { const s = secs % 60; return s ? `${m}m ${s}s left` : `${m}m left`; }
+	const h = Math.floor(m / 60);
+	const mm = m % 60;
+	return mm ? `${h}h ${mm}m left` : `${h}h left`;
 }

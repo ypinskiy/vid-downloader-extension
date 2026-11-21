@@ -15,6 +15,23 @@
 		</p>
 
 		<section>
+			<h2>Interface</h2>
+			<p class="desc">
+				Where the video list is shown when you click the toolbar icon.
+			</p>
+			<label for="uiMode">Show the list in</label>
+			<select id="uiMode">
+				<option value="popup">The popup (default)</option>
+				<option value="sidePanel">The side panel</option>
+			</select>
+			<p class="hint">
+				The side panel docks next to the page and stays open while you
+				browse — it re-scans the page automatically when you reload it or
+				switch tabs. Both show the same list and settings.
+			</p>
+		</section>
+
+		<section>
 			<h2>Download location</h2>
 			<p class="desc">
 				Files always land in your browser's download folder. Optionally file
@@ -124,9 +141,22 @@
 		<section>
 			<h2>List</h2>
 			<p class="desc">
-				Which of the videos found on a page are shown in the popup. Both
-				filters are off by default — everything found is listed.
+				Which of the videos found on a page are shown in the popup, and how
+				the list stays up to date. The filters are off by default —
+				everything found is listed.
 			</p>
+			<label class="check">
+				<input id="liveMode" type="checkbox" />
+				<span class="check-text">
+					<span class="check-label">Live mode — add new videos as they appear</span>
+					<span class="desc">
+						Keep watching the page while the popup or panel is open: videos
+						that are added later (a player that loads in, an autoplay
+						clip) appear in the list automatically instead of waiting
+						for a re-scan. Off by default.
+					</span>
+				</span>
+			</label>
 			<label class="check">
 				<input id="hideHidden" type="checkbox" />
 				<span class="check-text">

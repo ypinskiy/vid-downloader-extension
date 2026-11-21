@@ -17,8 +17,10 @@ const audioOnlyInput = $('#audioOnly');
 const audioFormatInput = $('#audioFormat');
 const mp3BitrateInput = $('#mp3Bitrate');
 const maxConcurrentInput = $('#maxConcurrent');
+const uiModeInput = $('#uiMode');
 const hideHiddenInput = $('#hideHidden');
 const hideDuplicatesInput = $('#hideDuplicates');
+const liveModeInput = $('#liveMode');
 const fullCaptureInput = $('#fullCapture');
 const notifyInput = $('#notifyOnComplete');
 const blockedInput = $('#blockedSites');
@@ -38,8 +40,10 @@ const DEFAULTS = {
 	audioFormat: 'wav',
 	mp3Bitrate: 192,
 	maxConcurrent: 1,
+	uiMode: 'popup', // 'popup' | 'sidePanel'
 	hideHidden: false,
 	hideDuplicates: false,
+	liveMode: false,
 	fullCapture: false,
 	notifyOnComplete: false,
 	blockedSites: [],
@@ -100,8 +104,10 @@ function normalizeSettings(raw) {
 		audioFormat: raw.audioFormat === 'mp3' ? 'mp3' : 'wav',
 		mp3Bitrate: MP3_BITRATES.includes(Number(raw.mp3Bitrate)) ? Number(raw.mp3Bitrate) : 192,
 		maxConcurrent: Math.max(1, Math.min(4, Number(raw.maxConcurrent) || 1)),
+		uiMode: raw.uiMode === 'sidePanel' ? 'sidePanel' : 'popup',
 		hideHidden: !!raw.hideHidden,
 		hideDuplicates: !!raw.hideDuplicates,
+		liveMode: !!raw.liveMode,
 		fullCapture: !!raw.fullCapture,
 		notifyOnComplete: !!raw.notifyOnComplete,
 		blockedSites: parseBlockedSites(raw.blockedSites),
@@ -131,8 +137,10 @@ function applySettings(s) {
 	audioFormatInput.value = s.audioFormat === 'mp3' ? 'mp3' : 'wav';
 	mp3BitrateInput.value = String(MP3_BITRATES.includes(Number(s.mp3Bitrate)) ? s.mp3Bitrate : 192);
 	maxConcurrentInput.value = String(Math.max(1, Math.min(4, Number(s.maxConcurrent) || 1)));
+	if (uiModeInput) uiModeInput.value = s.uiMode === 'sidePanel' ? 'sidePanel' : 'popup';
 	if (hideHiddenInput) hideHiddenInput.checked = !!s.hideHidden;
 	if (hideDuplicatesInput) hideDuplicatesInput.checked = !!s.hideDuplicates;
+	if (liveModeInput) liveModeInput.checked = !!s.liveMode;
 	if (fullCaptureInput) fullCaptureInput.checked = !!s.fullCapture;
 	if (notifyInput) notifyInput.checked = !!s.notifyOnComplete;
 	if (blockedInput) blockedInput.value = (s.blockedSites || []).join('\n');
@@ -158,8 +166,10 @@ async function save() {
 		audioFormat: audioFormatInput.value,
 		mp3Bitrate: mp3BitrateInput.value,
 		maxConcurrent: maxConcurrentInput.value,
+		uiMode: uiModeInput ? uiModeInput.value : 'popup',
 		hideHidden: hideHiddenInput ? hideHiddenInput.checked : false,
 		hideDuplicates: hideDuplicatesInput ? hideDuplicatesInput.checked : false,
+		liveMode: liveModeInput ? liveModeInput.checked : false,
 		fullCapture: fullCaptureInput ? fullCaptureInput.checked : false,
 		notifyOnComplete: notifyInput ? notifyInput.checked : false,
 		blockedSites: blockedInput ? blockedInput.value : '',
@@ -183,8 +193,8 @@ for (const el of [folderInput, patternInput]) el.addEventListener('input', sched
 if (blockedInput) blockedInput.addEventListener('input', scheduleSave); // one host per line
 const changeEls = [
 	siteFoldersInput, saveAsInput, audioOnlyInput, conflictInput, audioFormatInput,
-	mp3BitrateInput, maxConcurrentInput, hideHiddenInput, hideDuplicatesInput,
-	fullCaptureInput,
+	mp3BitrateInput, maxConcurrentInput, uiModeInput, hideHiddenInput, hideDuplicatesInput,
+	liveModeInput, fullCaptureInput,
 ].filter(Boolean);
 for (const el of changeEls) el.addEventListener('change', scheduleSave);
 

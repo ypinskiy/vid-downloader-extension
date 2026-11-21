@@ -17,6 +17,9 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
 const settle = async (n = 20) => { for (let i = 0; i < n; i++) await tick(); };
 
 const POPUP = readFileSync(new URL('../popup/popup.js', import.meta.url), 'utf8');
+/* popup.js delegates its filename rules to the shared module (popup.html
+   loads it first); the sandbox must too, or the popup throws at startup. */
+const NAMING = readFileSync(new URL('../shared/naming.js', import.meta.url), 'utf8');
 
 /* ---------- minimal DOM stub (just enough for the popup) ---------- */
 
@@ -190,6 +193,7 @@ function makePopupEnv({ audioOnly = false, settings = null, videos = null, holdD
 		Blob,
 	};
 	vm.createContext(sandbox);
+	vm.runInContext(NAMING, sandbox); // shared filename rules (popup.js expects them)
 	vm.runInContext(POPUP, sandbox);
 
 	return {

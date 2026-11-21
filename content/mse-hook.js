@@ -14,6 +14,24 @@
 
 	const urlByMediaSource = new Map();
 
+	/* DRM (EME) detection: the moment the page asks the browser for a
+	   media key system, something on the page is DRM-protected. The data
+	   captured from such a player is encrypted and will not play, so the
+	   content script flags the page's videos and the popup says so. (It
+	   cannot tell WHICH player — EME is requested from the page's own JS.) */
+	try {
+		if (typeof navigator !== 'undefined' &&
+			typeof navigator.requestMediaKeySystemAccess === 'function' &&
+			!navigator['__pvDrmHooked']) {
+			navigator['__pvDrmHooked'] = true;
+			const originalRMKSA = navigator.requestMediaKeySystemAccess.bind(navigator);
+			navigator.requestMediaKeySystemAccess = function (keySystem, ...rest) {
+				post({ type: 'drm-detected', keySystem: String(keySystem || '') });
+				return originalRMKSA(keySystem, ...rest);
+			};
+		}
+	} catch { /* DRM flag is best-effort; the capture must never break */ }
+
 	const originalCreate = URL.createObjectURL.bind(URL);
 	URL.createObjectURL = function (object, ...rest) {
 		const url = originalCreate(object, ...rest);

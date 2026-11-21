@@ -18,6 +18,17 @@ body {
 	background: #15171c;
 	color: #e8eaed;
 }
+
+/* Side panel (sidepanel/sidepanel.html embeds this page in an iframe and
+   popup.js adds the side-panel class to <html>): the panel is a docked,
+   resizable column — take its full width and height instead of the
+   popup's fixed 440x580 box. */
+html.side-panel body {
+	width: 100%;
+	max-width: none;
+	max-height: none;
+	min-height: 100vh;
+}
 header {
 	display: flex;
 	align-items: center;
@@ -137,6 +148,15 @@ button {
 }
 .badge.filename {
 	color: #8ab4f8;
+}
+/* Richer row metadata: resolution / audio / codec are plain info;
+   "no audio" and "DRM" warn that a save may not be possible. */
+.badge.info {
+	color: #9ecbff;
+}
+.badge.warn {
+	color: #f0b45e;
+	border-color: #6a5325;
 }
 
 /* Per-video "audio only" override and "full capture" override (stream
@@ -376,6 +396,18 @@ button {
    button keeps the final state. */
 .progress.fade {
 	opacity: 0;
+}
+
+/* Speed / ETA readout above the bar ("2.4 MB/s · 12s left"). Hidden
+   until the first ticks give it something to say (see popup.js). */
+.progress-meta {
+	flex-basis: 100%;
+	font-size: 11px;
+	color: #9ecbff;
+	margin-bottom: 2px;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
 }
 
 .empty {

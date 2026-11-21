@@ -3,10 +3,12 @@
 	"name": "Page Video Downloader",
 	"version": "1.7.0",
 	"description": "Lists videos on the current page and downloads them, including blob: and MediaSource (MSE) streams.",
-	"minimum_chrome_version": "111",
+	"minimum_chrome_version": "116",
 	"permissions": [
 		"alarms",
+		"contextMenus",
 		"downloads",
+		"sidePanel",
 		"storage",
 		"tabs",
 		"webNavigation"
@@ -24,6 +26,9 @@
 	"options_ui": {
 		"page": "options/options.html",
 		"open_in_tab": true
+	},
+	"side_panel": {
+		"default_path": "sidepanel/sidepanel.html"
 	},
 	"action": {
 		"default_title": "Page Video Downloader",
@@ -60,6 +65,7 @@
 				"https://*/*"
 			],
 			"js": [
+				"shared/naming.js",
 				"content/content.js"
 			],
 			"run_at": "document_idle",

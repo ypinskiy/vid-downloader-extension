@@ -5,8 +5,15 @@ A Chrome extension for downloading videos from the current page. It lists all
 for each, and downloads them — including `blob:` and MediaSource (HLS/DASH)
 streams that never exist as a plain file. While a video is downloading, a
 progress bar under its row tracks the actual transfer (bytes received /
-total); if the total size is unknown (chunked stream) the bar runs
-indeterminate until it shows up.
+total), with a one-line readout above it — the smoothed speed and the
+estimated time left, e.g. `2.4 MB/s · 12s left` (speed only when the total
+is unknown — chunked stream — and the line fades away with the bar when
+the download settles).
+
+The list lives in the toolbar **popup** by default, or in a docked **side
+panel** if you prefer it (Settings → Interface). Right-clicking any video
+offers **Download video** and **Save as audio only** without opening the
+list at all.
 
 ## Install
 
@@ -47,6 +54,16 @@ The extension tries each strategy in order and uses the first one that works:
 The settings page (gear button in the popup, or the extension's *Options*)
 persists its options in `chrome.storage.local`; they apply to the next
 download, no reload needed.
+
+### Interface
+
+- **Show the list in** — the **popup** (default) or the **side panel**.
+  Both show the exact same list and controls (the side panel is the same
+  page, embedded in `sidepanel/sidepanel.html`), so they can never drift
+  apart. The side panel docks next to the page and stays open while you
+  browse — it re-scans the page automatically when you reload it or switch
+  tabs, so it never needs reopening. The change applies immediately (no
+  reload); with the panel selected, clicking the toolbar icon opens it.
 
 ### Download location
 
@@ -108,9 +125,16 @@ download, no reload needed.
 
 ### List
 
-Which of the videos found on a page are shown in the popup. Both filters
-are off by default — everything found is listed.
+Which of the videos found on a page are shown in the popup, and how the
+list stays up to date. The filters are off by default — everything found
+is listed.
 
+- **Live mode — add new videos as they appear** — off by default. With it
+  on, the popup/panel keeps watching the page while it is open: videos that
+  are added later (a player that loads in, an autoplay clip) are appended
+  to the list automatically instead of waiting for a re-scan. Hidden
+  players are not added (they would be filtered out anyway). A plain
+  re-scan never re-adds what is already listed.
 - **Hide hidden or zero-size videos** — skips players that are not visible
   on the page (`display: none`, a hidden iframe, a 0×0 player) —
   typically ads and preloaded background media. Applied by the content
@@ -227,6 +251,38 @@ Each video row in the popup has, next to the download button:
 - **Download all** (header, ⬇) — starts every idle row (or only the
   selected ones, when any are checked) with the configured concurrency.
 
+## Right-clicking a video
+
+Every `<video>` on the page also gets two context-menu items — no list to
+open first:
+
+- **Download video** — saves that video through the very same strategies
+  and naming rules as a row's button.
+- **Save as audio only** — the same, but saves the audio track as
+  `.wav`/`.mp3` (per the *Audio format* setting) instead of the video.
+
+The background cannot tell which frame the right-click happened in, so it
+asks every frame of the tab; the one the user actually right-clicked
+carries a fresh mark (set by the right-click itself) and acts on it, the
+others answer "no mark" and are ignored. The download's failure notice is
+the same one every other failure gets.
+
+## What the rows show
+
+Each row carries badges for whatever the page can say about the video:
+
+- **resolution** — the decoded size (e.g. `1280x720`) when known.
+- **♪ audio / no audio** — whether the video carries an audio track:
+  from the MSE buffer types for streams, from `audioTracks` for direct
+  files (only once their metadata has loaded — before that the badge is
+  absent rather than a false "no audio"). A **no audio** row disables
+  both audio options up front, since the decode step would always fail.
+- **codecs** — for MSE streams, from the `SourceBuffer` types (e.g.
+  "H.264 + AAC"); a bare container type without a codec shows no badge.
+- **DRM** — a warning on every row when the page requested a media key
+  system (EME): a captured stream of a DRM-protected player is encrypted
+  and will not play, so only non-DRM videos on such a page can be saved.
+
 ## Filenames
 
 The title shown for a video is the highest-weighted of the page's candidate
@@ -256,9 +312,11 @@ audio format, with the site-folder subfolder prefixed on top.
 ## Permissions
 
 - `downloads` — save files (and file them into the configured subfolder).
-- `storage` — persist the settings (location, naming, conflict handling,
-  audio format, batch concurrency, list filters, streams, notifications,
-  blocked sites).
+- `contextMenus` — the right-click items on `<video>` elements
+  (Download video / Save as audio only).
+- `storage` — persist the settings (interface, location, naming, conflict
+  handling, audio format, batch concurrency, live mode and the list
+  filters, streams, notifications, blocked sites).
 - `tabs` — read the active tab.
 - `webNavigation` — keep the icon badge accurate when frames navigate.
 - `alarms` — keep the service worker alive while a download is in flight.
