@@ -6,6 +6,30 @@ if (typeof importScripts === 'function') {
 	try { importScripts('vendor/lame.min.js'); } catch (e) { console.warn('[video-dl bg] MP3 encoder failed to load:', e); }
 }
 
+/* i18n — shared/i18n.js attaches PageVideoDlI18n to globalThis. T(key,
+   fallback, subs) is the worker's translate: the translation for the
+   current interface language (settings.language), the exact English
+   fallback when there is no dictionary — the test sandboxes never load
+   the i18n file, so they keep asserting the English strings. */
+if (typeof importScripts === 'function') {
+	try { importScripts('shared/i18n.js'); } catch (e) { console.warn('[video-dl bg] i18n failed to load:', e); }
+}
+const I18N = (typeof globalThis !== 'undefined' ? globalThis : self).PageVideoDlI18n || null;
+const T = (key, fallback, subs) => {
+	if (I18N && typeof I18N.t === 'function') {
+		const out = I18N.t(key, fallback, subs);
+		if (out != null) return out;
+	}
+	if (subs != null) {
+		const arr = Array.isArray(subs) ? subs : [subs];
+		return String(fallback).replace(/\$(\d+)/g, (m, n) => {
+			const i = Number(n) - 1;
+			return i >= 0 && i < arr.length ? String(arr[i]) : m;
+		});
+	}
+	return String(fallback);
+};
+
 const ICON_ON = {
 	16: 'icons/icon-on-16.png', 32: 'icons/icon-on-32.png',
 	48: 'icons/icon-on-48.png', 128: 'icons/icon-on-128.png',
@@ -73,6 +97,10 @@ const DEFAULT_SETTINGS = {
 	// default) or the docked side panel. The worker switches
 	// chrome.action's popup on/off and opens the panel on icon click.
 	uiMode: 'popup', // 'popup' | 'sidePanel'
+	// Interface language: 'auto' (follow the system) | 'en' | 'fr' | 'es'.
+	// The worker re-translates its own strings on a change; the pages
+	// re-translate themselves from their own storage listener.
+	language: 'auto',
 	// Live mode: the content script pushes newly appearing videos to the
 	// open popup (the worker relays them, tagged with the frame id).
 	liveMode: false,
@@ -120,6 +148,23 @@ function pushProgress(frameId, videoId, received, total) {
 		received: Number(received) || 0,
 		total: Number(total) || 0,
 	}).catch(() => { });
+}
+
+/** Push the FINAL state of a download to the popup (if one is open),
+    same shape the content-script relay uses ({ frameId, id, status }) —
+    so a popup that did not initiate this download (a stream download
+    outlives its clicker, or the popup was reopened mid-transfer) still
+    settles the row. Fire-and-forget: no receiver means nothing to do. */
+function pushDownloadState(frameId, videoId, status) {
+	if (videoId == null) return;
+	try {
+		chrome.runtime.sendMessage({
+			type: 'videoDownloadState',
+			frameId: typeof frameId === 'number' ? frameId : 0,
+			id: videoId,
+			status,
+		}).catch(() => { });
+	} catch { /* no runtime (sandbox) or no popup */ }
 }
 
 /** The sender's frame id as a number (0 for the top frame). */
@@ -202,6 +247,14 @@ if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged)
 		if (changes.settings.newValue && 'uiMode' in changes.settings.newValue) {
 			applyUiMode().catch(() => { });
 		}
+		// Interface language changed: re-translate the worker's strings
+		// and rebuild the context menu (the popup re-renders itself from
+		// its own listener).
+		if (changes.settings.newValue && 'language' in changes.settings.newValue) {
+			if (I18N && typeof I18N.reinit === 'function') {
+				I18N.reinit().then(() => createContextMenu()).catch(() => { });
+			}
+		}
 		refreshBlockedHosts().then(async () => {
 			// The list may have changed under open tabs: a newly blocked
 			// one must lose its icon immediately.
@@ -283,12 +336,21 @@ function createContextMenu() {
 		const create = (id, title) =>
 			chrome.contextMenus.create({ id, title, contexts: ['video'] });
 		const done = () => {
-			create('pvd-download', 'Download video');
-			create('pvd-audio', 'Save as audio only');
+			create('pvd-download', T('ctxDownload', 'Download video'));
+			create('pvd-audio', T('ctxAudio', 'Save as audio only'));
 		};
 		if (typeof chrome.contextMenus.removeAll === 'function') chrome.contextMenus.removeAll(done);
 		else done();
 	} catch { /* contextMenus unavailable: the popup is the only UI */ }
+}
+
+/* The interface language: resolve + load the dictionary (the worker has
+   no DOM — init(null) only resolves the locale), then re-create the
+   context menu with the translated titles. Runs at startup (the first
+   synchronous create below used the English fallback — the dictionary
+   loads async) and on every language change. */
+if (I18N && typeof I18N.init === 'function') {
+	I18N.init(null).then(() => createContextMenu()).catch(() => { });
 }
 
 createContextMenu();
@@ -350,16 +412,17 @@ function describeError(error) {
 	const raw = String((error && error.message) || error || '').trim();
 	const F = (s) => s[0].toUpperCase() + s.slice(1);
 	// Chrome downloads API error codes (bare, or embedded in a sentence).
+	// The messages are translated (T); the English text is the fallback.
 	const codes = {
-		SERVER_FORBIDDEN: 'the server refused the download (HTTP 403 — the site is blocking this request; it may need a fresh page, a login, or a different quality/source)',
-		SERVER_RETURNED_403_ERROR: 'the server refused the download (HTTP 403 — the site is blocking this request; it may need a fresh page, a login, or a different quality/source)',
-		SERVER_UNAUTHORIZED: 'the server refused the download (HTTP 401 — it requires authentication)',
-		FILE_NO_SPACE: 'there is not enough free space in the download folder',
-		FILE_TOO_BIG: 'the file is too large to download',
-		IDENTITY_FAILURE: 'the site failed its security check (a certificate problem)',
-		NETWORK_EMPTY: 'no network connection was available',
-		NETWORK_CHANGED: 'the network changed while the download was running',
-		CANNOT_RESUME: 'the download could not be resumed',
+		SERVER_FORBIDDEN: T('errServerForbidden', 'the server refused the download (HTTP 403 — the site is blocking this request; it may need a fresh page, a login, or a different quality/source)'),
+		SERVER_RETURNED_403_ERROR: T('errServerForbidden', 'the server refused the download (HTTP 403 — the site is blocking this request; it may need a fresh page, a login, or a different quality/source)'),
+		SERVER_UNAUTHORIZED: T('errServerUnauthorized', 'the server refused the download (HTTP 401 — it requires authentication)'),
+		FILE_NO_SPACE: T('errFileNoSpace', 'there is not enough free space in the download folder'),
+		FILE_TOO_BIG: T('errFileTooBig', 'the file is too large to download'),
+		IDENTITY_FAILURE: T('errIdentityFailure', 'the site failed its security check (a certificate problem)'),
+		NETWORK_EMPTY: T('errNetworkEmpty', 'no network connection was available'),
+		NETWORK_CHANGED: T('errNetworkChanged', 'the network changed while the download was running'),
+		CANNOT_RESUME: T('errCannotResume', 'the download could not be resumed'),
 	};
 	for (const code of Object.keys(codes)) {
 		if (raw.toUpperCase().includes(code)) return F(codes[code]) + '.';
@@ -370,11 +433,11 @@ function describeError(error) {
 		const code = m[1];
 		if (code === '403') return F(codes.SERVER_FORBIDDEN) + '.';
 		if (code === '401') return F(codes.SERVER_UNAUTHORIZED) + '.';
-		if (code === '404') return `The server could not find the file (HTTP ${code} — the link may have expired).`;
-		if (code === '410') return `The server says the resource is gone (HTTP ${code} — the link has expired).`;
-		if (code === '429') return `The server is rate-limiting (HTTP ${code} — wait a moment and retry).`;
-		if (code === '503') return `The server is temporarily unavailable (HTTP ${code} — try again later).`;
-		return `The server refused the download (HTTP ${code}).`;
+		if (code === '404') return T('errHttp404', `The server could not find the file (HTTP ${code} — the link may have expired).`);
+		if (code === '410') return T('errHttp410', `The server says the resource is gone (HTTP ${code} — the link has expired).`);
+		if (code === '429') return T('errHttp429', `The server is rate-limiting (HTTP ${code} — wait a moment and retry).`);
+		if (code === '503') return T('errHttp503', `The server is temporarily unavailable (HTTP ${code} — try again later).`);
+		return T('errHttpOther', `The server refused the download (HTTP ${code}).`, code);
 	}
 	return raw || 'unknown error';
 }
@@ -419,7 +482,7 @@ async function notifyDownload(filename, ok, error, videoId) {
 		chrome.notifications.create(id, {
 			type: 'basic',
 			iconUrl: 'icons/icon-on-128.png',
-			title: ok ? 'Download complete' : 'Download failed',
+			title: ok ? T('notifComplete', 'Download complete') : T('notifFailed', 'Download failed'),
 			message: ok ? name : `${name}: ${describeError(error)}`,
 			priority: ok ? 1 : 2,
 		}).catch(() => { });
@@ -486,6 +549,568 @@ chrome.webNavigation.onCommitted.addListener((details) => {
 	if (m.size === 0) frameCounts.delete(details.tabId);
 	refreshTabState(details.tabId);
 });
+
+/* ---------------- direct downloads ----------------
+   The browser downloads the URL itself (instant, bytes stream straight to
+   disk). Shared by the content-script path (downloadDirect message) and
+   the history re-download (redownload message). Returns
+   { ok: true, id } on success, { ok: false, error } otherwise. `ctx`
+   carries the history/progress attribution ({ videoId, frameId, tabId,
+   kind }). */
+async function runDirectDownload(url, filename, ctx) {
+	const c = ctx || {};
+	const s = await getSettings();
+	const fname = await withDownloadFolder(String(filename || ''));
+	const wanted = fname.split(/[\\/]/).pop() || '';
+
+	// The server's Content-Disposition header can override our filename,
+	// so force the requested name back on once the download has settled
+	// and the name is final (best-effort; some Chromium browsers such as
+	// Edge don't implement downloads.fetch/update).
+	const enforceName = async (id) => {
+		if (!wanted) return;
+		if (typeof chrome.downloads?.fetch !== 'function' || typeof chrome.downloads?.update !== 'function') {
+			console.log('[video-dl bg] downloads.fetch/update unavailable in this browser; skipping filename enforcement');
+			return;
+		}
+		try {
+			const item = await chrome.downloads.fetch(id);
+			const actual = String((item && item.filename) || '').split(/[\\/]/).pop() || '';
+			if (!actual || actual === wanted) return;
+			// A name that is just our wanted name with a uniquify
+			// suffix ("clip (1).mp4") is Chrome's "keep both"
+			// collision rename, NOT a server Content-Disposition
+			// override. Renaming it back would collide with the
+			// file that already exists (and silently defeat the
+			// uniquify conflict action), so leave it.
+			const stem = (n) => String(n).replace(/\.[a-z0-9]{2,5}$/i, '').toLowerCase();
+			if (stem(actual).replace(/\s+\(\d+\)$/, '') === stem(wanted)) {
+				console.log(`[video-dl bg] kept Chrome's uniquified name "${actual}" (collision rename, not a server override)`);
+				return;
+			}
+			// Update to the full (folder-prefixed) path so the
+			// rename keeps the configured subfolder.
+			await chrome.downloads.update(id, { filename: fname });
+			console.log(`[video-dl bg] server forced "${actual}" -> renamed to "${wanted}"`);
+		} catch (e) {
+			console.warn('[video-dl bg] could not enforce filename:', e);
+		}
+	};
+
+	// "Initiated" is not "saved": wait for the final state so an
+	// interrupted download (blocked server, network drop) surfaces as an
+	// error and the content script can fall back to another path. The
+	// keep-alive covers the whole transfer (see syncKeepalive).
+	beginTransfer();
+	console.log(`[video-dl bg] direct download started: "${url}" -> "${fname}"`);
+	const videoId = c.videoId != null ? c.videoId : null;
+	const frameId = typeof c.frameId === 'number' ? c.frameId : 0;
+	const hasOnProgress = typeof chrome.downloads?.onProgress?.addListener === 'function';
+	try {
+		const id = await chrome.downloads.download({
+			url,
+			filename: fname,
+			conflictAction: s.conflictAction || 'uniquify',
+			saveAs: !!s.saveAs,
+		});
+		// Track it so a cancel request can stop it.
+		if (videoId != null) browserDlByVideo.set(videoId, id);
+		// The history gets its line the moment the download has an id —
+		// its state is merged from chrome.downloads at read time (a
+		// canceled entry still shows as canceled). Fire-and-forget: a
+		// history write must never break the download.
+		recordHistory({
+			id,
+			url,
+			filename: fname,
+			videoId,
+			tabId: c.tabId != null ? c.tabId : null,
+			frameId,
+			kind: c.kind || 'video',
+		}).catch(() => { });
+		// While the browser runs the download, relay its live progress to
+		// the popup (the content script cannot see it — the download lives
+		// in the browser, not the page). Guarded: some Chromium builds have
+		// no onProgress (the existing tests' mocks don't either).
+		const onProgress = hasOnProgress
+			? (delta) => {
+				if (!delta || delta.id !== id) return;
+				pushProgress(frameId, videoId, delta.bytesReceived, delta.totalBytes);
+			}
+			: null;
+		if (onProgress) chrome.downloads.onProgress.addListener(onProgress);
+		try {
+			const state = await waitDownloadState(id, DIRECT_DOWNLOAD_WAIT_MS);
+			console.log(`[video-dl bg] direct download settled: state=${state} (id=${id})`);
+			if (state === 'interrupted') {
+				const item = (await chrome.downloads.search({ id }).catch(() => [])).find((d) => d.id === id);
+				throw new Error((item && item.error) || 'The download was interrupted (the server may have blocked it)');
+			}
+			if (state === 'canceled') throw new Error(T('errCanceled', 'Download was canceled.'));
+			if (state === 'complete') {
+				await enforceName(id);
+				notifyDownload(wanted, true, null, videoId); // a "timeout" is still running: no notice yet
+			}
+			return { ok: true, id };
+		} finally {
+			if (onProgress) chrome.downloads.onProgress.removeListener(onProgress);
+		}
+	} catch (e) {
+		return { ok: false, error: errMsg(e) };
+	} finally {
+		endTransfer();
+		// The transfer is over (completed, failed, or canceled):
+		// a later cancel request must not touch this id.
+		if (videoId != null) browserDlByVideo.delete(videoId);
+	}
+}
+
+/* ---------------- download history ----------------
+   The last N chrome.downloads saves — the popup's history view. An entry
+   is recorded the moment the download has an id (see
+   runDirectDownload / saveBlob); its state is merged from the live
+   chrome.downloads at read time, so in-flight, canceled and interrupted
+   downloads all show correctly. Every storage call is guarded: a sandbox
+   (or browser) without a working storage.local must never break a save. */
+
+const HISTORY_KEY = 'downloadHistory';
+const HISTORY_CAP = 50;
+
+async function getHistory() {
+	try {
+		if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local
+			&& typeof chrome.storage.local.get === 'function') {
+			const out = await chrome.storage.local.get(HISTORY_KEY);
+			const list = out && out[HISTORY_KEY];
+			if (Array.isArray(list)) return list;
+		}
+	} catch { /* storage unavailable: empty history */ }
+	return [];
+}
+
+async function setHistory(list) {
+	try {
+		if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local
+			&& typeof chrome.storage.local.set === 'function') {
+			await chrome.storage.local.set({ [HISTORY_KEY]: list });
+		}
+	} catch { /* storage unavailable: the save itself is unaffected */ }
+}
+
+/** Add one save to the top of the history (deduped by downloads id). */
+async function recordHistory(entry) {
+	if (!entry || entry.id == null) return;
+	const item = {
+		id: entry.id,
+		url: (typeof entry.url === 'string' && /^https?:/i.test(entry.url)) ? entry.url : null,
+		filename: String(entry.filename || 'file'),
+		startedAt: (typeof entry.startedAt === 'number' && entry.startedAt > 0) ? entry.startedAt : Date.now(),
+		videoId: entry.videoId != null ? entry.videoId : null,
+		tabId: entry.tabId != null ? entry.tabId : null,
+		frameId: entry.frameId != null ? entry.frameId : null,
+		kind: entry.kind || 'video',
+	};
+	const list = (await getHistory()).filter((e) => e && e.id !== item.id);
+	list.unshift(item);
+	if (list.length > HISTORY_CAP) list.length = HISTORY_CAP;
+	await setHistory(list);
+}
+
+/** id -> the LIVE chrome.downloads item (or an empty map when the API is
+    unavailable — history entries then simply show as "removed"). */
+async function liveDownloadStates() {
+	try {
+		if (typeof chrome !== 'undefined' && chrome.downloads
+			&& typeof chrome.downloads.search === 'function') {
+			const items = await chrome.downloads.search({});
+			const map = new Map();
+			for (const d of items) {
+				if (d && d.id != null) map.set(d.id, d);
+			}
+			return map;
+		}
+	} catch { /* downloads API unavailable */ }
+	return new Map();
+}
+
+/* ---------------- HLS / DASH manifests ----------------
+   Parsed in the worker (the only context that can fetch the manifest
+   cross-origin) with plain string matching — no DOMParser (the service
+   worker has no DOM). Enough for the common patterns:
+     HLS master playlist  -> one variant per #EXT-X-STREAM-INF (the
+                             variant's media playlist is its plan);
+     HLS media playlist   -> the single quality, segments from the
+                             #EXTINF lines;
+     DASH MPD             -> one variant per <Representation> (video
+                             AdaptationSets first), segments from a
+                             SegmentTemplate ($Number$ / $Time$ +
+                             SegmentTimeline) or a SegmentURL list.
+   Anything unrecognized degrades to "no variants" (listStreamVariants
+   answers ok:false with a reason) instead of a broken download. */
+
+/** Resolve `ref` against `base` (absolute refs pass through). */
+function resolveUrl(base, ref) {
+	const u = String(ref || '').trim();
+	if (!u) return null;
+	if (/^[a-z][a-z0-9+.-]*:\/\//i.test(u) || u.startsWith('blob:') || u.startsWith('data:')) return u;
+	try {
+		return new URL(u, base).toString();
+	} catch { /* relative against a broken base: best effort */ }
+	return u;
+}
+
+/** An attribute value from an HLS tag's attribute string. Both spellings
+    are legal (RFC 8216): quoted (CODECS="avc1.4d401e,mp4a.40.2") and bare
+    (BANDWIDTH=1000000, RESOLUTION=1280x720) — the bare form is what
+    ffmpeg / shaka / most packagers actually emit, so match it too. */
+function hlsAttr(attrs, name) {
+	const text = String(attrs || '');
+	const q = text.match(new RegExp(name + '="([^"]*)"'));
+	if (q) return q[1];
+	const b = text.match(new RegExp(name + '=([^,\\s]+)'));
+	return b ? b[1] : null;
+}
+
+/** Parse an HLS playlist (master or media) into the shared shape:
+    { type, variants: [{ bandwidth, resolution, codecs, label, url, plan }] }.
+    Returns null when neither variants nor segments are found. */
+function parseHlsManifest(text, baseUrl) {
+	const lines = String(text || '').split(/\r?\n/);
+	const variants = [];
+	const segments = [];
+	let pending = null;
+	for (const rawLine of lines) {
+		const line = rawLine.trim();
+		if (!line) continue;
+		if (line.startsWith('#EXT-X-STREAM-INF:')) {
+			const a = line.slice('#EXT-X-STREAM-INF:'.length);
+			pending = {
+				kind: 'variant',
+				bandwidth: Number(hlsAttr(a, 'BANDWIDTH')) || 0,
+				resolution: hlsAttr(a, 'RESOLUTION'),
+				codecs: hlsAttr(a, 'CODECS'),
+				url: null,
+			};
+			continue;
+		}
+		if (line.startsWith('#EXTINF:')) {
+			const dur = Number(line.slice('#EXTINF:'.length).split(',')[0]);
+			pending = { kind: 'segment', duration: Number.isFinite(dur) && dur > 0 ? dur : 0 };
+			continue;
+		}
+		if (line.startsWith('#')) { pending = null; continue; } // other tags
+		const url = resolveUrl(baseUrl, line);
+		if (!url) continue;
+		if (!pending) continue;
+		if (pending.kind === 'variant') {
+			pending.url = url;
+			variants.push(pending);
+		} else {
+			segments.push({ url, size: 0, duration: pending.duration });
+		}
+		pending = null;
+	}
+	if (variants.length) {
+		return {
+			type: 'hls-master',
+			variants: variants.map((v) => ({
+				bandwidth: v.bandwidth,
+				resolution: v.resolution,
+				codecs: v.codecs,
+				label: null,
+				url: v.url,
+				plan: { kind: 'hls-variant', url: v.url },
+			})),
+		};
+	}
+	if (segments.length) {
+		return {
+			type: 'hls-media',
+			variants: [{
+				bandwidth: 0,
+				resolution: null,
+				codecs: null,
+				label: null,
+				url: baseUrl, // the single quality IS the media playlist
+				plan: { kind: 'hls-media', url: baseUrl, segments },
+			}],
+		};
+	}
+	return null;
+}
+
+/** An attribute value from a DASH element block (<Representation ...>).
+    The name must start a token (start of the tag or after whitespace), so
+    width="640" is found in bandwidth="800000" width="640" — not the
+    width="…" INSIDE "bandwidth=…" (a bare substring match would return
+    800000 as the width). */
+function dashAttr(block, name) {
+	const m = String(block || '').match(new RegExp('(?:^|\\s)' + name + '="([^"]*)"'));
+	return m ? m[1] : null;
+}
+
+/** An ISO 8601 duration ("PT1H30M45S", "P1DT2H", "PT30.5S") in seconds.
+    0 when the value is missing or unparseable. */
+function iso8601DurationToSeconds(value) {
+	const m = String(value || '').trim().toUpperCase().match(
+		/^P(?:(\d+(?:\.\d+)?)D)?(?:T(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?)?$/);
+	if (!m) return 0;
+	return (Number(m[1]) || 0) * 86400 + (Number(m[2]) || 0) * 3600
+		+ (Number(m[3]) || 0) * 60 + (Number(m[4]) || 0);
+}
+
+/** Parse a DASH MPD into the shared shape. Returns null when no video
+    Representation with resolvable segments is found. */
+function parseDashManifest(text, baseUrl) {
+	const xml = String(text || '');
+	// The presentation duration lives on the MPD ROOT (mediaPresentationDuration
+	// "PT30S", or a plain duration in seconds) — NOT in the SegmentTemplate,
+	// whose duration="480000" timescale="90000" is a tick count. Reading the
+	// first duration attribute anywhere (the old behavior) inflated the
+	// segment count to ~timescale (90 000 phantom segments).
+	const rootMatch = xml.match(/<MPD\b[^>]*>/);
+	const root = rootMatch ? rootMatch[0] : '';
+	const mpdDur = iso8601DurationToSeconds(dashAttr(root, 'mediaPresentationDuration'))
+		|| Number(dashAttr(root, 'duration')) || 0;
+
+	// SegmentTemplate (MPD- or AdaptationSet-level): the first one wins.
+	const tplMatch = xml.match(/<SegmentTemplate\b[^>]*>/);
+	const tpl = tplMatch ? tplMatch[0] : '';
+	const tplMedia = dashAttr(tpl, 'media');
+	const tplInit = dashAttr(tpl, 'initialization');
+	const tplStart = Number(dashAttr(tpl, 'startNumber')) || 1;
+	const tplDur = Number(dashAttr(tpl, 'duration')) || 0;
+	const tplScale = Number(dashAttr(tpl, 'timescale')) || 1;
+
+	// SegmentList: explicit <SegmentURL media="..."> entries.
+	const segList = [];
+	for (const m of xml.matchAll(/<SegmentURL\b[^>]*>/g)) {
+		const u = dashAttr(m[0], 'media');
+		if (u) segList.push(resolveUrl(baseUrl, u));
+	}
+
+	// SegmentTimeline: S entries (t, d, r) in the template's timescale.
+	const timeline = [];
+	for (const m of xml.matchAll(/<S\b[^>]*>/g)) {
+		const s = m[0];
+		const t = Number(dashAttr(s, 't')) || 0;
+		const d = Number(dashAttr(s, 'd')) || 0;
+		const rRaw = dashAttr(s, 'r');
+		const r = rRaw != null ? (Number(rRaw) || 0) : 0;
+		timeline.push({ t, d, r });
+	}
+	const segTimes = [];
+	for (const s of timeline) {
+		for (let k = 0; k <= s.r; k++) segTimes.push(s.t + k * s.d);
+	}
+
+	// Segment count for $Number$ / $Time$ templates.
+	let segCount = 0;
+	if (tplDur > 0 && mpdDur > 0) {
+		const segDurSec = tplDur / tplScale;
+		if (segDurSec > 0) segCount = Math.max(1, Math.ceil(mpdDur / segDurSec));
+	}
+	if (!segCount && segTimes.length) segCount = segTimes.length;
+
+	// Representations (video first: a mimeType of video/* or a known video
+	// codec; otherwise width/height; otherwise the first set).
+	const reps = [];
+	for (const m of xml.matchAll(/<Representation\b[^>]*>/g)) {
+		const b = m[0];
+		const mime = dashAttr(b, 'mimeType') || '';
+		const codecs = dashAttr(b, 'codecs') || '';
+		const width = Number(dashAttr(b, 'width')) || 0;
+		const height = Number(dashAttr(b, 'height')) || 0;
+		const isVideo = mime.startsWith('video/') ||
+			/avc1|hev1?|hvc1|vp[89]|av01/i.test(codecs) || (width > 0 && height > 0);
+		reps.push({
+			bandwidth: Number(dashAttr(b, 'bandwidth')) || 0,
+			codecs: codecs || null,
+			resolution: (width > 0 && height > 0) ? `${width}x${height}` : null,
+			isVideo,
+		});
+	}
+	if (!reps.length) return null;
+
+	// The variant's segments (all Representations share the template).
+	const initUrl = tplInit ? resolveUrl(baseUrl, tplInit) : null;
+	const buildSegments = () => {
+		const out = [];
+		if (segList.length) {
+			for (const u of segList) out.push({ url: u, size: 0 });
+			return out;
+		}
+		if (tplMedia && tplMedia.includes('$Number$')) {
+			for (let i = 0; i < segCount; i++) {
+				const u = resolveUrl(baseUrl, tplMedia.replace('$Number$', String(tplStart + i)));
+				if (u) out.push({ url: u, size: 0 });
+			}
+			return out;
+		}
+		if (tplMedia && tplMedia.includes('$Time$')) {
+			for (let i = 0; i < segCount; i++) {
+				const t = segTimes[i] != null ? segTimes[i] : (tplDur > 0 ? i * tplDur : 0);
+				const u = resolveUrl(baseUrl, tplMedia.replace('$Time$', String(t)));
+				if (u) out.push({ url: u, size: 0 });
+			}
+		}
+		return out;
+	};
+	const segments = buildSegments();
+	if (!segments.length) return null; // nothing resolvable to fetch
+
+	const videoReps = reps.filter((r) => r.isVideo);
+	const chosen = videoReps.length ? videoReps : reps;
+	return {
+		type: 'dash',
+		variants: chosen.map((r, i) => ({
+			bandwidth: r.bandwidth,
+			resolution: r.resolution,
+			codecs: r.codecs,
+			label: null,
+			url: `${baseUrl}#rep-${i}`, // synthetic id (the picker's match key)
+			plan: { kind: 'dash', initUrl, segments },
+		})),
+	};
+}
+
+/** Fetch a manifest and parse it into the shared shape. A manifest that
+    parses to nothing is offered as a single plain-file variant — the
+    downloader can still fetch it as-is. */
+async function fetchAndParseManifest(url, cancelFlag) {
+	if (cancelFlag && cancelFlag.cancelled) throw new Error(T('errCanceled', 'Download was canceled.'));
+	let res;
+	try {
+		res = await fetch(url, {
+			credentials: 'include',
+			cache: 'no-store',
+			signal: (cancelFlag && cancelFlag.signal) || undefined,
+		});
+	} catch (e) {
+		if (cancelFlag && cancelFlag.cancelled) throw new Error(T('errCanceled', 'Download was canceled.'));
+		throw e;
+	}
+	if (!res.ok) throw new Error(T('errFetchFailed', `Fetch failed: HTTP ${res.status}`, res.status));
+	const text = await res.text();
+	if (String(text || '').trim() === '') throw new Error(T('errManifestEmpty', 'The stream manifest is empty.'));
+	const isDash = /\.mpd(\?|#|$)/i.test(url) || /^\s*<\?xml/i.test(text) || /<MPD\b/i.test(text);
+	let parsed = isDash ? parseDashManifest(text, url) : parseHlsManifest(text, url);
+	if (!parsed) {
+		parsed = isDash ? parseHlsManifest(text, url) : parseDashManifest(text, url); // cross-check
+	}
+	if (!parsed || !parsed.variants || !parsed.variants.length) {
+		return {
+			type: 'file',
+			variants: [{
+				bandwidth: 0, resolution: null, codecs: null, label: null,
+				url, plan: { kind: 'file', url },
+			}],
+		};
+	}
+	return parsed;
+}
+
+/** The user's variant choice (a variant url) or 'auto' -> the
+    highest-bandwidth variant. */
+function pickVariant(manifest, choice) {
+	if (!manifest || !Array.isArray(manifest.variants) || !manifest.variants.length) return null;
+	if (choice && choice !== 'auto') {
+		const byUrl = manifest.variants.find((v) => v && v.url === choice);
+		if (byUrl) return byUrl;
+	}
+	let best = manifest.variants[0];
+	for (const v of manifest.variants) {
+		if ((v && v.bandwidth || 0) > (best && best.bandwidth || 0)) best = v;
+	}
+	return best;
+}
+
+/** Resolve a variant to { url, segments }: an hls-master variant's media
+    playlist is fetched for its segments; hls-media / dash plans already
+    carry them; a 'file' plan is the single URL itself. */
+async function resolveVariantPlan(manifest, variant, cancelFlag) {
+	const plan = (variant && variant.plan) || {};
+	if (plan.kind === 'dash') {
+		// DASH fMP4: the initialization segment must lead the byte stream.
+		const segments = (plan.segments || []).slice();
+		if (plan.initUrl) segments.unshift({ url: plan.initUrl, size: 0 });
+		return { url: variant.url, segments };
+	}
+	if (plan.kind === 'hls-media') {
+		return { url: variant.url, segments: plan.segments || [] };
+	}
+	if (plan.kind === 'hls-variant' && plan.url) {
+		const inner = await fetchAndParseManifest(plan.url, cancelFlag);
+		if (inner.type === 'hls-media') {
+			return { url: variant.url, segments: (inner.variants[0] && inner.variants[0].plan.segments) || [] };
+		}
+		const innerVariant = pickVariant(inner, 'auto');
+		if (innerVariant && innerVariant.plan && innerVariant.plan.kind === 'hls-media') {
+			return { url: variant.url, segments: innerVariant.plan.segments || [] };
+		}
+		return { url: variant.url, segments: [{ url: plan.url, size: 0 }] };
+	}
+	return { url: variant.url, segments: [{ url: variant.url, size: 0 }] };
+}
+
+/** Throttled progress push for a segment download: at most one per
+    100 ms, so a burst of tiny segments cannot flood the popup. */
+function makeProgressReporter(frameId, videoId) {
+	let last = 0;
+	return (received, total) => {
+		const now = Date.now();
+		if (now - last < PROGRESS_PUSH_INTERVAL_MS && !(total > 0 && received >= total)) return;
+		last = now;
+		pushProgress(frameId, videoId, received, total);
+	};
+}
+
+/** Fetch every segment in order and concatenate it into one Blob.
+    Returns { blob, mime } (the mime is the first segment's
+    Content-Type). Cancel: checked between segments and via the fetch
+    signal (a pending read is aborted at once). */
+async function downloadSegmentList(segments, total, report, cancelFlag) {
+	if (!segments || !segments.length) {
+		throw new Error(T('errNoSegments', 'The stream playlist has no segments.'));
+	}
+	const canceled = () => new Error(T('errCanceled', 'Download was canceled.'));
+	const parts = [];
+	let received = 0;
+	let mime = 'application/octet-stream';
+	for (let i = 0; i < segments.length; i++) {
+		if (cancelFlag && cancelFlag.cancelled) throw canceled();
+		let res;
+		try {
+			res = await fetch(segments[i].url, {
+				credentials: 'include',
+				cache: 'no-store',
+				signal: (cancelFlag && cancelFlag.signal) || undefined,
+			});
+		} catch (e) {
+			if (cancelFlag && cancelFlag.cancelled) throw canceled();
+			throw e;
+		}
+		if (!res.ok) throw new Error(T('errFetchFailed', `Fetch failed: HTTP ${res.status}`, res.status));
+		const buf = await res.arrayBuffer();
+		if (cancelFlag && cancelFlag.cancelled) throw canceled();
+		if (i === 0) {
+			const ct = (res.headers && res.headers.get && res.headers.get('content-type')) || '';
+			if (ct) mime = ct.split(';')[0].trim() || mime;
+		}
+		if (buf.byteLength) parts.push(new Uint8Array(buf));
+		received += buf.byteLength;
+		if (report) report(received, total);
+	}
+	if (!received) throw new Error(T('errEmptyBody', 'The video returned an empty body.'));
+	return { blob: new Blob(parts, { type: mime }), mime };
+}
+
+/** Swap the filename's extension for .ts (a TS-segment stream saves as
+    a .ts file). */
+function ensureTsName(filename) {
+	const stem = String(filename || '').replace(/\.[a-z0-9]{2,5}$/i, '').trim();
+	return (stem || 'video') + '.ts';
+}
 
 /* ---------------- messages ---------------- */
 
@@ -594,113 +1219,137 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 	}
 
 	if (msg.type === 'downloadDirect') {
-		// The folder setting is applied here (and in saveBlob() for the
-		// other paths): the filename is relative to the browser's download
-		// directory and subfolders are created on the fly.
+		// The folder setting is applied in runDirectDownload (and in
+		// saveBlob() for the other paths): the filename is relative to the
+		// browser's download directory and subfolders are created on the
+		// fly. A failed direct download is INTERMEDIATE: the content
+		// script falls back to the page fetch and then the background
+		// fetch, any of which may still succeed. The FINAL failure (all
+		// paths exhausted) is notified by the downloadViaBackground /
+		// saveBlob paths and the content script's backstop — notifying
+		// here would raise a false alarm whenever a fallback recovers.
 		(async () => {
-			const s = await getSettings();
-			const filename = await withDownloadFolder(String(msg.filename || ''));
-			const wanted = filename.split(/[\\/]/).pop() || '';
+			sendResponse(await runDirectDownload(
+				String(msg.url || ''), String(msg.filename || ''),
+				{
+					videoId: msg.videoId != null ? msg.videoId : null,
+					frameId: senderFrameId(sender),
+					tabId: (sender && sender.tab && sender.tab.id != null) ? sender.tab.id : null,
+					kind: 'video',
+				}));
+		})();
+		return true; // async response
+	}
 
-			// Primary path for direct files: the browser downloads the URL
-			// itself, so initiation is instant and the bytes stream straight to
-			// disk. The server's Content-Disposition header can override our
-			// filename, so force the requested name back on once the download
-			// has settled and the name is final (best-effort; some Chromium
-			// browsers such as Edge don't implement downloads.fetch/update).
-			const enforceName = async (id) => {
-				if (!wanted) return;
-				if (typeof chrome.downloads?.fetch !== 'function' || typeof chrome.downloads?.update !== 'function') {
-					console.log('[video-dl bg] downloads.fetch/update unavailable in this browser; skipping filename enforcement');
+	if (msg.type === 'getDownloadHistory') {
+		// The popup's history view: the recorded entries with their LIVE
+		// state (a download that is still running / was canceled shows as
+		// such; a file the user deleted from the download folder shows as
+		// "removed").
+		(async () => {
+			try {
+				const [list, states] = await Promise.all([getHistory(), liveDownloadStates()]);
+				const history = list.map((e) => {
+					const d = states.get(e.id);
+					const state = (d && d.state) || 'unknown';
+					return {
+						...e,
+						state,
+						filename: (d && d.filename) || e.filename,
+						size: (d && typeof d.fileSize === 'number') ? d.fileSize : null,
+					};
+				});
+				sendResponse({ ok: true, history });
+			} catch (e) {
+				sendResponse({ ok: false, error: errMsg(e) });
+			}
+		})();
+		return true; // async response
+	}
+
+	if (msg.type === 'redownload') {
+		// Repeat a history entry: an http(s) source goes through the
+		// browser download again; a captured blob: stream is re-driven
+		// through the content script (if its tab + frame still exist).
+		(async () => {
+			try {
+				const list = await getHistory();
+				const item = list.find((e) => e.id === msg.historyId);
+				if (!item) {
+					sendResponse({ ok: false, error: T('histNoRedownload', 'This download can no longer be repeated.') });
+					return;
+				}
+				if (item.url) {
+					const res = await runDirectDownload(item.url, item.filename, {
+						videoId: item.videoId != null ? item.videoId : null,
+						frameId: item.frameId != null ? item.frameId : 0,
+						tabId: item.tabId != null ? item.tabId : null,
+						kind: item.kind || 'video',
+					});
+					if (!res || !res.ok) res = { ok: false, error: T('errRedownload', 'Could not re-download: $1', (res && res.error) || 'unknown error') };
+					sendResponse(res);
+					return;
+				}
+				if (item.tabId == null || item.videoId == null) {
+					sendResponse({ ok: false, error: T('histNoRedownload', 'This download can no longer be repeated.') });
 					return;
 				}
 				try {
-					const item = await chrome.downloads.fetch(id);
-					const actual = String((item && item.filename) || '').split(/[\\/]/).pop() || '';
-					if (!actual || actual === wanted) return;
-					// A name that is just our wanted name with a uniquify
-					// suffix ("clip (1).mp4") is Chrome's "keep both"
-					// collision rename, NOT a server Content-Disposition
-					// override. Renaming it back would collide with the
-					// file that already exists (and silently defeat the
-					// uniquify conflict action), so leave it.
-					const stem = (n) => String(n).replace(/\.[a-z0-9]{2,5}$/i, '').toLowerCase();
-					if (stem(actual).replace(/\s+\(\d+\)$/, '') === stem(wanted)) {
-						console.log(`[video-dl bg] kept Chrome's uniquified name "${actual}" (collision rename, not a server override)`);
-						return;
-					}
-					// Update to the full (folder-prefixed) path so the
-					// rename keeps the configured subfolder.
-					await chrome.downloads.update(id, { filename });
-					console.log(`[video-dl bg] server forced "${actual}" -> renamed to "${wanted}"`);
+					const resp = await chrome.tabs.sendMessage(
+						item.tabId,
+						{
+							type: 'downloadVideo',
+							id: item.videoId,
+							filename: item.filename,
+							audioOnly: item.kind === 'audio',
+						},
+						{ frameId: item.frameId != null ? item.frameId : 0 },
+					);
+					sendResponse(resp && resp.ok
+						? { ok: true }
+						: { ok: false, error: (resp && resp.error) || T('histNoRedownload', 'This download can no longer be repeated.') });
 				} catch (e) {
-					console.warn('[video-dl bg] could not enforce filename:', e);
+					sendResponse({ ok: false, error: T('histNoRedownload', 'This download can no longer be repeated.') });
 				}
-			};
+			} catch (e) {
+				sendResponse({ ok: false, error: errMsg(e) });
+			}
+		})();
+		return true; // async response
+	}
 
-			// "Initiated" is not "saved": wait for the final state so an
-			// interrupted download (blocked server, network drop) surfaces as an
-			// error and the content script can fall back to another path. The
-			// keep-alive covers the whole transfer (see syncKeepalive).
-			beginTransfer();
-			console.log(`[video-dl bg] direct download started: "${msg.url}" -> "${filename}"`);
-			// While the browser runs the download, relay its live progress to
-			// the popup (the content script cannot see it — the download lives
-			// in the browser, not the page). Guarded: some Chromium builds have
-			// no onProgress (the existing tests' mocks don't either).
-			const videoId = msg.videoId || null;
-			const frameId = senderFrameId(sender);
-			const hasOnProgress = typeof chrome.downloads?.onProgress?.addListener === 'function';
-			chrome.downloads
-				.download({
-					url: msg.url,
-					filename,
-					conflictAction: s.conflictAction || 'uniquify',
-					saveAs: !!s.saveAs,
-				})
-				.then(async (id) => {
-					// Track it so a cancel request can stop it.
-					if (msg.videoId != null) browserDlByVideo.set(msg.videoId, id);
-					const onProgress = hasOnProgress
-						? (delta) => {
-							if (!delta || delta.id !== id) return;
-							pushProgress(frameId, videoId, delta.bytesReceived, delta.totalBytes);
-						}
-						: null;
-					if (onProgress) chrome.downloads.onProgress.addListener(onProgress);
-					try {
-						const state = await waitDownloadState(id, DIRECT_DOWNLOAD_WAIT_MS);
-						console.log(`[video-dl bg] direct download settled: state=${state} (id=${id})`);
-						if (state === 'interrupted') {
-							const item = (await chrome.downloads.search({ id }).catch(() => [])).find((d) => d.id === id);
-							throw new Error((item && item.error) || 'The download was interrupted (the server may have blocked it)');
-						}
-						if (state === 'canceled') throw new Error('Download was canceled.');
-						if (state === 'complete') {
-							await enforceName(id);
-							notifyDownload(wanted, true); // a "timeout" is still running: no notice yet
-						}
-						sendResponse({ ok: true, id });
-					} finally {
-						if (onProgress) chrome.downloads.onProgress.removeListener(onProgress);
-					}
-				})
-				.catch((e) => {
-					// A failed direct download is INTERMEDIATE: the content
-					// script falls back to the page fetch and then the
-					// background fetch, any of which may still succeed. The
-					// FINAL failure (all paths exhausted) is notified by the
-					// downloadViaBackground / saveBlob paths and the content
-					// script's backstop — notifying here would raise a false
-					// alarm whenever a fallback recovers.
-					sendResponse({ ok: false, error: errMsg(e) });
-				})
-				.finally(() => {
-					endTransfer();
-					// The transfer is over (completed, failed, or canceled):
-					// a later cancel request must not touch this id.
-					if (msg.videoId != null) browserDlByVideo.delete(msg.videoId);
-				});
+	if (msg.type === 'openFile') {
+		// Show the history entry in the browser's download folder.
+		(async () => {
+			try {
+				const list = await getHistory();
+				const item = list.find((e) => e.id === msg.historyId);
+				if (!item || item.id == null) {
+					sendResponse({ ok: false, error: T('histOpenError', 'Could not open the file (it may no longer exist).') });
+					return;
+				}
+				if (!chrome.downloads || typeof chrome.downloads.show !== 'function') {
+					sendResponse({ ok: false, error: T('histOpenError', 'Could not open the file (it may no longer exist).') });
+					return;
+				}
+				const p = chrome.downloads.show(item.id);
+				if (p && typeof p.catch === 'function') await p;
+				sendResponse({ ok: true });
+			} catch (e) {
+				sendResponse({ ok: false, error: T('histOpenError', 'Could not open the file (it may no longer exist).') });
+			}
+		})();
+		return true; // async response
+	}
+
+	if (msg.type === 'clearHistory') {
+		(async () => {
+			try {
+				await setHistory([]);
+				sendResponse({ ok: true });
+			} catch (e) {
+				sendResponse({ ok: false, error: errMsg(e) });
+			}
 		})();
 		return true; // async response
 	}
@@ -718,7 +1367,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 					// A result first, so the content script reports
 					// "canceled" instead of "lost connection"; the content
 					// script disconnects on the result, which cleans the job.
-					try { port.postMessage({ type: 'result', ok: false, error: 'Download was canceled.' }); } catch { }
+					try { port.postMessage({ type: 'result', ok: false, error: T('errCanceled', 'Download was canceled.') }); } catch { }
 				}
 			}
 			const dlId = browserDlByVideo.get(videoId);
@@ -735,6 +1384,114 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 		return;
 	}
 
+	if (msg.type === 'listStreamVariants') {
+		// The popup's quality picker: parse the manifest (HLS/DASH) into
+		// the selectable variants. A failure answers ok:false with a
+		// reason — the picker then keeps "Best available".
+		(async () => {
+			try {
+				const url = String(msg.url || '');
+				if (!/^https?:/i.test(url)) {
+					sendResponse({ ok: false, error: 'Only http(s) URLs are supported.' });
+					return;
+				}
+				if (!(await hasHostPermission())) {
+					sendResponse({ ok: false, error: 'no-host-permission' });
+					return;
+				}
+				const manifest = await fetchAndParseManifest(url, null);
+				sendResponse({
+					ok: true,
+					type: manifest.type,
+					variants: manifest.variants,
+				});
+			} catch (e) {
+				sendResponse({ ok: false, error: errMsg(e) });
+			}
+		})();
+		return true; // async response
+	}
+
+	if (msg.type === 'downloadStream') {
+		// A manifest video (.m3u8 / .mpd): the worker fetches the chosen
+		// variant's segments (or the highest bandwidth for 'auto') and
+		// saves them through the normal blob funnel — folder, conflict,
+		// save-as, audio, notifications, history all apply. Cancellation
+		// goes through the same bgFetchByVideo flag as background fetches.
+		const videoId = msg.videoId != null ? msg.videoId : null;
+		const frameId = (typeof msg.frameId === 'number') ? msg.frameId : senderFrameId(sender);
+		const audioOnly = !!msg.audioOnly;
+		const alsoAudio = !!msg.alsoAudio;
+		const ctx = {
+			videoId,
+			frameId,
+			tabId: msg.tabId != null ? msg.tabId : null,
+			kind: audioOnly ? 'audio' : 'video',
+		};
+		const report = makeProgressReporter(frameId, videoId);
+		const aborter = (typeof AbortController === 'function') ? new AbortController() : null;
+		const cancelFlag = {
+			cancelled: false,
+			signal: aborter ? aborter.signal : undefined,
+			abort: aborter ? () => { try { aborter.abort(); } catch { } } : null,
+		};
+		(async () => {
+			beginTransfer();
+			if (videoId != null) bgFetchByVideo.set(videoId, cancelFlag);
+			const filename = String(msg.filename || 'video');
+			try {
+				if (!(await ensureHostPermission())) {
+					const noPerm = T('errNoPermission', 'No permission to fetch the video from the extension.');
+					notifyDownload(filename, false, noPerm, videoId);
+					sendResponse({ ok: false, error: noPerm });
+					return;
+				}
+				const manifestUrl = String(msg.manifestUrl || '');
+				const manifest = await fetchAndParseManifest(manifestUrl, cancelFlag);
+				const variant = pickVariant(manifest, String(msg.variant || 'auto'));
+				if (!variant) {
+					throw new Error(T('errNoVariants', 'The manifest offers no downloadable video variants.'));
+				}
+				const plan = await resolveVariantPlan(manifest, variant, cancelFlag);
+				const segments = plan.segments || [];
+				if (!segments.length) {
+					throw new Error(T('errNoSegments', 'The stream playlist has no segments.'));
+				}
+				const total = segments.every((s) => s.size > 0)
+					? segments.reduce((n, s) => n + s.size, 0)
+					: 0;
+				console.log(`[video-dl bg] stream download: "${manifestUrl}" -> ${segments.length} segment(s) -> "${filename}"`);
+				const { blob, mime } = await downloadSegmentList(segments, total, report, cancelFlag);
+				// TS segments (HLS) save as a .ts file regardless of the
+				// row's extension (the popup keeps its naming for the rest).
+				let fname = filename;
+				const firstSeg = String((segments[0] && segments[0].url) || '');
+				if (mime === 'video/mp2t' || /\.ts(\?|#|$)/i.test(firstSeg)) {
+					if (!/\.ts$/i.test(fname)) fname = ensureTsName(fname);
+				}
+				const tags = { title: msg.title || null, artist: msg.host || null };
+				const result = await saveMediaBlob(blob, fname, audioOnly, videoId, tags, alsoAudio, ctx);
+				// Settle the popup's row even if it was closed in the
+				// meantime (a reopened popup reads the pushed state).
+				pushDownloadState(frameId, videoId,
+					result && result.ok
+						? { state: 'done', filename: fname }
+						: { state: 'error', error: (result && result.error) || T('popDownloadFailed', 'Download failed') });
+				sendResponse(result);
+			} catch (e) {
+				// A stream failure is FINAL (the manifest path has no
+				// fallbacks) — notify so a closed popup does not hide it.
+				notifyDownload(filename, false, errMsg(e), videoId);
+				pushDownloadState(frameId, videoId, { state: 'error', error: errMsg(e) });
+				sendResponse({ ok: false, error: errMsg(e) });
+			} finally {
+				if (videoId != null) bgFetchByVideo.delete(videoId);
+				endTransfer();
+			}
+		})();
+		return true; // async response
+	}
+
 	if (msg.type === 'downloadStart') {
 		jobs.set(msg.jobId, {
 			parts: [],
@@ -749,6 +1506,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 			alsoAudio: !!msg.alsoAudio, // "also save audio": video + a separate audio file
 			title: msg.title || null,  // ID3 title (TIT2) for MP3 saves
 			host: msg.host || null,    // ID3 artist (TPE1): the page's host
+			// History attribution (the finished capture records it).
+			ctx: {
+				videoId: msg.videoId || null,
+				frameId: senderFrameId(sender),
+				tabId: (sender && sender.tab && sender.tab.id != null) ? sender.tab.id : null,
+				kind: msg.audioOnly ? 'audio' : 'video',
+			},
 		});
 		if (msg.videoId != null) jobByVideo.set(msg.videoId, msg.jobId);
 		beginTransfer();
@@ -777,6 +1541,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 		const frameId = senderFrameId(sender);
 		const audioOnly = !!msg.audioOnly;
 		const alsoAudio = !!msg.alsoAudio;
+		// History attribution (the save records it): the sender's tab and
+		// frame, and the row's kind (an audio-only save records 'audio').
+		const ctx = {
+			videoId,
+			frameId,
+			tabId: (sender && sender.tab && sender.tab.id != null) ? sender.tab.id : null,
+			kind: audioOnly ? 'audio' : 'video',
+		};
 		// Throttled like the chunk path: a bursty CDN can yield many small
 		// reads, and the popup does not need more than ~10 ticks/s.
 		const report = (() => {
@@ -802,15 +1574,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 			const filename = String(msg.filename || 'video');
 			try {
 				if (!(await ensureHostPermission())) {
-					notifyDownload(filename, false, 'No permission to fetch the video from the extension.', videoId);
-					sendResponse({ ok: false, error: 'No permission to fetch the video from the extension.' });
+					const noPerm = T('errNoPermission', 'No permission to fetch the video from the extension.');
+					notifyDownload(filename, false, noPerm, videoId);
+					sendResponse({ ok: false, error: noPerm });
 					return;
 				}
 				// ID3 tags for an audio-only MP3 save: the content script
 				// knows the video's title and the page's host.
 				const tags = { title: msg.title || null, artist: msg.host || null };
 				sendResponse(await backgroundFetchDownload(
-					String(msg.url || ''), filename, report, audioOnly, alsoAudio, videoId, cancelFlag, tags));
+					String(msg.url || ''), filename, report, audioOnly, alsoAudio, videoId, cancelFlag, tags, ctx));
 			} catch (e) {
 				// A throw here is a PRE-save failure (the fetch itself was
 				// refused — e.g. HTTP 403 — or the body was empty) and the
@@ -845,7 +1618,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 				} else if (typeof msg.dataUrl === 'string' && /^data:/i.test(msg.dataUrl)) {
 					// A thumbnail: the popup's decoded first frame.
 					const res = await fetch(msg.dataUrl);
-					if (!res.ok) throw new Error(`Fetch failed: HTTP ${res.status}`);
+					if (!res.ok) throw new Error(T('errFetchFailed', `Fetch failed: HTTP ${res.status}`, res.status));
 					blob = await res.blob();
 				} else if (typeof msg.url === 'string' && /^https?:/i.test(msg.url)) {
 					// A remote poster / file: extension-context fetch (the
@@ -855,15 +1628,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 						return;
 					}
 					const res = await fetch(msg.url, { credentials: 'include', cache: 'no-store' });
-					if (!res.ok) throw new Error(`Fetch failed: HTTP ${res.status}`);
+					if (!res.ok) throw new Error(T('errFetchFailed', `Fetch failed: HTTP ${res.status}`, res.status));
 					blob = await res.blob();
 				}
 				if (!blob) {
 					sendResponse({ ok: false, error: 'Nothing to save (no text, dataUrl, or url).' });
 					return;
 				}
-				// No videoId: these saves are not part of a tracked download.
-				sendResponse(await saveBlob(blob, filename, null));
+				// No videoId: these saves are not part of a tracked download —
+				// the history records them as 'file' (thumbnail / subtitles).
+				sendResponse(await saveBlob(blob, filename, null, { kind: 'file' }));
 			} catch (e) {
 				sendResponse({ ok: false, error: errMsg(e) });
 			}
@@ -1040,11 +1814,11 @@ async function fetchThumbnailPrefix(url, maxBytes, tailBytes) {
 	} catch {
 		res = await attempt(undefined);
 	}
-	if (!res.ok) throw new Error(`Fetch failed: HTTP ${res.status}`);
-	if (!res.body) throw new Error('The video returned an empty body.');
+	if (!res.ok) throw new Error(T('errFetchFailed', `Fetch failed: HTTP ${res.status}`, res.status));
+	if (!res.body) throw new Error(T('errEmptyBody', 'The video returned an empty body.'));
 
 	const head = await readBodyPrefix(res.body, cap);
-	if (!head.byteLength) throw new Error('The video returned an empty body.');
+	if (!head.byteLength) throw new Error(T('errEmptyBody', 'The video returned an empty body.'));
 	const mime = (res.headers.get('content-type') || '').split(';')[0].trim() || null;
 
 	if (tailBytes && looksLikeMp4(head)) {
@@ -1238,8 +2012,9 @@ function spliceMp4Head(head, moov) {
     drives the popup's progress bar on this path. With `audioOnly`, the
     audio track is decoded and a .wav is saved instead; with `alsoAudio`,
     the video AND a separate audio file are saved (see saveMediaBlob). */
-async function backgroundFetchDownload(url, filename, report, audioOnly, alsoAudio, videoId, cancelFlag, tags) {
+async function backgroundFetchDownload(url, filename, report, audioOnly, alsoAudio, videoId, cancelFlag, tags, ctx) {
 	console.log(`[video-dl bg] background fetch started: "${url}" -> "${filename}"${audioOnly ? ' (audio only)' : ''}${alsoAudio ? ' (video + audio)' : ''}`);
+	const canceled = () => new Error(T('errCanceled', 'Download was canceled.'));
 	const signal = (cancelFlag && cancelFlag.signal) || undefined;
 	let res;
 	try {
@@ -1248,22 +2023,22 @@ async function backgroundFetchDownload(url, filename, report, audioOnly, alsoAud
 		} catch (e) {
 			// An abort is a user cancel, not a network failure (and must
 			// not be "retried" by the fallback fetch below).
-			if (cancelFlag && cancelFlag.cancelled) throw new Error('Download was canceled.');
+			if (cancelFlag && cancelFlag.cancelled) throw canceled();
 			res = await fetch(url, { cache: 'no-store', signal });
 		}
 	} catch (e) {
-		if (cancelFlag && cancelFlag.cancelled) throw new Error('Download was canceled.');
+		if (cancelFlag && cancelFlag.cancelled) throw canceled();
 		throw e;
 	}
-	if (cancelFlag && cancelFlag.cancelled) throw new Error('Download was canceled.');
-	if (!res.ok) throw new Error(`Fetch failed: HTTP ${res.status}`);
+	if (cancelFlag && cancelFlag.cancelled) throw canceled();
+	if (!res.ok) throw new Error(T('errFetchFailed', `Fetch failed: HTTP ${res.status}`, res.status));
 
 	const canStream = !!(res.body && typeof res.body.getReader === 'function');
 	if (!canStream) {
 		const blob = await res.blob();
-		if (cancelFlag && cancelFlag.cancelled) throw new Error('Download was canceled.');
-		if (!blob.size) throw new Error('The video returned an empty body.');
-		return saveMediaBlob(blob, filename, audioOnly, videoId, tags, alsoAudio);
+		if (cancelFlag && cancelFlag.cancelled) throw canceled();
+		if (!blob.size) throw new Error(T('errEmptyBody', 'The video returned an empty body.'));
+		return saveMediaBlob(blob, filename, audioOnly, videoId, tags, alsoAudio, ctx);
 	}
 
 	const total = Number(res.headers.get('content-length')) || 0;
@@ -1275,7 +2050,7 @@ async function backgroundFetchDownload(url, filename, report, audioOnly, alsoAud
 		// canceled download (the content script does not retry other paths).
 		if (cancelFlag && cancelFlag.cancelled) {
 			reader.cancel().catch(() => { });
-			throw new Error('Download was canceled.');
+			throw canceled();
 		}
 		let step;
 		try {
@@ -1283,7 +2058,7 @@ async function backgroundFetchDownload(url, filename, report, audioOnly, alsoAud
 		} catch (e) {
 			// An abort (cancel) rejects a pending read; surface it as a
 			// cancel, not a network error.
-			if (cancelFlag && cancelFlag.cancelled) throw new Error('Download was canceled.');
+			if (cancelFlag && cancelFlag.cancelled) throw canceled();
 			throw e;
 		}
 		const { value, done } = step;
@@ -1295,8 +2070,8 @@ async function backgroundFetchDownload(url, filename, report, audioOnly, alsoAud
 	}
 	const mime = (res.headers.get('content-type') || '').split(';')[0].trim() || 'application/octet-stream';
 	const blob = new Blob(parts, { type: mime });
-	if (!blob.size) throw new Error('The video returned an empty body.');
-	return saveMediaBlob(blob, filename, audioOnly, videoId, tags, alsoAudio);
+	if (!blob.size) throw new Error(T('errEmptyBody', 'The video returned an empty body.'));
+	return saveMediaBlob(blob, filename, audioOnly, videoId, tags, alsoAudio, ctx);
 }
 
 /** Save a blob through chrome.downloads under the given filename and wait
@@ -1304,8 +2079,11 @@ async function backgroundFetchDownload(url, filename, report, audioOnly, alsoAud
     page) is prefixed here — chrome.downloads filenames are relative to
     the browser's download directory. Conflict handling and the "save as"
     dialog come from the settings page too. With `videoId`, the in-flight
-    download is tracked so a cancel request can stop it. */
-async function saveBlob(blob, filename, videoId) {
+    download is tracked so a cancel request can stop it. `ctx` (optional)
+    is the history attribution ({ videoId, frameId, tabId, kind }); the
+    save is recorded in the download history once it has an id. */
+async function saveBlob(blob, filename, videoId, ctx) {
+	const c = ctx || {};
 	const objectUrl = URL.createObjectURL(blob);
 	console.log(`[video-dl bg] saving blob as "${filename}" (${blob.size} bytes)`);
 	try {
@@ -1318,13 +2096,25 @@ async function saveBlob(blob, filename, videoId) {
 		});
 		// Track it so a cancel request can stop the in-flight save.
 		if (videoId != null) browserDlByVideo.set(videoId, id);
+		// History line the moment the save has an id (its state is merged
+		// from chrome.downloads at read time). Fire-and-forget: a history
+		// write must never break the save.
+		recordHistory({
+			id,
+			url: null,
+			filename: String(filename || 'file'),
+			videoId: videoId != null ? videoId : (c.videoId != null ? c.videoId : null),
+			tabId: c.tabId != null ? c.tabId : null,
+			frameId: c.frameId != null ? c.frameId : 0,
+			kind: c.kind || 'video',
+		}).catch(() => { });
 		const state = await waitDownloadState(id);
 		console.log(`[video-dl bg] save of "${filename}" settled: state=${state}`);
 		if (state === 'interrupted') {
 			const item = (await chrome.downloads.search({ id }).catch(() => [])).find((d) => d.id === id);
 			throw new Error((item && item.error) || 'The download was interrupted (the server may have blocked it)');
 		}
-		if (state === 'canceled') throw new Error('Download was canceled.');
+		if (state === 'canceled') throw new Error(T('errCanceled', 'Download was canceled.'));
 		notifyDownload(filename, true, null, videoId);
 		return { ok: true, state };
 	} catch (e) {
@@ -1578,14 +2368,15 @@ async function audioExtFor() {
     file from the same bytes ("also save audio" mode). If the audio
     decode fails, the video still counts as saved: the result carries
     `audioError` so the popup can surface it. */
-async function saveVideoAndAudio(blob, filename, videoId, tags) {
-	const videoResult = await saveBlob(blob, filename, videoId);
+async function saveVideoAndAudio(blob, filename, videoId, tags, ctx) {
+	const c = ctx || {};
+	const videoResult = await saveBlob(blob, filename, videoId, { ...c, kind: c.kind || 'video' });
 	if (!videoResult || !videoResult.ok) {
 		return { ok: false, error: (videoResult && videoResult.error) || 'The video save failed.' };
 	}
 	try {
 		const audio = await encodeAudioBlob(blob, tags);
-		await saveBlob(audio, ensureAudioName(filename, await audioExtFor()), videoId);
+		await saveBlob(audio, ensureAudioName(filename, await audioExtFor()), videoId, { ...c, kind: 'audio' });
 	} catch (e) {
 		return { ok: true, source: 'saved', audioError: errMsg(e) };
 	}
@@ -1600,12 +2391,13 @@ async function saveVideoAndAudio(blob, filename, videoId, tags) {
     video stays primary: see saveVideoAndAudio). The configured subfolder
     is applied by saveBlob either way, and `videoId` lets a cancel request
     stop the in-flight save. */
-async function saveMediaBlob(blob, filename, audioOnly, videoId, tags, alsoAudio = false) {
+async function saveMediaBlob(blob, filename, audioOnly, videoId, tags, alsoAudio = false, ctx) {
+	const c = ctx || {};
 	console.log(`[video-dl bg] saving media "${filename}" — mode: ${alsoAudio ? 'video + audio' : audioOnly ? 'audio only' : 'video'}`);
-	if (alsoAudio) return saveVideoAndAudio(blob, filename, videoId, tags);
-	if (!audioOnly) return saveBlob(blob, filename, videoId);
+	if (alsoAudio) return saveVideoAndAudio(blob, filename, videoId, tags, c);
+	if (!audioOnly) return saveBlob(blob, filename, videoId, c);
 	const audio = await encodeAudioBlob(blob, tags);
-	return saveBlob(audio, ensureAudioName(filename, await audioExtFor()), videoId);
+	return saveBlob(audio, ensureAudioName(filename, await audioExtFor()), videoId, { ...c, kind: 'audio' });
 }
 
 async function finishJob(job) {
@@ -1613,7 +2405,7 @@ async function finishJob(job) {
 	console.log(`[video-dl bg] stream job finished: ${job.parts.length} chunk(s), ${job.received} bytes -> saving "${job.filename}"`);
 	job.parts.length = 0; // the blob owns the bytes now
 	const result = await saveMediaBlob(blob, job.filename, job.audioOnly, job.videoId,
-		{ title: job.title, artist: job.host }, job.alsoAudio);
+		{ title: job.title, artist: job.host }, job.alsoAudio, job.ctx);
 	console.log(`[video-dl bg] stream job saved: ok=${!!(result && result.ok)}${result && result.error ? ` error=${result.error}` : ''}${result && result.audioError ? ` audioError=${result.audioError}` : ''}`);
 	return result;
 }

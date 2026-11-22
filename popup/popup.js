@@ -9,6 +9,27 @@ const $ = (s) => document.querySelector(s);
 const NAMING = (typeof globalThis !== 'undefined' ? globalThis : self).PageVideoDlNaming;
 const MIME_EXT = NAMING.MIME_EXT;
 
+/* i18n — shared/i18n.js (popup.html) attaches PageVideoDlI18n to
+   globalThis. Every user-facing string is written L(key,
+   englishFallback[, subs]): the translation when available, the English
+   text when not (test sandboxes never load the i18n file, so they keep
+   asserting the English strings). */
+const I18N = (typeof globalThis !== 'undefined' ? globalThis : self).PageVideoDlI18n || null;
+const L = (key, fallback, subs) => {
+	if (I18N && typeof I18N.t === 'function') {
+		const out = I18N.t(key, fallback, subs);
+		if (out != null) return out;
+	}
+	if (subs != null) {
+		const arr = Array.isArray(subs) ? subs : [subs];
+		return String(fallback).replace(/\$(\d+)/g, (m, n) => {
+			const i = Number(n) - 1;
+			return i >= 0 && i < arr.length ? String(arr[i]) : m;
+		});
+	}
+	return String(fallback);
+};
+
 /* Side panel detection: sidepanel/sidepanel.html embeds this page in an
    iframe; a plain popup has no parent frame. In the panel the page lives
    on (it is not closed when focus leaves), so it also re-scans on its own
@@ -42,10 +63,221 @@ let liveMode = false;    // the list keeps growing: new videos are pushed in as 
 const log = (...args) => console.log('[video-dl popup]', ...args);
 const logErr = (...args) => console.error('[video-dl popup]', ...args);
 
+const audioNote = $('#audioNote'); // absent in test stubs: guarded where used
 $('#refresh').addEventListener('click', () => main());
 $('#settings').addEventListener('click', () => chrome.runtime.openOptionsPage());
 const downloadAllBtn = $('#downloadAll');
 if (downloadAllBtn) downloadAllBtn.addEventListener('click', downloadAll);
+
+/* ---------------- download history ----------------
+   The header's 🕘 button swaps the video list for the last N extension
+   downloads (the background records every chrome.downloads save and
+   merges it with the live downloads state). All elements are optional:
+   test sandboxes only stub the core ids, so every lookup is guarded. */
+const historyBtn = $('#history');
+const historyView = $('#historyView');
+const historyList = $('#historyList');
+const historyEmpty = $('#historyEmpty');
+const historyClear = $('#historyClear');
+const historyBack = $('#historyBack');
+let historyItems = null;   // the last getDownloadHistory answer (cache)
+let historyLoading = false;
+
+function historyVisible() { return !!(historyView && !historyView.hidden); }
+
+async function fetchHistory() {
+	let resp;
+	try {
+		resp = await chrome.runtime.sendMessage({ type: 'getDownloadHistory' });
+	} catch (e) {
+		logErr('getDownloadHistory failed:', (e && e.message) || e);
+		return;
+	}
+	if (!resp || !resp.ok) {
+		setStatus(L('histError', 'Could not load the download history.', (resp && resp.error) || ''));
+		return;
+	}
+	historyItems = Array.isArray(resp.history) ? resp.history : [];
+	renderHistory();
+}
+
+function historyStateLabel(state) {
+	switch (state) {
+		case 'inProgress': return L('histInProgress', 'In progress');
+		case 'complete': return L('histComplete', 'Complete');
+		case 'canceled': return L('histCanceled', 'Canceled');
+		case 'interrupted': return L('histInterrupted', 'Interrupted');
+		default: return L('histUnknown', 'Removed');
+	}
+}
+
+function historyKindLabel(kind) {
+	if (kind === 'audio') return L('histKindAudio', 'audio');
+	if (kind === 'file') return L('histKindFile', 'file');
+	return L('histKindVideo', 'video');
+}
+
+function renderHistory() {
+	if (!historyView) return;
+	if (historyList) {
+		if (typeof historyList.innerHTML === 'string' || historyList.innerHTML == null) historyList.innerHTML = '';
+	}
+	if (!historyList) return;
+	const items = historyItems || [];
+	if (historyEmpty) historyEmpty.hidden = items.length > 0;
+	for (const item of items) {
+		const li = document.createElement('li');
+		li.className = 'hist-row';
+		li.dataset.dlId = item.id != null ? String(item.id) : '';
+
+		const main = document.createElement('div');
+		main.className = 'hist-main';
+		const titleEl = document.createElement('div');
+		titleEl.className = 'hist-title';
+		const name = String(item.filename || 'file').split(/[\\/]/).pop() || 'file';
+		titleEl.textContent = name;
+		titleEl.title = name;
+		const metaEl = document.createElement('div');
+		metaEl.className = 'hist-meta';
+		const when = item.startedAt
+			? (typeof Date !== 'undefined' ? new Date(item.startedAt).toLocaleString() : '')
+			: '';
+		metaEl.textContent = [historyKindLabel(item.kind), historyStateLabel(item.state), when].filter(Boolean).join(' · ');
+		main.append(titleEl, metaEl);
+		li.appendChild(main);
+
+		const actions = document.createElement('div');
+		actions.className = 'hist-actions';
+		if (item.state === 'complete') {
+			const openBtn = document.createElement('button');
+			openBtn.type = 'button';
+			openBtn.textContent = L('histOpen', 'Open file');
+			openBtn.addEventListener('click', () => openHistoryItem(item, openBtn));
+			actions.appendChild(openBtn);
+		}
+		if (item.state !== 'inProgress') {
+			const againBtn = document.createElement('button');
+			againBtn.type = 'button';
+			againBtn.textContent = L('histRedownload', 'Download again');
+			againBtn.addEventListener('click', () => redownloadHistoryItem(item, againBtn));
+			actions.appendChild(againBtn);
+		}
+		li.appendChild(actions);
+		historyList.appendChild(li);
+	}
+}
+
+async function openHistoryItem(item, btn) {
+	if (btn) { btn.disabled = true; }
+	try {
+		const resp = await chrome.runtime.sendMessage({ type: 'openFile', historyId: item.id });
+		if (resp && resp.ok) {
+			if (btn) {
+				btn.textContent = '✓';
+				clearTimeout(btn._histTimer);
+				btn._histTimer = setTimeout(() => { btn.textContent = L('histOpen', 'Open file'); btn.disabled = false; }, 1500);
+			}
+		} else {
+			setStatus(L('histOpenError', 'Could not open the file (it may no longer exist).', (resp && resp.error) || ''));
+			if (btn) btn.disabled = false;
+		}
+	} catch (e) {
+		setStatus(L('histOpenError', 'Could not open the file (it may no longer exist).', (e && e.message) || e));
+		if (btn) btn.disabled = false;
+	}
+}
+
+async function redownloadHistoryItem(item, btn) {
+	if (btn) { btn.disabled = true; }
+	try {
+		const resp = await chrome.runtime.sendMessage({ type: 'redownload', historyId: item.id });
+		if (!resp || !resp.ok) {
+			setStatus(L('histNoRedownload', 'This download can no longer be repeated.', (resp && resp.error) || ''));
+			if (btn) btn.disabled = false;
+			return;
+		}
+		// The background started the transfer; it is now part of the
+		// history's live state — refresh so the row shows "in progress".
+		await fetchHistory();
+	} catch (e) {
+		setStatus(L('histNoRedownload', 'This download can no longer be repeated.', (e && e.message) || e));
+		if (btn) btn.disabled = false;
+	}
+}
+
+if (historyBtn) {
+	historyBtn.addEventListener('click', () => {
+		if (historyVisible()) {
+			// Back to the videos: re-scan (cheap, and the row states are
+			// re-read from the content scripts either way).
+			if (historyView) historyView.hidden = true;
+			if (audioNote) audioNote.hidden = !audioOnly;
+			main();
+			return;
+		}
+		const listEl = $('#list');
+		const emptyEl = $('#empty');
+		if (listEl) listEl.hidden = true;
+		if (emptyEl) emptyEl.hidden = true;
+		if (audioNote) audioNote.hidden = true;
+		historyView.hidden = false;
+		if (!historyItems) fetchHistory();
+		else renderHistory();
+	});
+}
+if (historyClear) {
+	historyClear.addEventListener('click', async () => {
+		try {
+			const resp = await chrome.runtime.sendMessage({ type: 'clearHistory' });
+			if (resp && resp.ok) {
+				historyItems = [];
+				renderHistory();
+				setStatus(L('histCleared', 'History cleared.'));
+			}
+		} catch { /* the background is unreachable */ }
+	});
+}
+if (historyBack) {
+	historyBack.addEventListener('click', () => {
+		if (historyView) historyView.hidden = true;
+		if (audioNote) audioNote.hidden = !audioOnly;
+		main();
+	});
+}
+
+/* A download that starts or settles while the history is open changes a
+   row's state: refresh on every downloads-API change (guarded — the test
+   sandboxes may have no downloads API at all). */
+try {
+	if (chrome.downloads && chrome.downloads.onChanged && typeof chrome.downloads.onChanged.addListener === 'function') {
+		chrome.downloads.onChanged.addListener(() => {
+			if (historyVisible()) fetchHistory();
+		});
+	}
+} catch { /* no downloads API (sandbox) */ }
+
+/* Interface language changed (options page): re-translate this page and
+   re-render whatever view is showing (the row labels, the history rows,
+   the status line are all L()-translated at render time). Guarded: the
+   test sandboxes neither load the i18n file nor fire this. */
+try {
+	if (I18N && chrome.storage && chrome.storage.onChanged
+		&& typeof chrome.storage.onChanged.addListener === 'function') {
+		chrome.storage.onChanged.addListener((changes, area) => {
+			if (area !== 'local' || !changes || !changes.settings) return;
+			const nv = changes.settings.newValue;
+			if (!nv || !('language' in nv) || !nv.language) return; // not our key
+			I18N.reinit(document).then(() => {
+				if (historyVisible()) {
+					if (historyItems) renderHistory();
+					else fetchHistory();
+				} else {
+					main(); // re-render the video list (labels, buttons, rows)
+				}
+			}).catch(() => { });
+		});
+	}
+} catch { /* no storage/onChanged (sandbox): the settings page still works */ }
 main();
 
 /* The side panel outlives the page: it stays open when the user reloads
@@ -86,11 +318,10 @@ async function loadSettings() {
 		fullCapture = !!s.fullCapture; // default for the per-row stream toggle
 		blockedSites = Array.isArray(s.blockedSites) ? s.blockedSites : [];
 		liveMode = !!s.liveMode;
-		$('#audioNote').hidden = !audioOnly;
+		if (audioNote) audioNote.hidden = !audioOnly;
 		// The note names the format that will actually be saved.
-		const note = $('#audioNote');
-		if (audioOnly && note && note.textContent) {
-			note.textContent = `♪ Audio-only mode: videos are saved as .${audioExt()} — pick the format in Settings`;
+		if (audioOnly && audioNote && audioNote.textContent) {
+			audioNote.textContent = L('popAudioNote', '♪ Audio-only mode: videos are saved as .$1 — pick the format in Settings', audioExt());
 		}
 	} catch {
 		audioOnly = false;
@@ -113,8 +344,8 @@ async function main() {
 
 	if (!tab || !tab.url || !/^https?:/i.test(tab.url)) {
 		log('tab is not an http(s) page -> showing unsupported message');
-		setStatus('This extension only works on regular web pages.');
-		showEmpty('Open a normal http(s) page with videos, then click the extension icon.');
+		setStatus(L('popUnsupported', 'This extension only works on regular web pages.'));
+		showEmpty(L('popUnsupportedHint', 'Open a normal http(s) page with videos, then click the extension icon.'));
 		return;
 	}
 
@@ -125,12 +356,12 @@ async function main() {
 	// with empty lists.
 	if (siteIsBlocked()) {
 		log('site is blocked in Settings -> showing the disabled notice');
-		setStatus('Disabled on this site.');
+		setStatus(L('popDisabled', 'Disabled on this site.'));
 		showSiteBlocked();
 		return;
 	}
 
-	setStatus('Scanning…');
+	setStatus(L('popScanning', 'Scanning…'));
 	hideEmpty();
 
 	let frames = [];
@@ -315,17 +546,17 @@ function renderList(videos, filteredCount = 0) {
 	if (!videos.length) {
 		list.hidden = true;
 		log('renderList: empty list');
-		setStatus('No videos detected on this page.');
+		setStatus(L('popNoVideos', 'No videos detected on this page.'));
 		showEmpty(filteredCount
-			? `${filteredCount} video(s) were found but hidden by the list filters (hidden/zero-size players and/or duplicates) — change that in Settings.`
-			: 'No <video> elements were found on this page.');
+			? L('popHidden', '$1 video(s) were found but hidden by the list filters (hidden/zero-size players and/or duplicates) — change that in Settings.', filteredCount)
+			: L('popNoVideosHint', 'No <video> elements were found on this page.'));
 		return;
 	}
 	list.hidden = false;
 	hideEmpty();
 	// In live mode the page keeps being watched: the status line tells the
 	// user that rows will appear here without a re-scan.
-	if (liveMode) setStatus('Live: new videos are added to the list automatically');
+	if (liveMode) setStatus(L('popLive', 'Live: new videos are added to the list automatically'));
 	log(`renderList: rendering ${videos.length} row(s)`);
 	for (const video of videos) {
 		log(`  row -> frameId=${video.frameId} id=${video.id} kind=${video.kind}` +
@@ -339,6 +570,94 @@ function renderList(videos, filteredCount = 0) {
 			maybeFetchSize(video, row.querySelector('.badges'));
 		}
 	}
+}
+
+/* ---------------- stream manifests (HLS / DASH) ----------------
+   A video whose source is a manifest (an .m3u8 playlist or a .mpd file)
+   is downloaded through the background (the only context that can fetch
+   it cross-origin): listStreamVariants parses the manifest into the
+   selectable qualities, and downloadStream fetches the chosen variant's
+   segments. These helpers find the manifest URL in the row's data and
+   fill the quality picker. */
+
+const MANIFEST_URL_RE = /\.(m3u8|mpd)(\?|#|$)/i;
+
+/** The row's manifest URL (the content script reports it as
+    video.manifestUrl; the src / sources list is the fallback), or null
+    when the row is a plain file. */
+function manifestUrlFor(video) {
+	const cands = [
+		video.manifestUrl,
+		video.src,
+		...(Array.isArray(video.sources) ? video.sources : []),
+	];
+	for (const u of cands) {
+		if (typeof u === 'string' && MANIFEST_URL_RE.test(u)) return u;
+	}
+	return null;
+}
+
+/** A short label for a variant in the picker: resolution, then bitrate,
+    then the video codec (H.264 / HEVC / VP9 / AV1). */
+function qualityLabel(v) {
+	const parts = [];
+	if (v && v.resolution) parts.push(String(v.resolution));
+	if (v && v.bandwidth) {
+		const mbps = Math.round(Number(v.bandwidth) / 1000 / 100) / 10;
+		parts.push(`${mbps} Mbps`);
+	}
+	const codecs = String((v && v.codecs) || '').toLowerCase();
+	if (codecs) {
+		if (codecs.includes('av01')) parts.push('AV1');
+		else if (codecs.includes('vp9')) parts.push('VP9');
+		else if (codecs.includes('hevc') || codecs.includes('hvc1') || codecs.includes('hev1')) parts.push('HEVC');
+		else if (codecs.includes('avc1')) parts.push('H.264');
+	}
+	return parts.length ? parts.join(' ') : (v && v.label ? String(v.label) : 'variant');
+}
+
+/** Fill the row's quality picker from the background's manifest parse.
+    The temporary "Loading…" option is dropped either way; on failure the
+    picker keeps "Best available" (the background still picks one) and the
+    status line says why. Guarded: the test stubs' elements are plain
+    objects, so every DOM operation degrades to a no-op. */
+function fillQualityPick(sel, manifestUrl, loadingOpt) {
+	(async () => {
+		let resp = null;
+		try {
+			resp = await chrome.runtime.sendMessage({ type: 'listStreamVariants', url: manifestUrl });
+		} catch (e) {
+			logErr('listStreamVariants failed:', (e && e.message) || e);
+		}
+		// Row re-rendered or the popup closed: the select is gone.
+		try {
+			if (typeof sel.isConnected === 'boolean' && !sel.isConnected) return;
+		} catch { /* stub elements have no isConnected */ }
+		const removeLoading = () => {
+			if (!loadingOpt) return;
+			try { if (typeof sel.removeChild === 'function') sel.removeChild(loadingOpt); } catch { }
+			if (loadingOpt.parentElement === sel && Array.isArray(sel.children)) {
+				const i = sel.children.indexOf(loadingOpt);
+				if (i >= 0) sel.children.splice(i, 1);
+				loadingOpt.parentElement = null;
+			}
+		};
+		const variants = (resp && resp.ok && Array.isArray(resp.variants)) ? resp.variants : [];
+		for (const v of variants) {
+			try {
+				const opt = document.createElement('option');
+				opt.value = v.url || v.label || '';
+				opt.textContent = qualityLabel(v);
+				sel.appendChild(opt);
+			} catch { /* stub element: skip */ }
+		}
+		removeLoading();
+		try { sel.disabled = false; } catch { }
+		if (!variants.length) {
+			const why = (resp && resp.error) ? `: ${resp.error}` : '';
+			setStatus(L('streamError', 'Could not read the stream\'s qualities') + why);
+		}
+	})().catch(() => { /* a picker failure must never break the row */ });
 }
 
 function makeRow(video) {
@@ -398,13 +717,13 @@ function makeRow(video) {
 		badge(kindLabel(video.kind)),
 		...(video.duration ? [badge(formatDuration(video.duration))] : []),
 		...(video.resolution ? [badge(video.resolution, 'info')] : []),
-		...(video.hasAudio === true ? [badge('♪ audio', 'info')] : []),
-		...(video.hasAudio === false ? [badge('no audio', 'warn')] : []),
+		...(video.hasAudio === true ? [badge(L('popAudioBadge', '♪ audio'), 'info')] : []),
+		...(video.hasAudio === false ? [badge(L('popNoAudioBadge', 'no audio'), 'warn')] : []),
 		...(() => { const c = codecLabel(video.mimeTypes); return c ? [badge(c, 'info')] : []; })()
 	);
 	if (video.drm) {
-		const drm = badge('DRM', 'warn');
-		drm.title = 'This page uses DRM (EME). Stream data captured from a DRM-protected player is encrypted and will not play — only non-DRM videos on the page can be saved.';
+		const drm = badge(L('popDrmBadge', 'DRM'), 'warn');
+		drm.title = L('popDrmTip', 'This page uses DRM (EME). Stream data captured from a DRM-protected player is encrypted and will not play — only non-DRM videos on the page can be saved.');
 		badges.appendChild(drm);
 	}
 	badges.append(
@@ -445,9 +764,9 @@ function makeRow(video) {
 	const audioCb = document.createElement('input');
 	audioCb.type = 'checkbox';
 	audioCb.checked = audioOnly;
-	audioCb.title = 'Save this video as audio only (.wav/.mp3)';
+	audioCb.title = L('popAudioTip', 'Save this video as audio only (.wav/.mp3)');
 	const audioSpan = document.createElement('span');
-	audioSpan.textContent = 'audio';
+	audioSpan.textContent = L('popAudioToggle', 'audio');
 	audioToggle.append(audioCb, audioSpan);
 
 	// "Also save audio": save the video AND a separate audio file in one
@@ -460,9 +779,9 @@ function makeRow(video) {
 	const alsoCb = document.createElement('input');
 	alsoCb.type = 'checkbox';
 	alsoCb.checked = false;
-	alsoCb.title = 'Also save a separate audio file (.wav/.mp3) alongside the video';
+	alsoCb.title = L('popAlsoTip', 'Also save a separate audio file (.wav/.mp3) alongside the video');
 	const alsoSpan = document.createElement('span');
-	alsoSpan.textContent = 'also audio';
+	alsoSpan.textContent = L('popAlsoToggle', 'also audio');
 	alsoToggle.append(alsoCb, alsoSpan);
 
 	/* A video the page reports as having NO audio track cannot yield an
@@ -470,11 +789,12 @@ function makeRow(video) {
 	   options up front instead of letting the download fail with
 	   "no decodable audio track". */
 	if (video.hasAudio === false) {
+		const noTrack = L('popAudioNoTrack', 'This video has no audio track');
 		audioCb.disabled = true;
 		audioCb.checked = false;
-		audioCb.title = 'This video has no audio track';
+		audioCb.title = noTrack;
 		alsoCb.disabled = true;
-		alsoCb.title = 'This video has no audio track';
+		alsoCb.title = noTrack;
 	}
 
 	// Keep the button label in step; terminal states and the in-flight
@@ -504,9 +824,9 @@ function makeRow(video) {
 		const fcCb = document.createElement('input');
 		fcCb.type = 'checkbox';
 		fcCb.checked = !!fullCapture;
-		fcCb.title = 'Drive the player to the end first, so the whole stream is captured (takes longer)';
+		fcCb.title = L('popFullCapTip', 'Drive the player to the end first, so the whole stream is captured (takes longer)');
 		const fcSpan = document.createElement('span');
-		fcSpan.textContent = 'full capture';
+		fcSpan.textContent = L('popFullCap', 'full capture');
 		fullCapToggle.append(fcCb, fcSpan);
 	}
 
@@ -517,13 +837,35 @@ function makeRow(video) {
 	if (Array.isArray(video.sources) && video.sources.length > 1) {
 		sourcePick = document.createElement('select');
 		sourcePick.className = 'source-pick';
-		sourcePick.title = 'Choose which source to download';
+		sourcePick.title = L('popSourcePick', 'Choose which source to download');
 		video.sources.forEach((u, i) => {
 			const opt = document.createElement('option');
 			opt.value = u;
 			opt.textContent = sourceLabel(u, i);
 			sourcePick.appendChild(opt);
 		});
+	}
+
+	// Quality picker (only when the video's source is a stream manifest,
+	// .m3u8/.mpd): the background parses the manifest and offers the
+	// selectable variants; 'auto' (the default) takes the highest
+	// bandwidth. The choice rides the downloadStream message instead of
+	// the content-script path.
+	let qualityPick = null;
+	const manifestUrl = manifestUrlFor(video);
+	if (manifestUrl) {
+		qualityPick = document.createElement('select');
+		qualityPick.className = 'quality-pick';
+		qualityPick.title = L('streamQualityTip', 'Choose which quality to download');
+		const autoOpt = document.createElement('option');
+		autoOpt.value = 'auto';
+		autoOpt.textContent = L('streamBest', 'Best available');
+		qualityPick.appendChild(autoOpt);
+		const loadingOpt = document.createElement('option');
+		loadingOpt.value = '__loading__';
+		loadingOpt.textContent = L('streamLoading', 'Loading…');
+		qualityPick.appendChild(loadingOpt);
+		fillQualityPick(qualityPick, manifestUrl, loadingOpt);
 	}
 
 	// Per-row "save thumbnail" (always) and "save subtitles" (only when the
@@ -535,14 +877,14 @@ function makeRow(video) {
 	const thumbSave = document.createElement('button');
 	thumbSave.className = 'thumb-save';
 	thumbSave.textContent = '🖼';
-	thumbSave.title = 'Save thumbnail';
+	thumbSave.title = L('popSaveThumb', 'Save thumbnail');
 	thumbSave.addEventListener('click', () => saveThumbnail(li, video, thumbSave));
 	extra.appendChild(thumbSave);
 	if (video.hasSubtitles) {
 		const ccSave = document.createElement('button');
 		ccSave.className = 'cc-save';
 		ccSave.textContent = 'CC';
-		ccSave.title = 'Save subtitles (.vtt)';
+		ccSave.title = L('popSaveSubs', 'Save subtitles (.vtt)');
 		ccSave.addEventListener('click', () => saveSubtitles(li, video, ccSave));
 		extra.appendChild(ccSave);
 	}
@@ -553,7 +895,7 @@ function makeRow(video) {
 	const selCb = document.createElement('input');
 	selCb.type = 'checkbox';
 	selCb.className = 'row-select';
-	selCb.title = 'Include this row in Download all';
+	selCb.title = L('popInclude', 'Include this row in Download all');
 
 	// "Rename before downloading": an inline editor for the derived
 	// filename, in its own line under the row. Temporary like the audio
@@ -566,15 +908,15 @@ function makeRow(video) {
 	renameInput.type = 'text';
 	renameInput.className = 'rename-input';
 	renameInput.spellcheck = false;
-	renameInput.placeholder = 'Filename (the extension follows the settings)';
+	renameInput.placeholder = L('popRenamePlaceholder', 'Filename (the extension follows the settings)');
 	const renameSave = document.createElement('button');
 	renameSave.className = 'rename-save';
-	renameSave.textContent = 'Save';
-	renameSave.title = 'Use this name';
+	renameSave.textContent = L('popSave', 'Save');
+	renameSave.title = L('popUseName', 'Use this name');
 	const renameClose = document.createElement('button');
 	renameClose.className = 'rename-close';
 	renameClose.textContent = '✕';
-	renameClose.title = 'Keep the derived name';
+	renameClose.title = L('popKeepName', 'Keep the derived name');
 	renameWrap.append(renameInput, renameSave, renameClose);
 
 	const closeRename = (commit) => {
@@ -598,7 +940,7 @@ function makeRow(video) {
 	const renameBtn = document.createElement('button');
 	renameBtn.className = 'rename-open';
 	renameBtn.textContent = '✎';
-	renameBtn.title = 'Rename before downloading';
+	renameBtn.title = L('popRename', 'Rename before downloading');
 	renameBtn.addEventListener('click', () => {
 		renameInput.value = displayedFilename(li, video);
 		renameWrap.hidden = false;
@@ -623,6 +965,7 @@ function makeRow(video) {
 	const children = [selCb, thumb, meta, audioToggle, alsoToggle];
 	if (fullCapToggle) children.push(fullCapToggle); // stream rows only
 	if (sourcePick) children.push(sourcePick);
+	if (qualityPick) children.push(qualityPick); // manifest rows only
 	children.push(extra, renameBtn, btn, renameWrap, progressMeta, progress);
 	li.append(...children);
 	if (video.status && video.status.state === 'downloading') {
@@ -649,9 +992,9 @@ function saveModeFor(btn) {
 
 /** The button label for a save mode. */
 function saveModeLabel(mode) {
-	if (mode === 'audio') return 'Audio';
-	if (mode === 'both') return 'Video + Audio';
-	return 'Download';
+	if (mode === 'audio') return L('popAudio', 'Audio');
+	if (mode === 'both') return L('popVideoAudio', 'Video + Audio');
+	return L('popDownload', 'Download');
 }
 
 /** The idle (not in flight, not terminal) label for this button. */
@@ -680,19 +1023,19 @@ function applyStatusToButton(btn, status) {
 	if (st.state === 'downloading') {
 		// The button doubles as the cancel button while the transfer is
 		// in flight — it stays enabled, and clicking it cancels.
-		btn.textContent = 'Cancel';
+		btn.textContent = L('popCancel', 'Cancel');
 		btn.classList.add('cancel');
 	} else if (st.state === 'done') {
-		btn.textContent = '✓ Saved';
+		btn.textContent = L('popSaved', '✓ Saved');
 		btn.disabled = true;
 		btn.classList.add('done');
 		btn.title = st.filename || '';
 		// A capture that hit the 1.5 GiB MSE cap is incomplete: the row
 		// still shows "Saved" (the bytes captured are real and playable),
 		// but the hover note says the capture is PARTIAL.
-		if (st.truncated) btn.title += `${btn.title ? ' — ' : ''}PARTIAL capture (the 1.5 GiB stream cap was hit)`;
+		if (st.truncated) btn.title += `${btn.title ? ' — ' : ''}${L('popPartialNote', 'PARTIAL capture (the 1.5 GiB stream cap was hit)')}`;
 	} else if (st.state === 'error') {
-		btn.textContent = 'Retry';
+		btn.textContent = L('popRetry', 'Retry');
 		btn.classList.add('error');
 		btn.title = st.error || '';
 	}
@@ -751,9 +1094,9 @@ function showReloadHint() {
 	el.hidden = false;
 	el.textContent = '';
 	const p = document.createElement('p');
-	p.textContent = 'Could not reach the page. If you just installed the extension, reload the page first.';
+	p.textContent = L('popReloadHint', 'Could not reach the page. If you just installed the extension, reload the page first.');
 	const btn = document.createElement('button');
-	btn.textContent = 'Reload page';
+	btn.textContent = L('popReload', 'Reload page');
 	btn.addEventListener('click', () => { chrome.tabs.reload(activeTab.id); window.close(); });
 	el.append(p, btn);
 }
@@ -776,9 +1119,9 @@ function showSiteBlocked() {
 	el.hidden = false;
 	el.textContent = '';
 	const p = document.createElement('p');
-	p.textContent = 'The extension is disabled on this site (it is on the blocked-sites list). Nothing here is read or reported.';
+	p.textContent = L('popBlocked', 'The extension is disabled on this site (it is on the blocked-sites list). Nothing here is read or reported.');
 	const btn = document.createElement('button');
-	btn.textContent = 'Open Settings';
+	btn.textContent = L('popOpenSettings', 'Open Settings');
 	btn.addEventListener('click', () => chrome.runtime.openOptionsPage());
 	el.append(p, btn);
 }
@@ -995,7 +1338,7 @@ function addLiveVideo(video) {
 	if (!video.size && video.kind === 'url' && /^https?:/i.test(video.src || '')) {
 		maybeFetchSize(video, row.querySelector('.badges'));
 	}
-	setStatus(`Live: added "${video.title || 'video'}"`);
+	setStatus(L('popLiveAdded', 'Live: added "$1"', video.title || 'video'));
 	log(`live mode: added row for frame ${video.frameId} video ${video.id} "${video.title}"`);
 }
 
@@ -1278,7 +1621,7 @@ async function saveFileViaBackground(base) {
 	try {
 		resp = await send();
 	} catch (e) {
-		throw new Error((e && e.message) || 'Save failed');
+		throw new Error((e && e.message) || L('popSaveFailed', 'Save failed'));
 	}
 	if (resp && resp.error === 'no-host-permission') {
 		// One-time prompt (the browser remembers the decision). The popup
@@ -1288,8 +1631,8 @@ async function saveFileViaBackground(base) {
 			try { resp = await send(); } catch { resp = null; }
 		}
 	}
-	if (!resp) throw new Error('Save failed (no response from the background)');
-	if (!resp.ok) throw new Error(resp.error || 'Save failed');
+	if (!resp) throw new Error(L('popSaveFailed', 'Save failed') + ' (no response from the background)');
+	if (!resp.ok) throw new Error(resp.error || L('popSaveFailed', 'Save failed'));
 	return resp;
 }
 
@@ -1316,8 +1659,8 @@ function showSaveError(btn, msg) {
 	if (!btn) return;
 	btn.disabled = false;
 	btn.classList.add('failed');
-	btn.title = msg || 'Save failed';
-	setStatus(msg || 'Save failed');
+	btn.title = msg || L('popSaveFailed', 'Save failed');
+	setStatus(msg || L('popSaveFailed', 'Save failed'));
 }
 
 /** The thumbnail's name: the row's filename with a .jpg extension, plus
@@ -1353,11 +1696,11 @@ async function saveThumbnail(row, video, btn) {
 	setSaving(btn);
 	try {
 		const dataUrl = await getThumbnailDataUrl(video, row.querySelector('.thumb'));
-		if (!dataUrl) throw new Error('No thumbnail available yet — play the video briefly and try again.');
+		if (!dataUrl) throw new Error(L('popThumbMissing', 'No thumbnail available yet — play the video briefly and try again.'));
 		await saveFileViaBackground({ dataUrl, filename: thumbnailFilename(row, video) });
 		flashSaved(btn);
 	} catch (e) {
-		showSaveError(btn, (e && e.message) || 'Could not save the thumbnail');
+		showSaveError(btn, (e && e.message) || L('popThumbError', 'Could not save the thumbnail'));
 	}
 }
 
@@ -1372,9 +1715,9 @@ async function saveSubtitles(row, video, btn) {
 			{ type: 'getSubtitles', id: video.id },
 			{ frameId: video.frameId }
 		);
-		if (!resp || !resp.ok) throw new Error((resp && resp.error) || 'Could not read the subtitles');
+		if (!resp || !resp.ok) throw new Error((resp && resp.error) || L('popSubsReadError', 'Could not read the subtitles'));
 		const subs = Array.isArray(resp.subs) ? resp.subs : [];
-		if (!subs.length) throw new Error('This video has no subtitle content to save.');
+		if (!subs.length) throw new Error(L('popNoSubs', 'This video has no subtitle content to save.'));
 
 		const stem = ((displayedFilename(row, video) || '').replace(/\.[a-z0-9]{2,5}$/i, '') || 'subtitles');
 		const prefix = (siteFolders && tabHostname) ? `${tabHostname}/` : '';
@@ -1386,7 +1729,7 @@ async function saveSubtitles(row, video, btn) {
 		}
 		flashSaved(btn);
 	} catch (e) {
-		showSaveError(btn, (e && e.message) || 'Could not save the subtitles');
+		showSaveError(btn, (e && e.message) || L('popSubsError', 'Could not save the subtitles'));
 	}
 }
 
@@ -1398,7 +1741,7 @@ function sourceLabel(url, i) {
 	let host = '';
 	try { host = new URL(url).hostname; } catch { }
 	if (host) return host;
-	return `Source ${i + 1}`;
+	return L('popSource', 'Source $1', String(i + 1));
 }
 
 /** Start (or retry) one row's download. Shared by the per-row button
@@ -1412,6 +1755,28 @@ function fullCaptureModeFor(btn) {
 	return cb ? !!cb.checked : false;
 }
 
+/** Settle the row after a successful download (any path): the button
+    goes to "saved", and an audio-track failure / a partial capture are
+    surfaced without hiding the success. */
+function settleDownloadRow(btn, row, resp, filename) {
+	applyStatusToButton(btn, { state: 'done', filename });
+	// "Also save audio": the video is saved, but the audio track may have
+	// failed to decode — surface that (the button stays "saved").
+	if (resp && resp.audioError) {
+		btn.title = L('popVideoSavedAudioErr', 'Video saved. Audio: $1', resp.audioError);
+		setStatus(L('popSavedAudioErr', 'Saved "$1", but the audio track could not be saved: $2', filename, resp.audioError));
+	}
+	// A stream capture that hit the 1.5 GiB MSE cap is incomplete — the
+	// saved file only contains what was captured before the cap. The
+	// button stays "saved", but the hover note and status say so.
+	if (resp && resp.truncated) {
+		const tip = L('popPartialTip', 'PARTIAL capture: the 1.5 GiB stream cap was hit.');
+		btn.title = btn.title ? `${btn.title} ${tip}` : tip;
+		setStatus(L('popSavedPartial', 'Saved "$1", but the capture is PARTIAL — the 1.5 GiB stream cap was hit and the rest of the stream was dropped.', filename));
+	}
+	finishProgressBar(row, 'done');
+}
+
 async function downloadRow(btn, row, video) {
 	// The row's per-video toggles win over the global setting for this
 	// download (they default to the setting and reset on every re-render).
@@ -1420,7 +1785,7 @@ async function downloadRow(btn, row, video) {
 	const mode = saveModeFor(btn);
 	const audio = mode === 'audio';
 	const alsoAudio = mode === 'both';
-	// Streams only: drive the player through the whole timeline first.
+	// MSE streams only: drive the player through the whole timeline first.
 	const fullCap = fullCaptureModeFor(btn);
 	// The row's source picker (if any) wins over resolveSrc.
 	const pick = row && row.querySelector && row.querySelector('.source-pick');
@@ -1428,16 +1793,24 @@ async function downloadRow(btn, row, video) {
 	// Rename / pattern / site folders / audio format all resolve here,
 	// so the name in the message is the name that lands on disk.
 	const filename = finalFilename(row, video, audio);
-	log(`download requested: frameId=${video.frameId} id=${video.id} kind=${video.kind} mode=${mode} fullCapture=${fullCap}${srcOverride ? ` srcOverride=${srcOverride}` : ''} filename="${filename}"`);
+	// Manifest rows (.m3u8 / .mpd) download through the background (the
+	// quality picker's choice rides along); everything else goes to the
+	// content script, which picks the strategy.
+	const manifestUrl = manifestUrlFor(video);
+	const qualityPickEl = row && row.querySelector && row.querySelector('.quality-pick');
+	const quality = qualityPickEl && qualityPickEl.value ? qualityPickEl.value : 'auto';
+	log(`download requested: frameId=${video.frameId} id=${video.id} kind=${video.kind} mode=${mode} fullCapture=${fullCap}` +
+		`${manifestUrl ? ` manifest=${manifestUrl} quality=${quality}` : srcOverride ? ` srcOverride=${srcOverride}` : ''} filename="${filename}"`);
 	progressByKey.delete(progressKey(video.frameId, video.id)); // fresh start (also on retry)
 	applyStatusToButton(btn, { state: 'downloading', filename });
 	startProgressBar(row);
 
 	try {
-		// Only direct http(s) files can reach the background-fetch step, which
-		// needs the optional host permission. Ask now, while this is still a
-		// user gesture (blob:/MSE videos never need it).
-		if (video.kind === 'url' && /^https?:/i.test(video.src || '')) {
+		// The background-fetch step (manifest downloads always, direct
+		// http(s) files sometimes) needs the optional host permission.
+		// Ask now, while this is still a user gesture (blob:/MSE captures
+		// of a plain file never need it).
+		if (manifestUrl || (video.kind === 'url' && /^https?:/i.test(video.src || ''))) {
 			await ensureHostPermission();
 		}
 		// A failure of this download is ALWAYS notified (a closed popup
@@ -1447,33 +1820,36 @@ async function downloadRow(btn, row, video) {
 		// the download itself does not depend on it.
 		ensureNotifyPermission().catch(() => { });
 
-		const resp = await chrome.tabs.sendMessage(
-			activeTab.id,
-			{ type: 'downloadVideo', id: video.id, filename, audioOnly: audio, alsoAudio, fullCapture: fullCap, srcOverride },
-			{ frameId: video.frameId }
-		);
+		let resp;
+		if (manifestUrl) {
+			// Stream path: the background parses the manifest (if the user
+			// picked "auto" it picks the highest bandwidth), fetches the
+			// segments and saves through the normal blob funnel — folder,
+			// conflict, save-as, audio, notifications, history all apply.
+			resp = await chrome.runtime.sendMessage({
+				type: 'downloadStream',
+				manifestUrl,
+				variant: quality,
+				filename,
+				videoId: video.id,
+				frameId: video.frameId,
+				audioOnly: audio,
+				alsoAudio,
+				tabId: activeTab ? activeTab.id : null,
+			});
+		} else {
+			resp = await chrome.tabs.sendMessage(
+				activeTab.id,
+				{ type: 'downloadVideo', id: video.id, filename, audioOnly: audio, alsoAudio, fullCapture: fullCap, srcOverride },
+				{ frameId: video.frameId }
+			);
+		}
 		log('download response:', resp);
-		if (!resp || !resp.ok) throw new Error((resp && resp.error) || 'Download failed');
-		// (The button's partial-capture note is set below; the
-		// applyStatusToButton note covers the PUSH path — a popup that is
-		// reopened mid-download settles from the content script's state.)
-		applyStatusToButton(btn, { state: 'done', filename });
-		// "Also save audio": the video is saved, but the audio track may have
-		// failed to decode — surface that (the button stays "saved").
-		if (resp.audioError) {
-			btn.title = `Video saved. Audio: ${resp.audioError}`;
-			setStatus(`Saved "${filename}", but the audio track could not be saved: ${resp.audioError}`);
-		}
-		// A stream capture that hit the 1.5 GiB MSE cap is incomplete — the
-		// saved file only contains what was captured before the cap. The
-		// button stays "saved", but the hover note and status say so.
-		if (resp.truncated) {
-			btn.title = btn.title
-				? `${btn.title} PARTIAL capture: the 1.5 GiB stream cap was hit.`
-				: `PARTIAL capture: the 1.5 GiB stream cap was hit (the file is incomplete).`;
-			setStatus(`Saved "${filename}", but the capture is PARTIAL — the 1.5 GiB stream cap was hit and the rest of the stream was dropped.`);
-		}
-		finishProgressBar(row, 'done');
+		if (!resp || !resp.ok) throw new Error((resp && resp.error) || L('popDownloadFailed', 'Download failed'));
+		// (The button's partial-capture note is set in settleDownloadRow;
+		// the applyStatusToButton note covers the PUSH path — a popup that
+		// is reopened mid-download settles from the pushed state.)
+		settleDownloadRow(btn, row, resp, filename);
 	} catch (err) {
 		logErr('download failed:', err.message || err);
 		applyStatusToButton(btn, { state: 'error', error: (err && err.message) || String(err) });
@@ -1490,10 +1866,10 @@ async function downloadRow(btn, row, video) {
 function cancelDownload(btn, video, row) {
 	if (!row || !video || video.id == null) return;
 	btn.disabled = true; // one cancel request per click
-	btn.textContent = 'Cancel…';
+	btn.textContent = L('popCanceling', 'Cancel…');
 	const settle = () => {
 		if (!row.dataset || row.dataset.state !== 'downloading') return; // already settled
-		applyStatusToButton(btn, { state: 'error', error: 'Download was canceled.' });
+		applyStatusToButton(btn, { state: 'error', error: L('errCanceled', 'Download was canceled.') });
 		finishProgressBar(row, 'error');
 	};
 	try {

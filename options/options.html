@@ -1,30 +1,45 @@
 <!doctype html>
-<html>
+<html lang="en">
 
 <head>
 	<meta charset="utf-8" />
-	<title>Settings — Page Video Downloader</title>
+	<title data-i18n="optTitle">Settings — Page Video Downloader</title>
 	<link rel="stylesheet" href="options.css" />
 </head>
 
 <body>
 	<main>
-		<h1>Settings</h1>
-		<p class="intro">
+		<h1 data-i18n="optH1">Settings</h1>
+		<p class="intro" data-i18n="optIntro">
 			Changes are saved automatically and apply to the next download.
 		</p>
 
 		<section>
-			<h2>Interface</h2>
-			<p class="desc">
+			<h2 data-i18n="optLang">Language</h2>
+			<p class="desc" data-i18n="optLangDesc">
+				The language of the extension's interface. "System" follows the
+				browser language.
+			</p>
+			<label for="language" data-i18n="optLangLabel">Interface language</label>
+			<select id="language">
+				<option value="auto" data-i18n="optLangAuto">System</option>
+				<option value="en">English</option>
+				<option value="fr">Français</option>
+				<option value="es">Español</option>
+			</select>
+		</section>
+
+		<section>
+			<h2 data-i18n="optUi">Interface</h2>
+			<p class="desc" data-i18n="optUiDesc">
 				Where the video list is shown when you click the toolbar icon.
 			</p>
-			<label for="uiMode">Show the list in</label>
+			<label for="uiMode" data-i18n="optUiLabel">Show the list in</label>
 			<select id="uiMode">
-				<option value="popup">The popup (default)</option>
-				<option value="sidePanel">The side panel</option>
+				<option value="popup" data-i18n="optUiPopup">The popup (default)</option>
+				<option value="sidePanel" data-i18n="optUiPanel">The side panel</option>
 			</select>
-			<p class="hint">
+			<p class="hint" data-i18n="optUiHint">
 				The side panel docks next to the page and stays open while you
 				browse — it re-scans the page automatically when you reload it or
 				switch tabs. Both show the same list and settings.
@@ -32,23 +47,23 @@
 		</section>
 
 		<section>
-			<h2>Download location</h2>
-			<p class="desc">
+			<h2 data-i18n="optLocation">Download location</h2>
+			<p class="desc" data-i18n="optLocationDesc">
 				Files always land in your browser's download folder. Optionally file
 				them into a subfolder — it is created for you if it does not exist yet.
 			</p>
-			<label for="folder">Subfolder</label>
+			<label for="folder" data-i18n="optFolder">Subfolder</label>
 			<input id="folder" type="text" spellcheck="false" autocomplete="off"
-				placeholder="e.g. Videos/MyChannel" />
-			<p class="hint">
+				data-i18n-placeholder="optFolderPh" placeholder="e.g. Videos/MyChannel" />
+			<p class="hint" data-i18n="optFolderHint">
 				Leave empty for the default download location. Use <code>/</code> for
 				nested folders (e.g. <code>Videos/2026</code>).
 			</p>
 			<label class="check">
 				<input id="siteFolders" type="checkbox" />
 				<span class="check-text">
-					<span class="check-label">Organize into site folders</span>
-					<span class="desc">
+					<span class="check-label" data-i18n="optSiteFolders">Organize into site folders</span>
+					<span class="desc" data-i18n="optSiteFoldersDesc">
 						Save each video into a subfolder named after the page's host,
 						e.g. <code>Videos/example.com/clip.mp4</code> — stacked on top
 						of the subfolder above.
@@ -58,15 +73,15 @@
 		</section>
 
 		<section>
-			<h2>File naming</h2>
-			<p class="desc">
+			<h2 data-i18n="optNaming">File naming</h2>
+			<p class="desc" data-i18n="optNamingDesc">
 				How downloaded files are named. The per-video pencil button in the
 				popup still overrides the name for a single video.
 			</p>
-			<label for="pattern">Filename pattern</label>
+			<label for="pattern" data-i18n="optPattern">Filename pattern</label>
 			<input id="pattern" type="text" spellcheck="false" autocomplete="off"
-				placeholder="e.g. {title} [{host}] {date}" />
-			<p class="hint">
+				data-i18n-placeholder="optPatternPh" placeholder="e.g. {title} [{host}] {date}" />
+			<p class="hint" data-i18n="optPatternHint">
 				Tokens: <code>{title}</code> <code>{host}</code> <code>{frame}</code>
 				<code>{date}</code> <code>{time}</code> <code>{resolution}</code>
 				<code>{duration}</code> <code>{size}</code> <code>{index}</code>
@@ -77,17 +92,17 @@
 				and <code>{size}</code> stay empty when unknown;
 				<code>{index}</code> is the video's position in the list (01, 02, …).
 			</p>
-			<label for="conflict">When the filename already exists</label>
+			<label for="conflict" data-i18n="optConflict">When the filename already exists</label>
 			<select id="conflict">
-				<option value="uniquify">Keep both — number the new file (e.g. clip (1).mp4)</option>
-				<option value="overwrite">Replace the existing file</option>
-				<option value="prompt">Ask me each time (keep both or replace)</option>
+				<option value="uniquify" data-i18n="optConflictUniquify">Keep both — number the new file (e.g. clip (1).mp4)</option>
+				<option value="overwrite" data-i18n="optConflictOverwrite">Replace the existing file</option>
+				<option value="prompt" data-i18n="optConflictPrompt">Ask me each time (keep both or replace)</option>
 			</select>
 			<label class="check">
 				<input id="saveAs" type="checkbox" />
 				<span class="check-text">
-					<span class="check-label">Ask where to save each file</span>
-					<span class="desc">
+					<span class="check-label" data-i18n="optSaveAs">Ask where to save each file</span>
+					<span class="desc" data-i18n="optSaveAsDesc">
 						Show the browser's "Save as" dialog before every download.
 					</span>
 				</span>
@@ -95,52 +110,52 @@
 		</section>
 
 		<section>
-			<h2>Audio</h2>
+			<h2 data-i18n="optAudio">Audio</h2>
 			<label class="check">
 				<input id="audioOnly" type="checkbox" />
 				<span class="check-text">
-					<span class="check-label">Save videos as audio only</span>
-					<span class="desc">
+					<span class="check-label" data-i18n="optAudioOnly">Save videos as audio only</span>
+					<span class="desc" data-i18n="optAudioOnlyDesc">
 						Extracts the audio track of each video and saves it as an
 						audio file instead of the video itself.
 					</span>
 				</span>
 			</label>
-			<label for="audioFormat">Audio format</label>
+			<label for="audioFormat" data-i18n="optAudioFormat">Audio format</label>
 			<select id="audioFormat">
-				<option value="wav">WAV — uncompressed, plays everywhere</option>
-				<option value="mp3">MP3 — much smaller files</option>
+				<option value="wav" data-i18n="optAudioWav">WAV — uncompressed, plays everywhere</option>
+				<option value="mp3" data-i18n="optAudioMp3">MP3 — much smaller files</option>
 			</select>
-			<label for="mp3Bitrate">MP3 bitrate</label>
+			<label for="mp3Bitrate" data-i18n="optMp3Bitrate">MP3 bitrate</label>
 			<select id="mp3Bitrate">
-				<option value="128">128 kbps — smallest</option>
-				<option value="192">192 kbps — balanced</option>
-				<option value="256">256 kbps — best</option>
+				<option value="128" data-i18n="optBitrate128">128 kbps — smallest</option>
+				<option value="192" data-i18n="optBitrate192">192 kbps — balanced</option>
+				<option value="256" data-i18n="optBitrate256">256 kbps — best</option>
 			</select>
-			<p class="hint">
+			<p class="hint" data-i18n="optMp3Hint">
 				MP3 is encoded with a bundled encoder (lamejs, CBR) — no online
 				service involved.
 			</p>
 		</section>
 
 		<section>
-			<h2>Batch download</h2>
-			<label for="maxConcurrent">Maximum concurrent downloads</label>
+			<h2 data-i18n="optBatch">Batch download</h2>
+			<label for="maxConcurrent" data-i18n="optBatchLabel">Maximum concurrent downloads</label>
 			<select id="maxConcurrent">
-				<option value="1">1 — one at a time</option>
-				<option value="2">2 at a time</option>
-				<option value="3">3 at a time</option>
-				<option value="4">4 at a time</option>
+				<option value="1" data-i18n="optBatch1">1 — one at a time</option>
+				<option value="2" data-i18n="optBatch2">2 at a time</option>
+				<option value="3" data-i18n="optBatch3">3 at a time</option>
+				<option value="4" data-i18n="optBatch4">4 at a time</option>
 			</select>
-			<p class="hint">
+			<p class="hint" data-i18n="optBatchHint">
 				Used by the "Download all" button in the popup. More at once is faster
 				but uses more bandwidth and memory.
 			</p>
 		</section>
 
 		<section>
-			<h2>List</h2>
-			<p class="desc">
+			<h2 data-i18n="optList">List</h2>
+			<p class="desc" data-i18n="optListDesc">
 				Which of the videos found on a page are shown in the popup, and how
 				the list stays up to date. The filters are off by default —
 				everything found is listed.
@@ -148,8 +163,8 @@
 			<label class="check">
 				<input id="liveMode" type="checkbox" />
 				<span class="check-text">
-					<span class="check-label">Live mode — add new videos as they appear</span>
-					<span class="desc">
+					<span class="check-label" data-i18n="optLiveMode">Live mode — add new videos as they appear</span>
+					<span class="desc" data-i18n="optLiveModeDesc">
 						Keep watching the page while the popup or panel is open: videos
 						that are added later (a player that loads in, an autoplay
 						clip) appear in the list automatically instead of waiting
@@ -160,8 +175,8 @@
 			<label class="check">
 				<input id="hideHidden" type="checkbox" />
 				<span class="check-text">
-					<span class="check-label">Hide hidden or zero-size videos</span>
-					<span class="desc">
+					<span class="check-label" data-i18n="optHideHidden">Hide hidden or zero-size videos</span>
+					<span class="desc" data-i18n="optHideHiddenDesc">
 						Skips players that are not visible on the page (<code>display:
 						none</code>, a hidden iframe, a 0×0 player) — typically ads and
 						preloaded background media.
@@ -171,8 +186,8 @@
 			<label class="check">
 				<input id="hideDuplicates" type="checkbox" />
 				<span class="check-text">
-					<span class="check-label">Hide duplicate videos (same source)</span>
-					<span class="desc">
+					<span class="check-label" data-i18n="optHideDups">Hide duplicate videos (same source)</span>
+					<span class="desc" data-i18n="optHideDupsDesc">
 						When the same file appears in several places (e.g. an iframe and
 						the top page both embedding it), show it only once — the first
 						occurrence wins.
@@ -182,12 +197,12 @@
 		</section>
 
 		<section>
-			<h2>Streams</h2>
+			<h2 data-i18n="optStreams">Streams</h2>
 			<label class="check">
 				<input id="fullCapture" type="checkbox" />
 				<span class="check-text">
-					<span class="check-label">Full capture for MSE streams (HLS / DASH)</span>
-					<span class="desc">
+					<span class="check-label" data-i18n="optFullCap">Full capture for MSE streams (HLS / DASH)</span>
+					<span class="desc" data-i18n="optFullCapDesc">
 						A stream capture only holds what the player has buffered. With
 						this on, the downloader first mutes the player and fast-seeks it
 						through the remaining timeline, so the whole file is captured —
@@ -200,12 +215,12 @@
 		</section>
 
 		<section>
-			<h2>Notifications</h2>
+			<h2 data-i18n="optNotif">Notifications</h2>
 			<label class="check">
 				<input id="notifyOnComplete" type="checkbox" />
 				<span class="check-text">
-					<span class="check-label">Notify me when a download finishes</span>
-					<span class="desc">
+					<span class="check-label" data-i18n="optNotify">Notify me when a download finishes</span>
+					<span class="desc" data-i18n="optNotifyDesc">
 						A system notification is shown when a download completes.
 						A <strong>failed</strong> download is always notified (a
 						closed popup would hide the error), so this toggle only
@@ -219,15 +234,16 @@
 		</section>
 
 		<section>
-			<h2>Blocked sites</h2>
-			<p class="desc">
+			<h2 data-i18n="optBlocked">Blocked sites</h2>
+			<p class="desc" data-i18n="optBlockedDesc">
 				On these sites the extension is completely off: no video list, no
 				badge, nothing read from the page. One host per line; a host also
 				covers its subdomains.
 			</p>
 			<textarea id="blockedSites" rows="3" spellcheck="false"
+				data-i18n-placeholder="optBlockedPh"
 				placeholder="bank.example.com&#10;intranet.corp.net"></textarea>
-			<p class="hint">
+			<p class="hint" data-i18n="optBlockedHint">
 				Plain hostnames only — schemes, paths and ports are ignored
 				(<code>https://bank.example.com/pay</code> becomes
 				<code>bank.example.com</code>).
@@ -235,22 +251,23 @@
 		</section>
 
 		<section>
-			<h2>Settings file</h2>
-			<p class="desc">
+			<h2 data-i18n="optFile">Settings file</h2>
+			<p class="desc" data-i18n="optFileDesc">
 				Move your settings to another browser, or start over. Export writes a
 				JSON file; import replaces the current settings with the file's (unknown
 				fields are ignored).
 			</p>
 			<div class="file-actions">
-				<button id="exportSettings" type="button">Export…</button>
-				<button id="importSettings" type="button">Import…</button>
-				<button id="resetSettings" type="button" class="danger">Reset to defaults</button>
+				<button id="exportSettings" type="button" data-i18n="optExport">Export…</button>
+				<button id="importSettings" type="button" data-i18n="optImport">Import…</button>
+				<button id="resetSettings" type="button" class="danger" data-i18n="optReset">Reset to defaults</button>
 				<input id="importFile" type="file" accept=".json,application/json" hidden />
 			</div>
 		</section>
 
 		<p id="status" class="status" role="status"></p>
 	</main>
+	<script src="../shared/i18n.js"></script>
 	<script src="options.js"></script>
 </body>
 

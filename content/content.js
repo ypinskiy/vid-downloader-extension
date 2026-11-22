@@ -110,6 +110,7 @@
 			thumbWait: null, // cancel handle of a pending "wait for a first frame"
 			width: null,    // decoded video size ({resolution} token, popup)
 			height: null,
+			manifestUrl: null, // .m3u8/.mpd source: the popup offers a quality picker
 			isHidden: false, // zero on-screen box: hidden by the "hide hidden" filter
 			status: idleStatus(),
 		};
@@ -183,6 +184,11 @@
 			// the first; the popup can offer the rest). Guarded: the element
 			// may be mid-removal.
 			try { entry.sources = collectSources(video); } catch { entry.sources = []; }
+			// The stream manifest (an .m3u8/.mpd source): the popup offers a
+			// quality picker and routes the download through the background,
+			// the only context that can fetch it cross-origin. Plain files
+			// keep null and go through the content-script path.
+			entry.manifestUrl = (entry.sources.find((u) => /\.(m3u8|mpd)(\?|#|$)/i.test(u))) || null;
 			// Subtitles: the number of textTracks — the popup offers the
 			// "save subtitles" button only when this is non-zero.
 			let subCount = 0;
@@ -209,6 +215,7 @@
 			titleCandidates: entry.titleCandidates,
 			src: entry.src,
 			sources: entry.sources, // every selectable source (popup picker)
+			manifestUrl: entry.manifestUrl, // .m3u8/.mpd source (popup quality picker)
 			hasSubtitles: entry.subtitleCount > 0, // textTracks exist
 			kind: entry.kind,
 			mime: entry.mime,

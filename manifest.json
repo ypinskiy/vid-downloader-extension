@@ -1,8 +1,9 @@
 {
 	"manifest_version": 3,
-	"name": "Page Video Downloader",
+	"name": "__MSG_appName__",
+	"default_locale": "en",
 	"version": "1.7.0",
-	"description": "Lists videos on the current page and downloads them, including blob: and MediaSource (MSE) streams.",
+	"description": "__MSG_appDesc__",
 	"minimum_chrome_version": "116",
 	"permissions": [
 		"alarms",
@@ -31,7 +32,7 @@
 		"default_path": "sidepanel/sidepanel.html"
 	},
 	"action": {
-		"default_title": "Page Video Downloader",
+		"default_title": "__MSG_appName__",
 		"default_popup": "popup/popup.html",
 		"default_icon": {
 			"16": "icons/icon-off-16.png",

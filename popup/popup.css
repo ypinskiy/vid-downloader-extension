@@ -1,6 +1,78 @@
+/* Theme: light by default, dark when the OS prefers dark — the tokens
+   below are the whole palette, so both schemes stay consistent (the same
+   token set options.css uses). */
 :root {
-	color-scheme: dark;
+	color-scheme: light dark;
+	--bg: #ffffff;
+	--text: #1f2328;
+	--text-soft: #57606a;
+	--label: #3d444d;
+	--control-bg: #ffffff;
+	--control-border: #c6ccd4;
+	--hover-bg: #f1f3f6;
+	--row-border: #e2e5ea;
+	--thumb-bg: #eef1f4;
+	--badge-text: #444c56;
+	--badge-bg: #f1f3f6;
+	--badge-border: #dfe3e8;
+	--input-bg: #ffffff;
+	--accent: #3d6ef0;
+	--accent-2: #6ea8ff;
+	--accent-soft: #1a56c4;
+	--info: #0969da;
+	--warn: #9a6700;
+	--warn-border: #c9a227;
+	--ok: #1a7f37;
+	--ok-bg: #e6f6ec;
+	--ok-border: #9cd0ad;
+	--ok-hover: #d9f0e2;
+	--ok-done: #dcf2e5;
+	--danger: #cf222e;
+	--danger-text: #a40e26;
+	--danger-bg: #ffebe9;
+	--danger-border: #ffc1bc;
+	--danger-hover: #ffd7d5;
+	--progress-track: #e2e5ea;
+	--progress-done: #1a7f37;
+	--progress-error: #cf222e;
 }
+@media (prefers-color-scheme: dark) {
+	:root {
+		--bg: #15171c;
+		--text: #e8eaed;
+		--text-soft: #9aa0a6;
+		--label: #cfd4dc;
+		--control-bg: #1e222a;
+		--control-border: #303540;
+		--hover-bg: #262b35;
+		--row-border: #232733;
+		--thumb-bg: #0d0f13;
+		--badge-text: #aab1bc;
+		--badge-bg: #1e222a;
+		--badge-border: #2b303c;
+		--input-bg: #10131a;
+		--accent: #3d6ef0;
+		--accent-2: #6ea8ff;
+		--accent-soft: #8ab4f8;
+		--info: #9ecbff;
+		--warn: #f0b45e;
+		--warn-border: #6a5325;
+		--ok: #7ee2a8;
+		--ok-bg: #1d3a2a;
+		--ok-border: #2f6f4f;
+		--ok-hover: #234a33;
+		--ok-done: #173525;
+		--danger: #d05555;
+		--danger-text: #f2a0a0;
+		--danger-bg: #3a2020;
+		--danger-border: #7a3b3b;
+		--danger-hover: #4a2626;
+		--progress-track: #232733;
+		--progress-done: #2fae62;
+		--progress-error: #d05555;
+	}
+}
+
 html,
 body {
 	margin: 0;
@@ -15,8 +87,8 @@ body {
 		"Segoe UI",
 		Roboto,
 		sans-serif;
-	background: #15171c;
-	color: #e8eaed;
+	background: var(--bg);
+	color: var(--text);
 }
 
 /* Side panel (sidepanel/sidepanel.html embeds this page in an iframe and
@@ -37,7 +109,7 @@ header {
 	padding: 14px 16px 10px;
 	position: sticky;
 	top: 0;
-	background: #15171c;
+	background: var(--bg);
 	z-index: 1;
 }
 h1 {
@@ -45,15 +117,20 @@ h1 {
 	font-size: 15px;
 	font-weight: 600;
 }
+h2 {
+	margin: 0;
+	font-size: 15px;
+	font-weight: 600;
+}
 .status {
 	margin: 2px 0 0;
 	font-size: 12px;
-	color: #9aa0a6;
+	color: var(--text-soft);
 }
 .audio-note {
 	margin: 0 16px 6px;
 	font-size: 12px;
-	color: #8ab4f8;
+	color: var(--accent-soft);
 }
 button {
 	font: inherit;
@@ -65,20 +142,22 @@ button {
 }
 #settings,
 #refresh,
-#downloadAll {
+#downloadAll,
+#history {
 	width: 30px;
 	height: 30px;
 	border-radius: 8px;
-	border: 1px solid #303540;
-	background: #1e222a;
-	color: #cfd4dc;
+	border: 1px solid var(--control-border);
+	background: var(--control-bg);
+	color: var(--label);
 	font-size: 15px;
 	line-height: 1;
 }
 #settings:hover,
 #refresh:hover,
-#downloadAll:hover {
-	background: #262b35;
+#downloadAll:hover,
+#history:hover {
+	background: var(--hover-bg);
 }
 
 .list {
@@ -96,7 +175,7 @@ button {
 	padding: 9px 8px;
 }
 .row + .row {
-	border-top: 1px solid #232733;
+	border-top: 1px solid var(--row-border);
 }
 
 .thumb {
@@ -105,7 +184,7 @@ button {
 	height: 40px;
 	border-radius: 6px;
 	overflow: hidden;
-	background: #0d0f13;
+	background: var(--thumb-bg);
 	display: flex;
 	align-items: center;
 	justify-content: center;
@@ -136,9 +215,9 @@ button {
 }
 .badge {
 	font-size: 11px;
-	color: #aab1bc;
-	background: #1e222a;
-	border: 1px solid #2b303c;
+	color: var(--badge-text);
+	background: var(--badge-bg);
+	border: 1px solid var(--badge-border);
 	border-radius: 999px;
 	padding: 1px 8px;
 	max-width: 220px;
@@ -147,16 +226,16 @@ button {
 	text-overflow: ellipsis;
 }
 .badge.filename {
-	color: #8ab4f8;
+	color: var(--accent-soft);
 }
 /* Richer row metadata: resolution / audio / codec are plain info;
    "no audio" and "DRM" warn that a save may not be possible. */
 .badge.info {
-	color: #9ecbff;
+	color: var(--info);
 }
 .badge.warn {
-	color: #f0b45e;
-	border-color: #6a5325;
+	color: var(--warn);
+	border-color: var(--warn-border);
 }
 
 /* Per-video "audio only" override and "full capture" override (stream
@@ -170,7 +249,7 @@ button {
 	align-items: center;
 	gap: 5px;
 	font-size: 11px;
-	color: #9aa0a6;
+	color: var(--text-soft);
 	cursor: pointer;
 	user-select: none;
 	white-space: nowrap;
@@ -181,13 +260,13 @@ button {
 	margin: 0;
 	width: 14px;
 	height: 14px;
-	accent-color: #3d6ef0;
+	accent-color: var(--accent);
 	cursor: pointer;
 }
 .audio-toggle input:checked + span,
 .fullcap-toggle input:checked + span,
 .also-toggle input:checked + span {
-	color: #8ab4f8;
+	color: var(--accent-soft);
 }
 
 /* Per-row select checkbox (Download-all selection): a compact control on
@@ -197,7 +276,7 @@ button {
 	margin: 0;
 	width: 14px;
 	height: 14px;
-	accent-color: #3d6ef0;
+	accent-color: var(--accent);
 	cursor: pointer;
 }
 
@@ -206,9 +285,24 @@ button {
 	flex: 0 0 auto;
 	max-width: 150px;
 	font-size: 11px;
-	color: #cfd4dc;
-	background: #1e222a;
-	border: 1px solid #2b303c;
+	color: var(--label);
+	background: var(--control-bg);
+	border: 1px solid var(--badge-border);
+	border-radius: 6px;
+	padding: 3px 5px;
+	cursor: pointer;
+}
+
+/* Per-row quality picker (stream rows only, .m3u8/.mpd sources): the
+   same compact select as the source picker, listing the manifest's
+   variants ("Best available" first). */
+.quality-pick {
+	flex: 0 0 auto;
+	max-width: 170px;
+	font-size: 11px;
+	color: var(--label);
+	background: var(--control-bg);
+	border: 1px solid var(--badge-border);
 	border-radius: 6px;
 	padding: 3px 5px;
 	cursor: pointer;
@@ -230,9 +324,9 @@ button {
 	height: 26px;
 	padding: 0 6px;
 	border-radius: 7px;
-	border: 1px solid #303540;
-	background: #1e222a;
-	color: #cfd4dc;
+	border: 1px solid var(--control-border);
+	background: var(--control-bg);
+	color: var(--label);
 	font-size: 12px;
 	font-weight: 600;
 	line-height: 1;
@@ -240,7 +334,7 @@ button {
 }
 .thumb-save:hover,
 .cc-save:hover {
-	background: #262b34;
+	background: var(--hover-bg);
 }
 .thumb-save:disabled,
 .cc-save:disabled {
@@ -249,15 +343,15 @@ button {
 }
 .thumb-save.saved,
 .cc-save.saved {
-	border-color: #2f6f4f;
-	background: #1d3a2a;
-	color: #7ee2a8;
+	border-color: var(--ok-border);
+	background: var(--ok-bg);
+	color: var(--ok);
 }
 .thumb-save.failed,
 .cc-save.failed {
-	border-color: #7a3b3b;
-	background: #3a2020;
-	color: #f2a0a0;
+	border-color: var(--danger-border);
+	background: var(--danger-bg);
+	color: var(--danger-text);
 }
 
 .download {
@@ -266,33 +360,33 @@ button {
 	border-radius: 8px;
 	font-weight: 600;
 	font-size: 13px;
-	border: 1px solid #2f6f4f;
-	background: #1d3a2a;
-	color: #7ee2a8;
+	border: 1px solid var(--ok-border);
+	background: var(--ok-bg);
+	color: var(--ok);
 }
 .download:hover:not(:disabled) {
-	background: #234a33;
+	background: var(--ok-hover);
 }
 .download:disabled {
 	opacity: 0.7;
 	cursor: default;
 }
 .download.done {
-	background: #173525;
+	background: var(--ok-done);
 }
 .download.error {
-	background: #3a2020;
-	border-color: #7a3b3b;
-	color: #f2a0a0;
+	background: var(--danger-bg);
+	border-color: var(--danger-border);
+	color: var(--danger-text);
 }
 /* The in-flight state: the button is the cancel button (red, enabled). */
 .download.cancel {
-	background: #3a2020;
-	border-color: #7a3b3b;
-	color: #f2a0a0;
+	background: var(--danger-bg);
+	border-color: var(--danger-border);
+	color: var(--danger-text);
 }
 .download.cancel:hover {
-	background: #4a2626;
+	background: var(--danger-hover);
 }
 
 /* "Rename before downloading": the ✎ button sits next to the download
@@ -303,14 +397,14 @@ button {
 	width: 28px;
 	height: 28px;
 	border-radius: 8px;
-	border: 1px solid #303540;
-	background: #1e222a;
-	color: #cfd4dc;
+	border: 1px solid var(--control-border);
+	background: var(--control-bg);
+	color: var(--label);
 	font-size: 13px;
 	line-height: 1;
 }
 .rename-open:hover {
-	background: #262b35;
+	background: var(--hover-bg);
 }
 .rename {
 	flex-basis: 100%;
@@ -326,29 +420,29 @@ button {
 	min-width: 0;
 	padding: 6px 8px;
 	border-radius: 8px;
-	border: 1px solid #303540;
-	background: #10131a;
-	color: #e8eaed;
+	border: 1px solid var(--control-border);
+	background: var(--input-bg);
+	color: var(--text);
 	font: inherit;
 	font-size: 12.5px;
 }
 .rename-input:focus {
 	outline: none;
-	border-color: #3d6ef0;
+	border-color: var(--accent);
 }
 .rename-save,
 .rename-close {
 	flex: 0 0 auto;
 	padding: 5px 10px;
 	border-radius: 8px;
-	border: 1px solid #303540;
-	background: #1e222a;
-	color: #cfd4dc;
+	border: 1px solid var(--control-border);
+	background: var(--control-bg);
+	color: var(--label);
 	font-size: 12px;
 }
 .rename-save:hover,
 .rename-close:hover {
-	background: #262b35;
+	background: var(--hover-bg);
 }
 
 /* Progress bar under a row's content. flex-basis: 100% wraps it onto its
@@ -358,7 +452,7 @@ button {
 	flex-basis: 100%;
 	height: 6px;
 	border-radius: 999px;
-	background: #232733;
+	background: var(--progress-track);
 	position: relative;
 	overflow: hidden;
 	transition: opacity 0.6s ease 0.5s;
@@ -370,7 +464,7 @@ button {
 	left: 0;
 	width: 0%;
 	border-radius: 999px;
-	background: linear-gradient(90deg, #3d6ef0, #6ea8ff);
+	background: linear-gradient(90deg, var(--accent), var(--accent-2));
 	transition: width 0.25s ease-out;
 }
 /* Unknown total (chunked stream): a sliding segment instead of a width. */
@@ -387,10 +481,10 @@ button {
 	}
 }
 .progress.done .fill {
-	background: #2fae62;
+	background: var(--progress-done);
 }
 .progress.error .fill {
-	background: #d05555;
+	background: var(--progress-error);
 }
 /* The end-state color is shown briefly, then the bar fades out — the
    button keeps the final state. */
@@ -403,23 +497,119 @@ button {
 .progress-meta {
 	flex-basis: 100%;
 	font-size: 11px;
-	color: #9ecbff;
+	color: var(--info);
 	margin-bottom: 2px;
 	white-space: nowrap;
 	overflow: hidden;
 	text-overflow: ellipsis;
 }
 
+/* ---------------- download history ----------------
+   The 🕘 button in the header swaps the video list for this view:
+   a header row (title + Clear / Back), then one line per saved download
+   with its live state, and per-row Open / Download-again actions. */
+.history-view {
+	padding: 0 12px 12px;
+}
+.history-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	padding: 6px 8px 8px;
+}
+.history-actions {
+	display: flex;
+	gap: 6px;
+}
+.history-actions button {
+	padding: 4px 10px;
+	border-radius: 7px;
+	border: 1px solid var(--control-border);
+	background: var(--control-bg);
+	color: var(--label);
+	font-size: 12px;
+	line-height: 1.4;
+}
+.history-actions button:hover {
+	background: var(--hover-bg);
+}
+.history-list {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+}
+.hist-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	padding: 8px;
+}
+.hist-row + .hist-row {
+	border-top: 1px solid var(--row-border);
+}
+.hist-main {
+	flex: 1;
+	min-width: 0;
+}
+.hist-title {
+	font-weight: 500;
+	font-size: 12.5px;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.hist-meta {
+	margin-top: 2px;
+	font-size: 11px;
+	color: var(--text-soft);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.hist-actions {
+	flex: 0 0 auto;
+	display: flex;
+	gap: 5px;
+}
+.hist-actions button {
+	padding: 4px 9px;
+	border-radius: 7px;
+	border: 1px solid var(--control-border);
+	background: var(--control-bg);
+	color: var(--label);
+	font-size: 11.5px;
+	line-height: 1.4;
+	white-space: nowrap;
+}
+.hist-actions button:hover {
+	background: var(--hover-bg);
+}
+.hist-actions button:disabled {
+	opacity: 0.7;
+	cursor: default;
+}
+/* A re-download that just started: green like the row Download button. */
+.hist-actions button.ok {
+	border-color: var(--ok-border);
+	background: var(--ok-bg);
+	color: var(--ok);
+}
+
 .empty {
 	padding: 26px 18px 34px;
-	color: #9aa0a6;
+	color: var(--text-soft);
 	text-align: center;
 }
 .empty button {
 	margin-top: 10px;
 	padding: 7px 14px;
 	border-radius: 8px;
-	border: 1px solid #303540;
-	background: #1e222a;
-	color: #e8eaed;
+	border: 1px solid var(--control-border);
+	background: var(--control-bg);
+	color: var(--text);
+}
+.empty button:hover {
+	background: var(--hover-bg);
 }

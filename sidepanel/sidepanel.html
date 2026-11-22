@@ -6,12 +6,21 @@
 	<title>Page Video Downloader</title>
 	<style>
 		/* The side panel is a full-height, full-width docked panel; the
-		   popup page it embeds keeps its own layout inside the iframe. */
+		   popup page it embeds keeps its own layout inside the iframe.
+		   The backdrop follows the OS light/dark preference (the iframe
+		   content sizes itself from its own tokens). */
 		html,
 		body {
 			margin: 0;
 			height: 100%;
-			background: #15171c;
+			color-scheme: light dark;
+			background: #ffffff;
+		}
+		@media (prefers-color-scheme: dark) {
+			html,
+			body {
+				background: #15171c;
+			}
 		}
 
 		iframe {

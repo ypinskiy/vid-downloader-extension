@@ -15,6 +15,14 @@ panel** if you prefer it (Settings → Interface). Right-clicking any video
 offers **Download video** and **Save as audio only** without opening the
 list at all.
 
+The interface is available in **English, French, and Spanish** (Settings →
+Language; the default follows your system language), and the popup, side
+panel, and settings page follow your operating system's **light/dark
+theme** automatically — no setting to flip. HLS/DASH rows get a per-video
+**quality picker** (Best available, or a specific resolution/bitrate), and
+the popup's **🕘 history** view lists your last 50 downloads with their
+live state — open the file, or download it again.
+
 ## Install
 
 1. Open `chrome://extensions` and enable **Developer mode**.
@@ -48,12 +56,40 @@ The extension tries each strategy in order and uses the first one that works:
    `Content-Disposition` header cannot override it. This path needs the
    *optional* host permission: when you click Download on a directly linked
    video, Chrome asks once (blob:/MSE videos never trigger it).
+5. **Manifest download** — when the video's source *is* the stream manifest
+   (`.m3u8`/`.mpd`) there is no player to capture, so the service worker
+   takes over entirely: it parses the manifest, downloads the chosen quality
+   (or the highest bandwidth, when the row says *Best available*), fetches
+   every segment in order, and concatenates them into the file. The DASH
+   initialization segment leads the stream (without it an fMP4 would not
+   play), HLS-TS streams are saved with a `.ts` name, and the usual funnel
+   applies — folder, conflict, save-as, audio, notifications, history.
+   It needs the *optional* host permission (asked once, like step 4).
 
 ## Settings
 
 The settings page (gear button in the popup, or the extension's *Options*)
 persists its options in `chrome.storage.local`; they apply to the next
 download, no reload needed.
+
+### Language
+
+- **Interface language** — **System** (default), **English**, **Français**,
+  or **Español**. "System" follows the browser's language and maps it onto
+  the supported set (a French or Spanish system language gives the matching
+  interface; anything else — German, Japanese, … — falls back to English).
+  Changing it re-translates the popup, side panel, settings page, and the
+  background's own notifications immediately, without a reload. The
+  dictionaries live in `_locales/{en,fr,es}/messages.json`; any string
+  without a translation keeps its English text, so the UI can never break.
+
+### Appearance
+
+- **Light/dark theme** — follows your operating system automatically
+  (`prefers-color-scheme`); the popup, side panel, and settings page all
+  switch with it, and the form controls, scrollbars, and native dropdowns
+  are told the same, so nothing fights the platform. There is no setting
+  for it on purpose: one less thing to keep in sync with the OS.
 
 ### Interface
 
@@ -250,6 +286,38 @@ Each video row in the popup has, next to the download button:
   to the next download strategy.
 - **Download all** (header, ⬇) — starts every idle row (or only the
   selected ones, when any are checked) with the configured concurrency.
+- **quality picker** (manifest rows only) — when the video's source *is*
+  an HLS/DASH manifest (`.m3u8`/`.mpd`), the row carries a dropdown:
+  **Best available** (default — the highest-bandwidth variant) or a
+  specific quality, labeled by resolution, bitrate and codec (`1280x720
+  2.5 Mbps H.264`). The background parses the manifest to build it; if the
+  manifest can't be read, the picker keeps *Best available* and the status
+  line says why. The choice only matters for the manifest path — captured
+  MSE streams always play at the quality the player chose.
+
+## Download history
+
+The header's **🕘** button swaps the video list for your last **50**
+extension downloads (the cap is fixed — the list is a convenience, not an
+archive). The background records a line the moment a save gets a downloads
+id, so even a download that fails or is canceled appears, and the view
+merges the **live** state from the downloads API:
+
+- **In progress** — still running (with its live size), so a big download
+  started from another tab is visible here;
+- **Complete** — offers **Open file** (reveals it in the download folder)
+  and **Download again**;
+- **Canceled / Interrupted** — what happened, without a mystery;
+- **Removed** — the file is no longer in the downloads list (deleted from
+  the folder).
+
+**Download again** repeats the save: a direct-URL source runs the browser
+download from the stored URL again; a captured (blob:/MSE) source re-drives
+the content script in the tab and frame it came from — if that tab is gone,
+the row says the download can no longer be repeated, instead of failing
+silently. The view refreshes itself on every downloads-API change while it
+is open, **Clear** empties it, and **Back to videos** returns to the list
+(with a fresh scan).
 
 ## Right-clicking a video
 
@@ -314,9 +382,10 @@ audio format, with the site-folder subfolder prefixed on top.
 - `downloads` — save files (and file them into the configured subfolder).
 - `contextMenus` — the right-click items on `<video>` elements
   (Download video / Save as audio only).
-- `storage` — persist the settings (interface, location, naming, conflict
-  handling, audio format, batch concurrency, live mode and the list
-  filters, streams, notifications, blocked sites).
+- `storage` — persist the settings (language, interface, location, naming,
+  conflict handling, audio format, batch concurrency, live mode and the
+  list filters, streams, notifications, blocked sites) and the download
+  history.
 - `tabs` — read the active tab.
 - `webNavigation` — keep the icon badge accurate when frames navigate.
 - `alarms` — keep the service worker alive while a download is in flight.
@@ -326,10 +395,33 @@ audio format, with the site-folder subfolder prefixed on top.
   toggle; the worker checks it at save time and stays silent without it.
   The extension asks for it once when a download starts (a user gesture).
 - **Optional:** access to `http(s)://*/*` — used for the background-fetch
-  path (step 4 above), for generating thumbnails of cross-origin videos
-  (the page's canvas is tainted for them), and for reporting the file size
-  of directly linked videos (the size headers are not readable
-  cross-origin from the page). Requested once — when the popup opens a
-  page with such a video, or on a Download click. Declining it just means
-  those videos show the 🎬 placeholder, no size badge, and the last
-  name-guaranteed path (step 4) is unavailable if the other paths fail.
+  path (step 4 above), for the manifest download path (step 5: the worker
+  must be able to read the `.m3u8`/`.mpd` and its segments), for generating
+  thumbnails of cross-origin videos (the page's canvas is tainted for
+  them), and for reporting the file size of directly linked videos (the
+  size headers are not readable cross-origin from the page). Requested
+  once — when the popup opens a page with such a video, or on a Download
+  click. Declining it just means those videos show the 🎬 placeholder, no
+  size badge, and the name-guaranteed paths (steps 4–5) are unavailable if
+  the other paths fail.
+
+## Development
+
+The background and the pure logic are covered by a small dependency-free
+test suite in `tools/` (each file is a standalone Node script that loads
+`background.js`/`shared/*.js` into a `vm` sandbox with stubbed
+`chrome.*` APIs — no browser, no test framework):
+
+```powershell
+Get-ChildItem tools\test-*.mjs | ForEach-Object {
+  $out = node $_.FullName 2>&1
+  if ($LASTEXITCODE -eq 0) { Write-Output ("PASS  " + $_.Name) }
+  else { Write-Output ("FAIL  " + $_.Name); Write-Output $out }
+}
+```
+
+The suites cover the download strategies and ordering, progress, the WAV/MP3
+encoders, the thumbnail splice, the popup audio toggles, settings, the
+download history, the HLS/DASH manifest pipeline, and the i18n engine
+(including the `_locales` dictionaries themselves). Run any one directly
+with `node tools/<name>.mjs`.

@@ -1,5 +1,5 @@
 <!doctype html>
-<html>
+<html lang="en">
 
 <head>
 	<meta charset="utf-8" />
@@ -9,19 +9,37 @@
 <body>
 	<header>
 		<div>
-			<h1>Videos on this page</h1>
-			<p id="status" class="status">Checking…</p>
+			<h1 data-i18n="popTitle">Videos on this page</h1>
+			<p id="status" class="status" data-i18n="popChecking">Checking…</p>
 		</div>
 		<div class="header-buttons">
-			<button id="downloadAll" title="Download all videos">&#8681;</button>
-			<button id="settings" title="Settings">&#9881;</button>
-			<button id="refresh" class="ghost" title="Re-scan the page">&#8635;</button>
+			<button id="downloadAll" data-i18n-title="popDownloadAll" title="Download all videos">&#8681;</button>
+			<button id="history" data-i18n-title="popHistory" title="Download history">&#128336;</button>
+			<button id="settings" data-i18n-title="popSettings" title="Settings">&#9881;</button>
+			<button id="refresh" class="ghost" data-i18n-title="popRefresh" title="Re-scan the page">&#8635;</button>
 		</div>
 	</header>
 	<p id="audioNote" class="status audio-note" hidden>&#9835; Audio-only mode: videos are saved as .wav or .mp3 — pick the format in Settings</p>
 	<ul id="list" class="list" hidden></ul>
 	<div id="empty" class="empty" hidden></div>
+
+	<!-- Download history: the last N extension downloads with their live
+	     state (complete / in progress / canceled / interrupted), an open
+	     button and a re-download. Shown instead of the video list. -->
+	<div id="historyView" class="history-view" hidden>
+		<div class="history-head">
+			<h2 data-i18n="histTitle">History</h2>
+			<div class="history-actions">
+				<button id="historyClear" class="ghost" type="button" data-i18n="histClear">Clear</button>
+				<button id="historyBack" type="button" data-i18n="histBack">Back to videos</button>
+			</div>
+		</div>
+		<ul id="historyList" class="history-list"></ul>
+		<div id="historyEmpty" class="empty" data-i18n="histEmpty">No downloads yet.</div>
+	</div>
+
 	<script src="../shared/naming.js"></script>
+	<script src="../shared/i18n.js"></script>
 	<script src="popup.js"></script>
 </body>
 

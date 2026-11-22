@@ -7,6 +7,26 @@
    the reset all build their settings through normalizeSettings(), so
    they can never disagree about what a valid object looks like. */
 
+/* i18n — shared/i18n.js (options.html) attaches PageVideoDlI18n to
+   globalThis; it degrades to the English fallbacks when absent (the
+   test sandboxes never load it), so every user-facing string is
+   written as L(key, englishFallback[, subs]). */
+const I18N = (typeof globalThis !== 'undefined' ? globalThis : self).PageVideoDlI18n || null;
+const L = (key, fallback, subs) => {
+	if (I18N && typeof I18N.t === 'function') {
+		const out = I18N.t(key, fallback, subs);
+		if (out != null) return out;
+	}
+	if (subs != null) {
+		const arr = Array.isArray(subs) ? subs : [subs];
+		return String(fallback).replace(/\$(\d+)/g, (m, n) => {
+			const i = Number(n) - 1;
+			return i >= 0 && i < arr.length ? String(arr[i]) : m;
+		});
+	}
+	return String(fallback);
+};
+
 const $ = (s) => document.querySelector(s);
 const folderInput = $('#folder');
 const siteFoldersInput = $('#siteFolders');
@@ -29,8 +49,12 @@ const importBtn = $('#importSettings');
 const resetBtn = $('#resetSettings');
 const importFileInput = $('#importFile');
 const statusEl = $('#status');
+const languageInput = $('#language'); // absent in older test stubs: guarded
+
+const LANGUAGES = ['auto', 'en', 'fr', 'es'];
 
 const DEFAULTS = {
+	language: 'auto', // 'auto' | 'en' | 'fr' | 'es' — auto follows the system language
 	downloadFolder: '',
 	audioOnly: false,
 	filenamePattern: '',
@@ -95,6 +119,7 @@ function sanitizeFolder(value) {
 function normalizeSettings(raw) {
 	raw = raw && typeof raw === 'object' ? raw : {};
 	return {
+		language: LANGUAGES.includes(raw.language) ? raw.language : 'auto',
 		downloadFolder: sanitizeFolder(raw.downloadFolder),
 		siteFolders: !!raw.siteFolders,
 		filenamePattern: String(raw.filenamePattern || '').trim().slice(0, 200),
@@ -128,6 +153,7 @@ function setStatus(text, isError = false) {
     Controls absent from this page are skipped, so older test harnesses
     that stub only part of the form keep working. */
 function applySettings(s) {
+	if (languageInput) languageInput.value = LANGUAGES.includes(s.language) ? s.language : 'auto';
 	folderInput.value = s.downloadFolder;
 	siteFoldersInput.checked = !!s.siteFolders;
 	patternInput.value = s.filenamePattern;
@@ -146,17 +172,31 @@ function applySettings(s) {
 	if (blockedInput) blockedInput.value = (s.blockedSites || []).join('\n');
 }
 
+/** Resolve the interface language (settings.language, 'auto' -> the
+    system locale) and translate the page. Runs before load() paints
+    anything; a dictionary that cannot be read (test sandbox, missing
+    file) simply keeps the markup's English text. */
+async function initI18n() {
+	if (!I18N || typeof I18N.init !== 'function') return null;
+	try {
+		return await I18N.init(document);
+	} catch {
+		return null; // English stays
+	}
+}
+
 async function load() {
 	try {
 		const { settings } = await chrome.storage.local.get('settings');
 		applySettings(normalizeSettings({ ...DEFAULTS, ...(settings || {}) }));
 	} catch (e) {
-		setStatus('Could not load settings: ' + ((e && e.message) || e), true);
+		setStatus(L('optLoadError', 'Could not load settings: $1', ((e && e.message) || e)), true);
 	}
 }
 
 async function save() {
 	const settings = normalizeSettings({
+		language: languageInput ? languageInput.value : 'auto',
 		downloadFolder: folderInput.value,
 		siteFolders: siteFoldersInput.checked,
 		filenamePattern: patternInput.value,
@@ -177,14 +217,14 @@ async function save() {
 	try {
 		await chrome.storage.local.set({ settings });
 		applySettings(settings); // reflect the validated values
-		setStatus('Saved.');
+		setStatus(L('optSaved', 'Saved.'));
 	} catch (e) {
-		setStatus('Could not save settings: ' + ((e && e.message) || e), true);
+		setStatus(L('optSaveError', 'Could not save settings: $1', ((e && e.message) || e)), true);
 	}
 }
 
 function scheduleSave() {
-	setStatus('Saving…');
+	setStatus(L('optSaving', 'Saving…'));
 	clearTimeout(saveTimer);
 	saveTimer = setTimeout(save, 300);
 }
@@ -197,6 +237,18 @@ const changeEls = [
 	liveModeInput, fullCaptureInput,
 ].filter(Boolean);
 for (const el of changeEls) el.addEventListener('change', scheduleSave);
+
+/* Language: saving is the normal path (it rides settings.language), and
+   the page re-translates itself immediately — no reload needed. The
+   listener runs even when I18N is absent (the save still works). */
+if (languageInput) {
+	languageInput.addEventListener('change', async () => {
+		scheduleSave();
+		if (I18N && typeof I18N.reinit === 'function') {
+			try { await I18N.reinit(document); } catch { /* English stays */ }
+		}
+	});
+}
 
 /* The notifications feature needs an optional permission. Asking for it
    the moment the user turns the feature on is the least-surprising
@@ -240,9 +292,9 @@ if (exportBtn) {
 			} finally {
 				URL.revokeObjectURL(url);
 			}
-			setStatus('Exported.');
+			setStatus(L('optExported', 'Exported.'));
 		} catch (e) {
-			setStatus('Could not export settings: ' + ((e && e.message) || e), true);
+			setStatus(L('optExportError', 'Could not export settings: $1', ((e && e.message) || e)), true);
 		}
 	});
 }
@@ -267,9 +319,13 @@ if (importBtn && importFileInput) {
 			const settings = normalizeSettings(raw);
 			await chrome.storage.local.set({ settings });
 			applySettings(settings);
-			setStatus('Imported.');
+			// The imported settings may carry a new language: re-translate.
+			if (I18N && typeof I18N.reinit === 'function') {
+				try { await I18N.reinit(document); } catch { /* English stays */ }
+			}
+			setStatus(L('optImported', 'Imported.'));
 		} catch (e) {
-			setStatus('Could not import: ' + ((e && e.message) || e), true);
+			setStatus(L('optImportError', 'Could not import: $1', ((e && e.message) || e)), true);
 		}
 	});
 }
@@ -278,14 +334,18 @@ if (importBtn && importFileInput) {
     everything). */
 if (resetBtn) {
 	resetBtn.addEventListener('click', async () => {
-		if (typeof confirm === 'function' && !confirm('Reset all settings to their defaults?')) return;
+		if (typeof confirm === 'function' && !confirm(L('optResetConfirm', 'Reset all settings to their defaults?'))) return;
 		try {
 			const settings = normalizeSettings(DEFAULTS);
 			await chrome.storage.local.set({ settings });
 			applySettings(settings);
-			setStatus('Reset to defaults.');
+			// A reset goes back to 'auto' (system language): re-translate.
+			if (I18N && typeof I18N.reinit === 'function') {
+				try { await I18N.reinit(document); } catch { /* English stays */ }
+			}
+			setStatus(L('optResetDone', 'Reset to defaults.'));
 		} catch (e) {
-			setStatus('Could not reset settings: ' + ((e && e.message) || e), true);
+			setStatus(L('optResetError', 'Could not reset settings: $1', ((e && e.message) || e)), true);
 		}
 	});
 }
@@ -293,7 +353,19 @@ if (resetBtn) {
 // A change from another window (or another API) should show up here too.
 chrome.storage.onChanged.addListener((changes, area) => {
 	if (area !== 'local' || !changes.settings) return;
-	applySettings(normalizeSettings({ ...DEFAULTS, ...(changes.settings.newValue || {}) }));
+	const s = changes.settings.newValue || {};
+	const old = changes.settings.oldValue || {};
+	applySettings(normalizeSettings({ ...DEFAULTS, ...s }));
+	// The language changed (this window or another): re-translate.
+	if (I18N && typeof I18N.reinit === 'function' && s.language !== old.language) {
+		try { I18N.reinit(document); } catch { /* English stays */ }
+	}
 });
 
-load();
+// Translate first (so the first paint already shows the right language),
+// then load the saved settings. Both are async; the order only matters
+// for the language select's initial value, which load() sets from the
+// stored settings either way.
+initI18n()
+	.then(() => load())
+	.catch(() => { /* English stays */ });
