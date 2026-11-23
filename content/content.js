@@ -781,6 +781,40 @@
 	    the background fetch flag) surface with this message. */
 	const isCanceledError = (e) => /cancel/i.test(String((e && e.message) || e || ''));
 
+	/** True when a failed fetch looks like a TRANSIENT network problem
+	    (a dropped connection, a timeout) — worth ONE immediate retry
+	    before falling through to the next strategy. Cancellations and
+	    hard errors (401/403/404/410, CORS) never match: a 403 is not
+	    going to become a 200 on a second request. */
+	const isTransientError = (e) => {
+		const raw = String((e && e.message) || e || '');
+		if (/cancel/i.test(raw)) return false; // a user stop is never retried
+		if (/\b(401|403|404|410|413)\b/.test(raw)) return false;
+		if (/failed to fetch|load failed|network error|timed? ?out|timeout|ECONN\w+|ETIMEDOUT|socket/i.test(raw)) return true;
+		const m = raw.match(/HTTP\s+(\d{3})/i);
+		if (m) return m[1] === '408' || m[1] === '429' || m[1][0] === '5';
+		return false;
+	};
+
+	/** How long to wait before the one automatic retry. Overridable from
+	    tests via a sandbox global (so they do not really wait). */
+	const RETRY_DELAY_MS = (typeof __RETRY_DELAY_MS === 'number' && __RETRY_DELAY_MS >= 0)
+		? __RETRY_DELAY_MS
+		: 2000;
+
+	/** Run `fn` once; on a TRANSIENT failure, wait a beat and retry ONE
+	    time. A canceled or hard failure is rethrown at once, so the
+	    strategy chain keeps its normal fall-through to the next path. */
+	async function withTransientRetry(fn) {
+		try {
+			return await fn();
+		} catch (e) {
+			if (!isTransientError(e)) throw e;
+			await sleep(RETRY_DELAY_MS + Math.floor(Math.random() * 250)); // jitter
+			return await fn(); // the second failure is the final one
+		}
+	}
+
 	/* ---------- full capture (opt-in, MSE streams) ----------
 	   The MSE capture holds only the segments the player has buffered;
 	   for a stream the user has not watched to the end, the rest is
@@ -1246,7 +1280,10 @@
 			if (audioOnly || alsoAudio) {
 				console.log(`[video-dl content] strategy 2a (page fetch + audio decode; audioOnly=${audioOnly}, alsoAudio=${alsoAudio}) for "${filename}"`);
 				try {
-					const result = await fetchAndShip(src, filename, entry.id, report, audioOnly, entry, alsoAudio);
+					// A transient hiccup gets ONE retry before we fall
+					// back to the background fetch (cancels / hard errors
+					// throw straight through).
+					const result = await withTransientRetry(() => fetchAndShip(src, filename, entry.id, report, audioOnly, entry, alsoAudio));
 					return withAudioError({ ok: true, source: 'fetch' }, result);
 				} catch (e) {
 					if (isCanceledError(e)) throw e; // canceled: no fallbacks
@@ -1292,9 +1329,10 @@
 
 			// 3) Fallback: fetch from the page context (best Referer
 			//    fidelity, keeps cookies) and ship the bytes to the
-			//    background in chunks.
+			//    background in chunks. A transient hiccup gets ONE retry
+			//    before we fall back to the background fetch.
 			try {
-				await fetchAndShip(src, filename, entry.id, report, null, entry);
+				await withTransientRetry(() => fetchAndShip(src, filename, entry.id, report, null, entry));
 				return { ok: true, source: 'fetch' };
 			} catch (e) {
 				if (isCanceledError(e)) throw e; // canceled: no fallbacks

@@ -7,6 +7,8 @@
 
 	"notifComplete": { "message": "Download complete" },
 	"notifFailed": { "message": "Download failed" },
+	"notifOpenFile": { "message": "Open file" },
+	"notifShowFolder": { "message": "Show in folder" },
 
 	"errServerForbidden": { "message": "the server refused the download (HTTP 403 — the site is blocking this request; it may need a fresh page, a login, or a different quality/source)" },
 	"errServerUnauthorized": { "message": "the server refused the download (HTTP 401 — it requires authentication)" },
@@ -29,6 +31,8 @@
 	"errNoSegments": { "message": "The stream playlist has no segments." },
 	"errNoVariants": { "message": "The manifest offers no downloadable video variants." },
 	"errRedownload": { "message": "Could not re-download: $1" },
+	"pauseNotActive": { "message": "This download is not active." },
+	"resumeNotPaused": { "message": "This download is not paused." },
 
 	"popTitle": { "message": "Videos on this page" },
 	"popChecking": { "message": "Checking…" },
@@ -55,6 +59,8 @@
 	"popVideoAudio": { "message": "Video + Audio" },
 	"popCancel": { "message": "Cancel" },
 	"popCanceling": { "message": "Cancel…" },
+	"popPause": { "message": "Pause" },
+	"popResume": { "message": "Resume" },
 	"popSaved": { "message": "✓ Saved" },
 	"popRetry": { "message": "Retry" },
 	"popPartialNote": { "message": "PARTIAL capture (the 1.5 GiB stream cap was hit)" },
@@ -184,6 +190,8 @@
 	"optNotif": { "message": "Notifications" },
 	"optNotify": { "message": "Notify me when a download finishes" },
 	"optNotifyDesc": { "message": "A system notification is shown when a download completes. A failed download is always notified (a closed popup would hide the error), so this toggle only adds the \"done\" notice. Downloads you cancel yourself stay quiet. Uses the optional \"notifications\" permission — the extension asks for it once when a download starts, or when you enable this toggle." },
+	"optSound": { "message": "Play a sound when a download finishes" },
+	"optSoundDesc": { "message": "A short \"ding\" is played locally (in the extension's background — no audio file, no service) when a video or audio save completes. Off by default, and independent of the notification above: it also plays with notifications off." },
 	"optBlocked": { "message": "Blocked sites" },
 	"optBlockedDesc": { "message": "On these sites the extension is completely off: no video list, no badge, nothing read from the page. One host per line; a host also covers its subdomains." },
 	"optBlockedPh": { "message": "bank.example.com\nintranet.corp.net" },

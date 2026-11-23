@@ -7,6 +7,8 @@
 
 	"notifComplete": { "message": "Descarga completada" },
 	"notifFailed": { "message": "La descarga falló" },
+	"notifOpenFile": { "message": "Abrir el archivo" },
+	"notifShowFolder": { "message": "Mostrar en la carpeta" },
 
 	"errServerForbidden": { "message": "el servidor rechazó la descarga (HTTP 403 — el sitio está bloqueando esta solicitud; puede necesitar una página nueva, un inicio de sesión, o una calidad/fuente distinta)" },
 	"errServerUnauthorized": { "message": "el servidor rechazó la descarga (HTTP 401 — requiere autenticación)" },
@@ -29,6 +31,8 @@
 	"errNoSegments": { "message": "La lista de reproducción del flujo no tiene segmentos." },
 	"errNoVariants": { "message": "El manifiesto no ofrece variantes de vídeo descargables." },
 	"errRedownload": { "message": "No se pudo volver a descargar: $1" },
+	"pauseNotActive": { "message": "Esta descarga no está activa." },
+	"resumeNotPaused": { "message": "Esta descarga no está en pausa." },
 
 	"popTitle": { "message": "Vídeos de esta página" },
 	"popChecking": { "message": "Comprobando…" },
@@ -55,6 +59,8 @@
 	"popVideoAudio": { "message": "Vídeo + Audio" },
 	"popCancel": { "message": "Cancelar" },
 	"popCanceling": { "message": "Cancelando…" },
+	"popPause": { "message": "Pausar" },
+	"popResume": { "message": "Reanudar" },
 	"popSaved": { "message": "✓ Guardado" },
 	"popRetry": { "message": "Reintentar" },
 	"popPartialNote": { "message": "captura PARCIAL (se alcanzó el límite de flujo de 1,5 GiB)" },
@@ -184,6 +190,8 @@
 	"optNotif": { "message": "Notificaciones" },
 	"optNotify": { "message": "Avisarme cuando una descarga termine" },
 	"optNotifyDesc": { "message": "Se muestra una notificación del sistema cuando una descarga se completa. Una descarga fallida siempre se notifica (una ventana cerrada ocultaría el error), así que este interruptor solo añade el aviso de «completado». Las descargas que cancelas tú permanecen en silencio. Usa el permiso opcional «notificaciones» — la extensión lo solicita una vez al empezar una descarga, o cuando activas este interruptor." },
+	"optSound": { "message": "Reproducir un sonido cuando una descarga termina" },
+	"optSoundDesc": { "message": "Se reproduce un breve «ding» en local (en el fondo de la extensión — sin archivo de audio, sin servicio) cuando termina el guardado de un vídeo o una pista de audio. Desactivado por defecto e independiente de la notificación de arriba: suena también con las notificaciones apagadas." },
 	"optBlocked": { "message": "Sitios bloqueados" },
 	"optBlockedDesc": { "message": "En estos sitios la extensión está completamente apagada: sin lista de vídeos, sin insignia, nada se lee de la página. Un host por línea; un host también cubre sus subdominios." },
 	"optBlockedPh": { "message": "bank.example.com\nintranet.corp.net" },

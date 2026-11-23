@@ -888,6 +888,17 @@ function makeRow(video) {
 		ccSave.addEventListener('click', () => saveSubtitles(li, video, ccSave));
 		extra.appendChild(ccSave);
 	}
+	// Pause / resume the in-flight download (the background is the
+	// authority and answers whether the pause applied — a path that
+	// cannot be paused says so in the button's title). Hidden except
+	// while this row is downloading: applyStatusToButton toggles it.
+	const pauseBtn = document.createElement('button');
+	pauseBtn.className = 'pause-toggle';
+	pauseBtn.textContent = '⏸';
+	pauseBtn.hidden = true;
+	pauseBtn.title = L('popPause', 'Pause');
+	pauseBtn.addEventListener('click', () => togglePause(pauseBtn, video));
+	extra.appendChild(pauseBtn);
 
 	// Per-row select checkbox so Download-all is not all-or-nothing. When
 	// any row is checked, Download-all takes only the checked rows; when
@@ -970,6 +981,25 @@ function makeRow(video) {
 	li.append(...children);
 	if (video.status && video.status.state === 'downloading') {
 		startProgressBar(li);
+		// A download paused BEFORE this popup opened must start its
+		// button in the "resume" state — the background is the truth for
+		// that. (A popup that initiated the download knows its own
+		// button already.) Guarded: no receiver (sandbox, worker asleep)
+		// just leaves the button at "pause".
+		try {
+			const p = chrome.runtime.sendMessage({ type: 'getPauseState', videoId: video.id });
+			if (p && typeof p.then === 'function') {
+				p.then((st) => {
+					if (!st || !st.paused) return;
+					const b = li.querySelector && li.querySelector('.pause-toggle');
+					if (b && !b.classList.contains('busy')) {
+						b.textContent = '▶';
+						b.title = L('popResume', 'Resume');
+						b.classList.add('paused');
+					}
+				}).catch(() => { });
+			}
+		} catch { /* no runtime at all: nothing to probe */ }
 	}
 	return li;
 }
@@ -1015,11 +1045,28 @@ function audioModeFor(btn) {
 function applyStatusToButton(btn, status) {
 	const st = status || { state: 'idle' };
 	const row = (btn.closest && btn.closest('.row')) || null;
+	// The pause/resume handle belongs to in-flight rows only.
+	const pauseBtn = row && row.querySelector ? row.querySelector('.pause-toggle') : null;
 	btn.classList.remove('done', 'error', 'cancel');
 	btn.disabled = false;
 	btn.title = '';
 	// The mode (video / audio / video+audio) decides the up-front label.
 	btn.textContent = idleButtonLabel(btn);
+	if (pauseBtn) {
+		pauseBtn.hidden = st.state !== 'downloading';
+		if (st.state !== 'downloading') {
+			pauseBtn.disabled = false;
+			pauseBtn.classList.remove('paused'); // a later retry starts fresh
+		} else if (!pauseBtn.classList.contains('busy')
+			&& !pauseBtn.classList.contains('paused')) {
+			// A fresh in-flight row starts un-paused (a download that was
+			// already paused is corrected by the getPauseState probe at
+			// render time; an in-progress pause is kept as-is).
+			pauseBtn.disabled = false;
+			pauseBtn.textContent = '⏸';
+			pauseBtn.title = L('popPause', 'Pause');
+		}
+	}
 	if (st.state === 'downloading') {
 		// The button doubles as the cancel button while the transfer is
 		// in flight — it stays enabled, and clicking it cancels.
@@ -1893,6 +1940,47 @@ function cancelDownload(btn, video, row) {
 	// Safety net: a frozen tab would never settle on its own. A real
 	// settlement after this point overwrites the local state anyway.
 	setTimeout(settle, 5000);
+}
+
+/** Pause or resume this row's in-flight download (any path: the
+    background pauses the browser download, holds a chunk job's incoming
+    bytes, or gates a fetch loop). The background is the authority and
+    answers whether the pause applied; when it cannot (the transfer
+    already settled, a path without a gate, already in that state) the
+    reason lands in the button's title. */
+async function togglePause(pauseBtn, video) {
+	if (!video || video.id == null) return;
+	// ⏸ = running -> ask to pause; ▶ = paused -> ask to resume.
+	const wantPause = !pauseBtn || pauseBtn.textContent === '⏸';
+	if (pauseBtn) { pauseBtn.disabled = true; pauseBtn.classList.add('busy'); }
+	let res = null;
+	try {
+		res = await chrome.runtime.sendMessage({
+			type: wantPause ? 'pauseDownload' : 'resumeDownload',
+			videoId: video.id,
+		});
+	} catch { /* no receiver (worker asleep?) — treat as not applied */ }
+	if (pauseBtn) pauseBtn.classList.remove('busy');
+	if (!res || !res.ok) {
+		// Not applied: say why on the button, then re-enable it.
+		if (pauseBtn) {
+			pauseBtn.title = (res && res.error) || L('pauseNotActive', 'This download is not active.');
+			pauseBtn.disabled = false;
+		}
+		return;
+	}
+	if (pauseBtn) {
+		pauseBtn.disabled = false;
+		if (wantPause) {
+			pauseBtn.textContent = '▶';
+			pauseBtn.title = L('popResume', 'Resume');
+			pauseBtn.classList.add('paused'); // the transfer is held
+		} else {
+			pauseBtn.textContent = '⏸';
+			pauseBtn.title = L('popPause', 'Pause');
+			pauseBtn.classList.remove('paused');
+		}
+	}
 }
 
 /** Download-all: every idle row, at most `maxConcurrent` (settings)

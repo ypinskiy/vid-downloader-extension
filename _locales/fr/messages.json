@@ -7,6 +7,8 @@
 
 	"notifComplete": { "message": "Téléchargement terminé" },
 	"notifFailed": { "message": "Échec du téléchargement" },
+	"notifOpenFile": { "message": "Ouvrir le fichier" },
+	"notifShowFolder": { "message": "Afficher dans le dossier" },
 
 	"errServerForbidden": { "message": "le serveur a refusé le téléchargement (HTTP 403 — le site bloque cette requête ; il faut peut-être une page fraîche, une connexion, ou une autre qualité/source)" },
 	"errServerUnauthorized": { "message": "le serveur a refusé le téléchargement (HTTP 401 — une authentification est requise)" },
@@ -29,6 +31,8 @@
 	"errNoSegments": { "message": "La liste de diffusion du flux ne contient aucun segment." },
 	"errNoVariants": { "message": "Le manifeste ne propose aucune variante vidéo téléchargeable." },
 	"errRedownload": { "message": "Impossibilité de retélécharger : $1" },
+	"pauseNotActive": { "message": "Ce téléchargement n'est pas actif." },
+	"resumeNotPaused": { "message": "Ce téléchargement n'est pas en pause." },
 
 	"popTitle": { "message": "Vidéos de cette page" },
 	"popChecking": { "message": "Vérification…" },
@@ -55,6 +59,8 @@
 	"popVideoAudio": { "message": "Vidéo + Audio" },
 	"popCancel": { "message": "Annuler" },
 	"popCanceling": { "message": "Annulation…" },
+	"popPause": { "message": "Mettre en pause" },
+	"popResume": { "message": "Reprendre" },
 	"popSaved": { "message": "✓ Enregistré" },
 	"popRetry": { "message": "Réessayer" },
 	"popPartialNote": { "message": "capture PARTIELLE (la limite de flux de 1,5 Gio a été atteinte)" },
@@ -184,6 +190,8 @@
 	"optNotif": { "message": "Notifications" },
 	"optNotify": { "message": "M'avertir quand un téléchargement termine" },
 	"optNotifyDesc": { "message": "Une notification système s'affiche quand un téléchargement se termine. Un téléchargement en échec est toujours notifié (une fenêtre fermée masquerait l'erreur), ce bouton ajoute donc seulement l'avis « terminé ». Les téléchargements que vous annulez restent silencieux. Utilise la permission optionnelle « notifications » — l'extension la demande une fois au démarrage d'un téléchargement, ou quand vous activez ce bouton." },
+	"optSound": { "message": "Jouer un son quand un téléchargement se termine" },
+	"optSoundDesc": { "message": "Un bref « ding » est joué localement (dans l'arrière-plan de l'extension — aucun fichier audio, aucun service) quand l'enregistrement d'une vidéo ou d'une piste audio se termine. Désactivé par défaut, et indépendant de la notification ci-dessus : il sonne aussi quand les notifications sont coupées." },
 	"optBlocked": { "message": "Sites bloqués" },
 	"optBlockedDesc": { "message": "Sur ces sites, l'extension est complètement éteinte : pas de liste de vidéos, pas de badge, rien n'est lu depuis la page. Un hôte par ligne ; un hôte couvre aussi ses sous-domaines." },
 	"optBlockedPh": { "message": "bank.example.com\nintranet.corp.net" },

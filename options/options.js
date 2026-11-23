@@ -43,6 +43,7 @@ const hideDuplicatesInput = $('#hideDuplicates');
 const liveModeInput = $('#liveMode');
 const fullCaptureInput = $('#fullCapture');
 const notifyInput = $('#notifyOnComplete');
+const soundInput = $('#completionSound'); // absent in older test stubs: guarded
 const blockedInput = $('#blockedSites');
 const exportBtn = $('#exportSettings');
 const importBtn = $('#importSettings');
@@ -70,6 +71,7 @@ const DEFAULTS = {
 	liveMode: false,
 	fullCapture: false,
 	notifyOnComplete: false,
+	completionSound: false, // OFF by default
 	blockedSites: [],
 };
 
@@ -135,6 +137,7 @@ function normalizeSettings(raw) {
 		liveMode: !!raw.liveMode,
 		fullCapture: !!raw.fullCapture,
 		notifyOnComplete: !!raw.notifyOnComplete,
+		completionSound: !!raw.completionSound,
 		blockedSites: parseBlockedSites(raw.blockedSites),
 	};
 }
@@ -169,6 +172,7 @@ function applySettings(s) {
 	if (liveModeInput) liveModeInput.checked = !!s.liveMode;
 	if (fullCaptureInput) fullCaptureInput.checked = !!s.fullCapture;
 	if (notifyInput) notifyInput.checked = !!s.notifyOnComplete;
+	if (soundInput) soundInput.checked = !!s.completionSound;
 	if (blockedInput) blockedInput.value = (s.blockedSites || []).join('\n');
 }
 
@@ -212,6 +216,7 @@ async function save() {
 		liveMode: liveModeInput ? liveModeInput.checked : false,
 		fullCapture: fullCaptureInput ? fullCaptureInput.checked : false,
 		notifyOnComplete: notifyInput ? notifyInput.checked : false,
+		completionSound: soundInput ? soundInput.checked : false,
 		blockedSites: blockedInput ? blockedInput.value : '',
 	});
 	try {
@@ -234,7 +239,7 @@ if (blockedInput) blockedInput.addEventListener('input', scheduleSave); // one h
 const changeEls = [
 	siteFoldersInput, saveAsInput, audioOnlyInput, conflictInput, audioFormatInput,
 	mp3BitrateInput, maxConcurrentInput, uiModeInput, hideHiddenInput, hideDuplicatesInput,
-	liveModeInput, fullCaptureInput,
+	liveModeInput, fullCaptureInput, soundInput,
 ].filter(Boolean);
 for (const el of changeEls) el.addEventListener('change', scheduleSave);
 

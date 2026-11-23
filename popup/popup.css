@@ -318,7 +318,8 @@ button {
 	gap: 5px;
 }
 .thumb-save,
-.cc-save {
+.cc-save,
+.pause-toggle {
 	flex: 0 0 auto;
 	min-width: 26px;
 	height: 26px;
@@ -333,13 +334,22 @@ button {
 	cursor: pointer;
 }
 .thumb-save:hover,
-.cc-save:hover {
+.cc-save:hover,
+.pause-toggle:hover:not(:disabled) {
 	background: var(--hover-bg);
 }
 .thumb-save:disabled,
-.cc-save:disabled {
+.cc-save:disabled,
+.pause-toggle:disabled {
 	opacity: 0.6;
 	cursor: default;
+}
+/* The pause button while the transfer IS paused: it reads "resume", so
+   it takes the warn treatment (the transfer is held, not running). */
+.pause-toggle.paused {
+	border-color: var(--danger-border);
+	background: var(--danger-bg);
+	color: var(--danger-text);
 }
 .thumb-save.saved,
 .cc-save.saved {

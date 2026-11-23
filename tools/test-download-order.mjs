@@ -48,6 +48,7 @@ function makeEnv({ directResult, pageFetch, backgroundResult, src }) {
 		runtime: {
 			onMessage: { addListener: (fn) => onMessageListeners.push(fn) },
 			sendMessage: async (msg) => {
+				if (msg.type === 'videosChanged') return { ok: true }; // badge chatter, not a download attempt
 				calls.push(msg.type);
 				if (msg.type === 'downloadDirect') return directResult;
 				if (msg.type === 'downloadViaBackground') return backgroundResult;
@@ -72,7 +73,12 @@ function makeEnv({ directResult, pageFetch, backgroundResult, src }) {
 		document, chrome,
 		MutationObserver: class { observe() { } },
 		console,
-		setTimeout: () => 0, clearTimeout: () => { }, // never fire (thumb waits etc.)
+		// Short timers (the retry sleep, the 250 ms change debounce) fire for
+		// real; long ones (the 5-minute thumbnail wait) never do — so a pending
+		// thumb wait can't hold the process open for five minutes.
+		setTimeout: (fn, ms) => (ms != null && ms > 1000) ? 0 : globalThis.setTimeout(fn, ms),
+		clearTimeout: (id) => { if (id) globalThis.clearTimeout(id); },
+		__RETRY_DELAY_MS: 0, // the one automatic retry is instant (jitter aside)
 		crypto, CSS: { escape: (s) => s }, URL, Blob, atob, btoa,
 		fetch: pageFetch,
 	};

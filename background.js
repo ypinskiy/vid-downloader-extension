@@ -64,6 +64,106 @@ const frameCounts = new Map();
 
 const isWebUrl = (url) => typeof url === 'string' && /^https?:/i.test(url);
 const errMsg = (e) => (e && e.message) || String(e);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** How long to wait before the ONE automatic retry of a transient
+    network failure. Overridable from tests via a sandbox global (so a
+    test does not really wait two seconds). */
+const RETRY_DELAY_MS = (typeof __RETRY_DELAY_MS === 'number' && __RETRY_DELAY_MS >= 0)
+	? __RETRY_DELAY_MS
+	: 2000;
+
+/** True when a failure looks like a TRANSIENT network problem — a dropped
+    connection, a timeout, a server hiccup, a rate limit — the kind of
+    thing that often succeeds on one immediate retry. Cancellations and
+    hard errors (401/403/404/410, disk, identity) NEVER match: a user stop
+    must not be retried, and a 403 is not going to become a 200. */
+function isTransientNetworkError(e) {
+	const raw = String((e && e.message) || e || '');
+	if (/cancel/i.test(raw)) return false; // a user stop is never retried
+	if (/\b(401|403|404|410|413)\b/.test(raw)) return false; // hard refusals
+	// Chrome downloads API interrupt reasons (a bare code or inside a
+	// sentence): the network went away or the server flinched.
+	const codes = [
+		'NETWORK_EMPTY', 'NETWORK_CHANGED', 'NETWORK_FAILED', 'NETWORK_TIMEOUT',
+		'NETWORK_DISCONNECTED', 'NETWORK_SERVER_DOWN', 'SERVER_TIMEOUT',
+		'SERVER_UNREACHABLE', 'CRASH', 'FILE_TRANSIENT_ERROR', 'CANNOT_RESUME',
+	];
+	const up = raw.toUpperCase();
+	if (codes.some((c) => up.includes(c))) return true;
+	// A plain interruption with no specific reason (the downloads API's
+	// fallback message) is as likely to be a hiccup as anything else.
+	if (/interrupted/i.test(raw)) return true;
+	// fetch() failures in the worker / page context.
+	if (/failed to fetch|load failed|network error|timed? ?out|timeout/i.test(raw)) return true;
+	if (/ECONN\w+|ETIMEDOUT|socket/i.test(raw)) return true;
+	// An explicit HTTP status (fetch paths): request timeout, rate limit,
+	// and 5xx server errors are the retryable ones.
+	const m = raw.match(/HTTP\s+(\d{3})/i);
+	if (m) {
+		const n = m[1];
+		return n === '408' || n === '429' || n[0] === '5';
+	}
+	return false;
+}
+
+/** Run `fn` once; on a TRANSIENT failure, wait a beat and try ONE more
+    time. Cancellations and hard errors are rethrown immediately, so the
+    strategy chain keeps its normal fall-through to the next path. */
+async function withTransientRetry(fn, label) {
+	try {
+		return await fn();
+	} catch (e) {
+		if (!isTransientNetworkError(e)) throw e;
+		const wait = RETRY_DELAY_MS + Math.floor(Math.random() * 250); // jitter
+		console.log(`[video-dl bg] transient failure (${errMsg(e)}) — one retry of ${label || 'the download'} in ${wait} ms`);
+		await sleep(wait);
+		return await fn(); // the second failure is the final one
+	}
+}
+
+/** A cancel + pause flag for an in-flight transfer.
+    - cancel: `cancelled` is checked at every loop point (checked state)
+      and `abort()` stops a pending fetch/read at once (checked by the
+      fetch signal).
+    - pause: `waitIfPaused()` blocks a read loop until resume() — the
+      transfer is SUSPENDED, not lost. cancel() releases a pending
+      pause-wait too (a cancel while paused must not hang). */
+function makeCancelFlag() {
+	const aborter = (typeof AbortController === 'function') ? new AbortController() : null;
+	const flag = {
+		cancelled: false,
+		paused: false,
+		signal: aborter ? aborter.signal : undefined,
+		abort: aborter ? () => { try { aborter.abort(); } catch { } } : null,
+		pause: () => { flag.paused = true; },
+		resume: () => {
+			flag.paused = false;
+			const waiters = flag._pauseWaiters || [];
+			flag._pauseWaiters = [];
+			for (const w of waiters) { try { w(); } catch { } }
+		},
+		cancel: () => {
+			flag.cancelled = true;
+			const waiters = flag._pauseWaiters || [];
+			flag._pauseWaiters = [];
+			for (const w of waiters) { try { w(); } catch { } }
+			if (flag.abort) flag.abort();
+		},
+		waitIfPaused: () => {
+			if (flag.cancelled) {
+				return Promise.reject(new Error(T('errCanceled', 'Download was canceled.')));
+			}
+			if (!flag.paused) return Promise.resolve();
+			return new Promise((resolve) => {
+				(flag._pauseWaiters = flag._pauseWaiters || []).push(resolve);
+			}).then(() => {
+				if (flag.cancelled) throw new Error(T('errCanceled', 'Download was canceled.'));
+			});
+		},
+	};
+	return flag;
+}
 
 /* ---------------- settings (chrome.storage.local) ----------------
    The options page (options/options.html) writes these; downloads read
@@ -90,6 +190,10 @@ const DEFAULT_SETTINGS = {
 	// Completion notifications: the worker applies them at save time
 	// (optional notifications permission).
 	notifyOnComplete: false,
+	// Completion sound: a short local "ding" when a save finishes. OFF by
+	// default and independent of notifyOnComplete (it plays even when
+	// system notifications are off).
+	completionSound: false,
 	// Blocked sites: the content script / popup / icon logic all read
 	// this; the worker uses it to keep the icon off and ignore counts.
 	blockedSites: [],
@@ -460,7 +564,61 @@ function claimFailureNotice(videoId) {
 	return true;
 }
 
-async function notifyDownload(filename, ok, error, videoId) {
+/** notification id -> chrome.downloads id (the targets of the COMPLETED
+    notice's buttons). Pruned when the notification goes away, and capped
+    so a long worker life cannot grow it unbounded. */
+const notifToDownload = new Map();
+const NOTIF_TO_DOWNLOAD_CAP = 20;
+
+function rememberNotif(id, downloadsId) {
+	if (id == null || downloadsId == null) return;
+	notifToDownload.set(id, downloadsId);
+	while (notifToDownload.size > NOTIF_TO_DOWNLOAD_CAP) {
+		const oldest = notifToDownload.keys().next().value;
+		notifToDownload.delete(oldest);
+	}
+}
+
+function forgetNotif(id) {
+	if (id != null) notifToDownload.delete(id);
+}
+
+/** The completed notice's action buttons: "Open file"
+    (chrome.downloads.open — needs the downloads.open permission, granted
+    by the manifest, and a user gesture, which a button click IS) and
+    "Show in folder" (chrome.downloads.show). A button that cannot do its
+    job falls back to the other; the notification clears itself either
+    way. Guarded: a sandbox (or build) without the event never registers. */
+if (typeof chrome !== 'undefined' && chrome.notifications
+	&& chrome.notifications.onButtonClicked
+	&& typeof chrome.notifications.onButtonClicked.addListener === 'function') {
+	chrome.notifications.onButtonClicked.addListener((notificationId, buttonIndex) => {
+		const dlId = notifToDownload.get(notificationId);
+		forgetNotif(notificationId);
+		const clear = () => { try { chrome.notifications.clear(notificationId); } catch { } };
+		if (dlId == null) { clear(); return; } // a plain notice: nothing to open
+		const canOpen = !!(chrome.downloads && typeof chrome.downloads.open === 'function');
+		const canShow = !!(chrome.downloads && typeof chrome.downloads.show === 'function');
+		if (buttonIndex === 1 && canShow) {
+			// Button 2: reveal the file in its folder.
+			Promise.resolve(chrome.downloads.show(dlId))
+				.catch(() => { })
+				.finally(clear);
+			return;
+		}
+		if (buttonIndex === 0 && canOpen) {
+			// Button 1: open the file (fall back to showing its folder
+			// when open fails, e.g. the file is no longer there).
+			Promise.resolve(chrome.downloads.open(dlId))
+				.catch(() => { if (canShow) return chrome.downloads.show(dlId); })
+				.finally(clear);
+			return;
+		}
+		clear(); // unknown button / missing API: just dismiss
+	});
+}
+
+async function notifyDownload(filename, ok, error, videoId, downloadsId) {
 	try {
 		// A FAILED download is a critical event the user must not miss (a
 		// closed popup would hide it), so it is always surfaced when we are
@@ -479,14 +637,78 @@ async function notifyDownload(filename, ok, error, videoId) {
 		if (!ok && !claimFailureNotice(videoId)) return; // already noticed
 		const name = String(filename || 'video').split(/[\\/]/).pop() || 'video';
 		const id = `dl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-		chrome.notifications.create(id, {
+		const options = {
 			type: 'basic',
 			iconUrl: 'icons/icon-on-128.png',
 			title: ok ? T('notifComplete', 'Download complete') : T('notifFailed', 'Download failed'),
 			message: ok ? name : `${name}: ${describeError(error)}`,
 			priority: ok ? 1 : 2,
-		}).catch(() => { });
+		};
+		// A COMPLETED download that has a downloads id gets action
+		// buttons: open the file, or show it in its folder. (A failure
+		// has nothing to open; a save with no id cannot be targeted.)
+		if (ok && downloadsId != null) {
+			options.buttons = [
+				{ title: T('notifOpenFile', 'Open file') },
+				{ title: T('notifShowFolder', 'Show in folder') },
+			];
+			rememberNotif(id, downloadsId);
+		}
+		chrome.notifications.create(id, options).catch(() => { });
 	} catch { /* notifications are best-effort: never break the save */ }
+}
+
+/* ---------------- completion sound (optional, OFF by default) --------
+   A short two-tone "ding" through the Web Audio API — the service worker
+   has an AudioContext (there is no DOM <audio> to play a file with). It
+   is its OWN setting (completionSound), independent of notifyOnComplete:
+   a sound is not a system notification and works with them off. It is
+   debounced per video so an "also audio" save (two saveBlob calls, video
+   then audio) dings ONCE. Everything is try/caught: a failed ding must
+   never break the save it celebrates. */
+const recentCompletionSounds = new Map();
+const COMPLETION_SOUND_DEBOUNCE_MS = 4000;
+
+/** Claim the sound slot for a video. Returns false when one already went
+    out within the debounce window (an "also audio" second save). */
+function claimCompletionSound(videoId) {
+	if (videoId == null) return true;
+	const t = recentCompletionSounds.get(videoId);
+	if (t != null && Date.now() - t < COMPLETION_SOUND_DEBOUNCE_MS) return false;
+	recentCompletionSounds.set(videoId, Date.now());
+	if (recentCompletionSounds.size > 100) {
+		const oldest = recentCompletionSounds.keys().next().value;
+		recentCompletionSounds.delete(oldest);
+	}
+	return true;
+}
+
+async function playCompletionSound(videoId) {
+	try {
+		const s = await getSettings();
+		if (!s.completionSound) return; // off by default
+		if (typeof AudioContext !== 'function') return; // no audio in this env
+		if (!claimCompletionSound(videoId)) return; // already dinged
+		const ctx = new AudioContext();
+		const t0 = (typeof ctx.currentTime === 'number') ? ctx.currentTime : 0;
+		const tone = (freq, at, dur) => {
+			const osc = ctx.createOscillator();
+			const gain = ctx.createGain();
+			osc.type = 'sine';
+			osc.frequency.value = freq;
+			gain.gain.setValueAtTime(0.0001, t0 + at);
+			gain.gain.exponentialRampToValueAtTime(0.2, t0 + at + 0.02);
+			gain.gain.exponentialRampToValueAtTime(0.0001, t0 + at + dur);
+			osc.connect(gain);
+			gain.connect(ctx.destination);
+			osc.start(t0 + at);
+			osc.stop(t0 + at + dur + 0.05);
+		};
+		tone(880, 0, 0.25);       // A5
+		tone(1174.66, 0.18, 0.3); // D6 — the "ding"
+		// Let the tail ring out, then release the context.
+		setTimeout(() => { try { ctx.close().catch(() => { }); } catch { } }, 700);
+	} catch { /* best-effort: never break the save */ }
 }
 
 /* ---------------- tab icon / badge ---------------- */
@@ -601,67 +823,83 @@ async function runDirectDownload(url, filename, ctx) {
 	// interrupted download (blocked server, network drop) surfaces as an
 	// error and the content script can fall back to another path. The
 	// keep-alive covers the whole transfer (see syncKeepalive).
-	beginTransfer();
-	console.log(`[video-dl bg] direct download started: "${url}" -> "${fname}"`);
 	const videoId = c.videoId != null ? c.videoId : null;
 	const frameId = typeof c.frameId === 'number' ? c.frameId : 0;
-	const hasOnProgress = typeof chrome.downloads?.onProgress?.addListener === 'function';
-	try {
-		const id = await chrome.downloads.download({
-			url,
-			filename: fname,
-			conflictAction: s.conflictAction || 'uniquify',
-			saveAs: !!s.saveAs,
-		});
-		// Track it so a cancel request can stop it.
-		if (videoId != null) browserDlByVideo.set(videoId, id);
-		// The history gets its line the moment the download has an id —
-		// its state is merged from chrome.downloads at read time (a
-		// canceled entry still shows as canceled). Fire-and-forget: a
-		// history write must never break the download.
-		recordHistory({
-			id,
-			url,
-			filename: fname,
-			videoId,
-			tabId: c.tabId != null ? c.tabId : null,
-			frameId,
-			kind: c.kind || 'video',
-		}).catch(() => { });
-		// While the browser runs the download, relay its live progress to
-		// the popup (the content script cannot see it — the download lives
-		// in the browser, not the page). Guarded: some Chromium builds have
-		// no onProgress (the existing tests' mocks don't either).
-		const onProgress = hasOnProgress
-			? (delta) => {
-				if (!delta || delta.id !== id) return;
-				pushProgress(frameId, videoId, delta.bytesReceived, delta.totalBytes);
-			}
-			: null;
-		if (onProgress) chrome.downloads.onProgress.addListener(onProgress);
+
+	// ONE transfer attempt. A TRANSIENT failure (network drop, timeout,
+	// a downloads API NETWORK_* interrupt) is retried exactly once by
+	// withTransientRetry below; a cancel or a hard error (403, …) is
+	// final and falls through to the content script's next strategy.
+	const attempt = async () => {
+		const hasOnProgress = typeof chrome.downloads?.onProgress?.addListener === 'function';
 		try {
-			const state = await waitDownloadState(id, DIRECT_DOWNLOAD_WAIT_MS);
-			console.log(`[video-dl bg] direct download settled: state=${state} (id=${id})`);
-			if (state === 'interrupted') {
-				const item = (await chrome.downloads.search({ id }).catch(() => [])).find((d) => d.id === id);
-				throw new Error((item && item.error) || 'The download was interrupted (the server may have blocked it)');
+			const id = await chrome.downloads.download({
+				url,
+				filename: fname,
+				conflictAction: s.conflictAction || 'uniquify',
+				saveAs: !!s.saveAs,
+			});
+			// Track it so a cancel request can stop it.
+			if (videoId != null) browserDlByVideo.set(videoId, id);
+			// The history gets its line the moment the download has an id —
+			// its state is merged from chrome.downloads at read time (a
+			// canceled entry still shows as canceled). Fire-and-forget: a
+			// history write must never break the download.
+			recordHistory({
+				id,
+				url,
+				filename: fname,
+				videoId,
+				tabId: c.tabId != null ? c.tabId : null,
+				frameId,
+				kind: c.kind || 'video',
+			}).catch(() => { });
+			// While the browser runs the download, relay its live progress to
+			// the popup (the content script cannot see it — the download lives
+			// in the browser, not the page). Guarded: some Chromium builds have
+			// no onProgress (the existing tests' mocks don't either).
+			const onProgress = hasOnProgress
+				? (delta) => {
+					if (!delta || delta.id !== id) return;
+					pushProgress(frameId, videoId, delta.bytesReceived, delta.totalBytes);
+				}
+				: null;
+			if (onProgress) chrome.downloads.onProgress.addListener(onProgress);
+			try {
+				const state = await waitDownloadState(id, DIRECT_DOWNLOAD_WAIT_MS);
+				console.log(`[video-dl bg] direct download settled: state=${state} (id=${id})`);
+				if (state === 'interrupted') {
+					const item = (await chrome.downloads.search({ id }).catch(() => [])).find((d) => d.id === id);
+					throw new Error((item && item.error) || 'The download was interrupted (the server may have blocked it)');
+				}
+				if (state === 'canceled') throw new Error(T('errCanceled', 'Download was canceled.'));
+				if (state === 'complete') {
+					await enforceName(id);
+					// A "timeout" is still running: no notice yet. The
+					// downloads id rides the notice (its action buttons),
+					// and the completion sound is independent of it.
+					notifyDownload(wanted, true, null, videoId, id);
+					playCompletionSound(videoId).catch(() => { });
+				}
+				return { ok: true, id };
+			} finally {
+				if (onProgress) chrome.downloads.onProgress.removeListener(onProgress);
 			}
-			if (state === 'canceled') throw new Error(T('errCanceled', 'Download was canceled.'));
-			if (state === 'complete') {
-				await enforceName(id);
-				notifyDownload(wanted, true, null, videoId); // a "timeout" is still running: no notice yet
-			}
-			return { ok: true, id };
 		} finally {
-			if (onProgress) chrome.downloads.onProgress.removeListener(onProgress);
+			// The transfer is over (completed, failed, or canceled):
+			// a later cancel request must not touch this id.
+			if (videoId != null) browserDlByVideo.delete(videoId);
 		}
+	};
+
+	beginTransfer();
+	console.log(`[video-dl bg] direct download started: "${url}" -> "${fname}"`);
+	try {
+		return await withTransientRetry(attempt, 'direct download');
 	} catch (e) {
 		return { ok: false, error: errMsg(e) };
 	} finally {
 		endTransfer();
-		// The transfer is over (completed, failed, or canceled):
-		// a later cancel request must not touch this id.
-		if (videoId != null) browserDlByVideo.delete(videoId);
 	}
 }
 
@@ -1079,6 +1317,11 @@ async function downloadSegmentList(segments, total, report, cancelFlag) {
 	let mime = 'application/octet-stream';
 	for (let i = 0; i < segments.length; i++) {
 		if (cancelFlag && cancelFlag.cancelled) throw canceled();
+		// Paused: hold at this segment until resume (or cancel, which
+		// waitIfPaused turns into a cancel error).
+		if (cancelFlag && typeof cancelFlag.waitIfPaused === 'function') {
+			await cancelFlag.waitIfPaused();
+		}
 		let res;
 		try {
 			res = await fetch(segments[i].url, {
@@ -1110,6 +1353,108 @@ async function downloadSegmentList(segments, total, report, cancelFlag) {
 function ensureTsName(filename) {
 	const stem = String(filename || '').replace(/\.[a-z0-9]{2,5}$/i, '').trim();
 	return (stem || 'video') + '.ts';
+}
+
+/* ---------------- pause / resume ----------------
+   The background is the authority on an in-flight transfer, so it owns
+   pause/resume: the popup asks, the worker applies it to whichever
+   tracker holds the video — a chrome.downloads save (the direct
+   strategy, or the blob-save phase of every other strategy: that IS
+   the transfer), a chunk-stream job (incoming bytes are held), or a
+   background fetch / segment loop (the pause gate blocks the read). */
+
+/** Pause or resume this video's in-flight transfer. Returns
+    { ok: true, paused } or { ok: false, error } — the error text is what
+    the popup shows in the button's title when the transfer cannot be
+    paused (already settled, a path without a gate, …). */
+async function setPaused(videoId, paused) {
+	if (videoId == null) {
+		return { ok: false, error: T('pauseNotActive', 'This download is not active.') };
+	}
+	// 1) A browser-driven save — pause/resume it in the browser.
+	const dlId = browserDlByVideo.get(videoId);
+	if (dlId != null) {
+		const fn = paused
+			? (chrome.downloads && chrome.downloads.pause)
+			: (chrome.downloads && chrome.downloads.resume);
+		if (typeof fn !== 'function') {
+			return { ok: false, error: T('pauseNotActive', 'This download is not active.') };
+		}
+		try {
+			const p = fn.call(chrome.downloads, dlId);
+			if (p && typeof p.catch === 'function') await p;
+			return { ok: true, paused };
+		} catch (e) {
+			// The browser refuses (already in the requested state, or the
+			// download settled between the render and the click).
+			return { ok: false, error: errMsg(e) };
+		}
+	}
+	// 2) A chunk-stream job: hold the incoming bytes (background-side —
+	//    the content script cannot backpressure).
+	const jobId = jobByVideo.get(videoId);
+	if (jobId) {
+		const job = jobs.get(jobId);
+		if (job) {
+			if (paused === !!job.paused) {
+				return {
+					ok: false,
+					error: paused
+						? T('pauseNotActive', 'This download is not active.')
+						: T('resumeNotPaused', 'This download is not paused.'),
+				};
+			}
+			job.paused = paused;
+			if (!paused) {
+				drainHold(job);
+				pushJobProgress(job);
+			}
+			return { ok: true, paused };
+		}
+	}
+	// 3) A background fetch / stream segment download: the pause gate.
+	const flag = bgFetchByVideo.get(videoId);
+	if (flag && typeof flag.pause === 'function') {
+		if (paused === !!flag.paused) {
+			return {
+				ok: false,
+				error: paused
+					? T('pauseNotActive', 'This download is not active.')
+					: T('resumeNotPaused', 'This download is not paused.'),
+			};
+		}
+		if (paused) flag.pause();
+		else flag.resume();
+		return { ok: true, paused };
+	}
+	return { ok: false, error: T('pauseNotActive', 'This download is not active.') };
+}
+
+/** The LIVE pause state of a video's in-flight transfer (the popup
+    starts its button in the right place when a download was paused
+    before this popup opened). `active` is false once nothing is in
+    flight for the video. */
+async function getPauseState(videoId) {
+	if (videoId == null) return { active: false, paused: false };
+	const dlId = browserDlByVideo.get(videoId);
+	if (dlId != null) {
+		let paused = false;
+		try {
+			if (chrome.downloads && typeof chrome.downloads.fetch === 'function') {
+				const d = await chrome.downloads.fetch(dlId);
+				paused = !!(d && d.state && d.state.current === 'paused');
+			}
+		} catch { /* state unknown: assume running */ }
+		return { active: true, paused };
+	}
+	const jobId = jobByVideo.get(videoId);
+	if (jobId) {
+		const job = jobs.get(jobId);
+		if (job) return { active: true, paused: !!job.paused };
+	}
+	const flag = bgFetchByVideo.get(videoId);
+	if (flag) return { active: true, paused: !!flag.paused };
+	return { active: false, paused: false };
 }
 
 /* ---------------- messages ---------------- */
@@ -1376,12 +1721,48 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 			}
 			const flag = bgFetchByVideo.get(videoId);
 			if (flag) {
-				flag.cancelled = true;
-				if (flag.abort) flag.abort(); // stop a pending fetch/read at once
+				// cancel() (not just the flag flip) so a transfer that is
+				// PAUSED in its read loop is released too — a cancel while
+				// paused must not hang.
+				if (typeof flag.cancel === 'function') {
+					flag.cancel();
+				} else {
+					flag.cancelled = true;
+					if (flag.abort) flag.abort(); // stop a pending fetch/read at once
+				}
 			}
 		}
 		sendResponse({ ok: true });
 		return;
+	}
+
+	if (msg.type === 'pauseDownload' || msg.type === 'resumeDownload') {
+		// Suspend / resume this video's in-flight transfer (see
+		// setPaused): a browser download is paused in the browser, a
+		// chunk job holds its incoming bytes, a fetch loop blocks on its
+		// pause gate. The transfer keeps every byte it has.
+		const paused = msg.type === 'pauseDownload';
+		(async () => {
+			try {
+				sendResponse(await setPaused(msg.videoId != null ? msg.videoId : null, paused));
+			} catch (e) {
+				sendResponse({ ok: false, error: errMsg(e) });
+			}
+		})();
+		return true; // async response
+	}
+
+	if (msg.type === 'getPauseState') {
+		// The live pause state of this video's in-flight transfer (the
+		// popup starts its pause/resume button in the right place).
+		(async () => {
+			try {
+				sendResponse(await getPauseState(msg.videoId != null ? msg.videoId : null));
+			} catch {
+				sendResponse({ active: false, paused: false });
+			}
+		})();
+		return true; // async response
 	}
 
 	if (msg.type === 'listStreamVariants') {
@@ -1429,12 +1810,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 			kind: audioOnly ? 'audio' : 'video',
 		};
 		const report = makeProgressReporter(frameId, videoId);
-		const aborter = (typeof AbortController === 'function') ? new AbortController() : null;
-		const cancelFlag = {
-			cancelled: false,
-			signal: aborter ? aborter.signal : undefined,
-			abort: aborter ? () => { try { aborter.abort(); } catch { } } : null,
-		};
+		const cancelFlag = makeCancelFlag(); // cancel AND pause (see the flag)
 		(async () => {
 			beginTransfer();
 			if (videoId != null) bgFetchByVideo.set(videoId, cancelFlag);
@@ -1447,25 +1823,35 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 					return;
 				}
 				const manifestUrl = String(msg.manifestUrl || '');
-				const manifest = await fetchAndParseManifest(manifestUrl, cancelFlag);
-				const variant = pickVariant(manifest, String(msg.variant || 'auto'));
-				if (!variant) {
-					throw new Error(T('errNoVariants', 'The manifest offers no downloadable video variants.'));
-				}
-				const plan = await resolveVariantPlan(manifest, variant, cancelFlag);
-				const segments = plan.segments || [];
-				if (!segments.length) {
-					throw new Error(T('errNoSegments', 'The stream playlist has no segments.'));
-				}
-				const total = segments.every((s) => s.size > 0)
-					? segments.reduce((n, s) => n + s.size, 0)
-					: 0;
-				console.log(`[video-dl bg] stream download: "${manifestUrl}" -> ${segments.length} segment(s) -> "${filename}"`);
-				const { blob, mime } = await downloadSegmentList(segments, total, report, cancelFlag);
+				// Everything up to and including the segment fetch is
+				// TRANSIENT-retried once (a manifest/segment request that
+				// hiccups is worth one retry). The SAVE is NOT retried:
+				// by then the bytes are in hand and a save failure is
+				// final.
+				const fetchStream = async () => {
+					const manifest = await fetchAndParseManifest(manifestUrl, cancelFlag);
+					const variant = pickVariant(manifest, String(msg.variant || 'auto'));
+					if (!variant) {
+						throw new Error(T('errNoVariants', 'The manifest offers no downloadable video variants.'));
+					}
+					const plan = await resolveVariantPlan(manifest, variant, cancelFlag);
+					const segments = plan.segments || [];
+					if (!segments.length) {
+						throw new Error(T('errNoSegments', 'The stream playlist has no segments.'));
+					}
+					const total = segments.every((s) => s.size > 0)
+						? segments.reduce((n, s) => n + s.size, 0)
+						: 0;
+					console.log(`[video-dl bg] stream download: "${manifestUrl}" -> ${segments.length} segment(s) -> "${filename}"`);
+					const out = await downloadSegmentList(segments, total, report, cancelFlag);
+					// The first segment's url rides out for the TS-name
+					// rule below (a .ts url or video/mp2t mime saves .ts).
+					return { ...out, firstSeg: String((segments[0] && segments[0].url) || '') };
+				};
+				const { blob, mime, firstSeg } = await withTransientRetry(fetchStream, 'the stream download');
 				// TS segments (HLS) save as a .ts file regardless of the
 				// row's extension (the popup keeps its naming for the rest).
 				let fname = filename;
-				const firstSeg = String((segments[0] && segments[0].url) || '');
 				if (mime === 'video/mp2t' || /\.ts(\?|#|$)/i.test(firstSeg)) {
 					if (!/\.ts$/i.test(fname)) fname = ensureTsName(fname);
 				}
@@ -1495,6 +1881,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 	if (msg.type === 'downloadStart') {
 		jobs.set(msg.jobId, {
 			parts: [],
+			// Paused (user hit the popup's pause button): incoming chunks
+			// wait in `hold` instead of `parts`, so the transfer SUSPENDS
+			// without losing bytes. The background is the authority — the
+			// content script ships chunks in a tight loop and cannot
+			// backpressure, so the hold must live here.
+			paused: false,
+			hold: [],
 			mime: msg.mime || 'application/octet-stream',
 			filename: msg.filename || 'video',
 			total: Number(msg.total) || 0,
@@ -1561,13 +1954,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 			};
 		})();
 		// A cancel request flips `cancelled` (checked between reads) and
-		// aborts the fetch (stops a pending read immediately).
-		const aborter = (typeof AbortController === 'function') ? new AbortController() : null;
-		const cancelFlag = {
-			cancelled: false,
-			signal: aborter ? aborter.signal : undefined,
-			abort: aborter ? () => { try { aborter.abort(); } catch { } } : null,
-		};
+		// aborts the fetch (stops a pending read immediately); a pause
+		// request blocks the read loop (makeCancelFlag).
+		const cancelFlag = makeCancelFlag();
 		(async () => {
 			beginTransfer();
 			if (videoId != null) bgFetchByVideo.set(videoId, cancelFlag);
@@ -1710,6 +2099,19 @@ function pushJobProgress(job) {
 	pushProgress(job.frameId, job.videoId, job.received, job.total);
 }
 
+/** Move the chunks that arrived while the job was PAUSED (held in
+    `job.hold`, not counted in `received`) into `job.parts` — called on
+    resume and before the job finishes. Order is preserved: hold chunks
+    are always appended after the parts that were accepted before them. */
+function drainHold(job) {
+	if (!job || !job.hold || !job.hold.length) return;
+	for (const b of job.hold) {
+		job.parts.push(b);
+		job.received += b.byteLength;
+	}
+	job.hold.length = 0;
+}
+
 chrome.runtime.onConnect.addListener((port) => {
 	if (port.name !== 'videoStream' || !jobs.has(port.jobId)) {
 		try { port.disconnect(); } catch { }
@@ -1749,13 +2151,22 @@ chrome.runtime.onConnect.addListener((port) => {
 				? msg.data
 				: (typeof msg.dataB64 === 'string' ? base64ToBytes(msg.dataB64) : null);
 			if (bytes && bytes.byteLength) {
-				job.parts.push(bytes);
-				job.received += bytes.byteLength;
-				pushJobProgress(job);
+				if (job.paused) {
+					// Paused: hold the bytes (the transfer is suspended,
+					// not lost) until resume — see drainHold.
+					job.hold.push(bytes);
+				} else {
+					job.parts.push(bytes);
+					job.received += bytes.byteLength;
+					pushJobProgress(job);
+				}
 			} else {
 				console.warn('[video-dl bg] dropped a chunk with no usable bytes (payload mangled by the browser?)');
 			}
 		} else if (msg.type === 'done') {
+			// Chunks that arrived while paused are part of the file too —
+			// fold them in before the save.
+			drainHold(job);
 			// Final progress push so the popup's bar reaches the final
 			// value (mid-stream pushes are throttled and may lag).
 			pushProgress(job.frameId, job.videoId, job.received, job.total);
@@ -2011,8 +2422,16 @@ function spliceMp4Head(head, moov) {
     can be fed with (received, total) as the bytes arrive — that is what
     drives the popup's progress bar on this path. With `audioOnly`, the
     audio track is decoded and a .wav is saved instead; with `alsoAudio`,
-    the video AND a separate audio file are saved (see saveMediaBlob). */
+    the video AND a separate audio file are saved (see saveMediaBlob).
+    A TRANSIENT failure (the fetch itself, or a read that drops) is
+    retried exactly once — the content script does NOT wrap this call,
+    so this is the strategy's one retry. */
 async function backgroundFetchDownload(url, filename, report, audioOnly, alsoAudio, videoId, cancelFlag, tags, ctx) {
+	const once = () => backgroundFetchOnce(url, filename, report, audioOnly, alsoAudio, videoId, cancelFlag, tags, ctx);
+	return withTransientRetry(once, 'the background fetch');
+}
+
+async function backgroundFetchOnce(url, filename, report, audioOnly, alsoAudio, videoId, cancelFlag, tags, ctx) {
 	console.log(`[video-dl bg] background fetch started: "${url}" -> "${filename}"${audioOnly ? ' (audio only)' : ''}${alsoAudio ? ' (video + audio)' : ''}`);
 	const canceled = () => new Error(T('errCanceled', 'Download was canceled.'));
 	const signal = (cancelFlag && cancelFlag.signal) || undefined;
@@ -2051,6 +2470,11 @@ async function backgroundFetchDownload(url, filename, report, audioOnly, alsoAud
 		if (cancelFlag && cancelFlag.cancelled) {
 			reader.cancel().catch(() => { });
 			throw canceled();
+		}
+		// Paused: hold here (the pending read stays open and buffers)
+		// until resume — cancel releases the wait as a cancel.
+		if (cancelFlag && typeof cancelFlag.waitIfPaused === 'function') {
+			await cancelFlag.waitIfPaused();
 		}
 		let step;
 		try {
@@ -2115,7 +2539,16 @@ async function saveBlob(blob, filename, videoId, ctx) {
 			throw new Error((item && item.error) || 'The download was interrupted (the server may have blocked it)');
 		}
 		if (state === 'canceled') throw new Error(T('errCanceled', 'Download was canceled.'));
-		notifyDownload(filename, true, null, videoId);
+		// The downloads id rides the notice (its action buttons).
+		notifyDownload(filename, true, null, videoId, id);
+		// Completion sound: independent of the notification gate, and
+		// skipped for plain file saves (thumbnails / subtitles are not
+		// downloads the user waits for). Debounced per video, so an
+		// "also audio" double save dings once.
+		if ((c.kind || 'video') !== 'file') {
+			const vid = videoId != null ? videoId : (c.videoId != null ? c.videoId : null);
+			playCompletionSound(vid).catch(() => { });
+		}
 		return { ok: true, state };
 	} catch (e) {
 		// A failed save is FINAL (the bytes were already in hand) — the
