@@ -201,7 +201,7 @@ const DEFAULT_SETTINGS = {
 	// default) or the docked side panel. The worker switches
 	// chrome.action's popup on/off and opens the panel on icon click.
 	uiMode: 'popup', // 'popup' | 'sidePanel'
-	// Interface language: 'auto' (follow the system) | 'en' | 'fr' | 'es'.
+	// Interface language: 'auto' (follow the system) | 'en' | 'fr' | 'es' | 'uk'.
 	// The worker re-translates its own strings on a change; the pages
 	// re-translate themselves from their own storage listener.
 	language: 'auto',

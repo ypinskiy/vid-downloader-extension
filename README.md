@@ -15,10 +15,10 @@ panel** if you prefer it (Settings → Interface). Right-clicking any video
 offers **Download video** and **Save as audio only** without opening the
 list at all.
 
-The interface is available in **English, French, and Spanish** (Settings →
-Language; the default follows your system language), and the popup, side
-panel, and settings page follow your operating system's **light/dark
-theme** automatically — no setting to flip. HLS/DASH rows get a per-video
+The interface is available in **English, French, Spanish, and Ukrainian**
+(Settings → Language; the default follows your system language), and the
+popup, side panel, and settings page follow your operating system's
+**light/dark theme** automatically — no setting to flip. HLS/DASH rows get a per-video
 **quality picker** (Best available, or a specific resolution/bitrate), and
 the popup's **🕘 history** view lists your last 50 downloads with their
 live state — open the file, or download it again.
@@ -75,12 +75,13 @@ download, no reload needed.
 ### Language
 
 - **Interface language** — **System** (default), **English**, **Français**,
-  or **Español**. "System" follows the browser's language and maps it onto
-  the supported set (a French or Spanish system language gives the matching
-  interface; anything else — German, Japanese, … — falls back to English).
+  **Español**, or **Українська**. "System" follows the browser's language
+  and maps it onto the supported set (a French, Spanish, or Ukrainian system
+  language gives the matching interface; anything else — German, Japanese, …
+  — falls back to English).
   Changing it re-translates the popup, side panel, settings page, and the
   background's own notifications immediately, without a reload. The
-  dictionaries live in `_locales/{en,fr,es}/messages.json`; any string
+  dictionaries live in `_locales/{en,fr,es,uk}/messages.json`; any string
   without a translation keeps its English text, so the UI can never break.
 
 ### Appearance

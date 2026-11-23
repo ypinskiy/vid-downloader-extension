@@ -13,8 +13,8 @@
      different from the English), $1 substitutions, a missing key returns
      the exact fallback (with its substitutions applied);
    - reinit(): a language change re-translates and notifies listeners;
-   - the locale files themselves: en/fr/es carry the same key set, every
-     message is non-empty, and fr/es really differ from en.
+   - the locale files themselves: en/fr/es/uk carry the same key set,
+     every message is non-empty, and fr/es/uk really differ from en.
    Run: node tools/test-i18n.mjs */
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -28,6 +28,7 @@ const dict = (lang) => JSON.parse(readFileSync(path.join(REPO, `_locales/${lang}
 const EN = dict('en');
 const FR = dict('fr');
 const ES = dict('es');
+const UK = dict('uk');
 
 /** Load shared/i18n.js into a vm sandbox with a controllable environment.
     The fetch stub serves the REAL _locales files, exactly the way the
@@ -50,7 +51,7 @@ function makeEnv({ navigatorLang = null, chromeLocale = null, storedLanguage = '
 		const m = String(url).match(/_locales\/([a-z]{2})\/messages\.json$/);
 		if (!m) return { ok: false, status: 404, text: async () => '' };
 		const lang = m[1];
-		if (!['en', 'fr', 'es'].includes(lang)) return { ok: false, status: 404, text: async () => '' };
+		if (!['en', 'fr', 'es', 'uk'].includes(lang)) return { ok: false, status: 404, text: async () => '' };
 		return { ok: true, status: 200, text: async () => JSON.stringify(dict(lang)) };
 	};
 	sandbox.globalThis = sandbox;
@@ -84,6 +85,7 @@ function makeStubDom(entries) {
 {
 	assert.strictEqual(makeEnv({ navigatorLang: 'fr-CA' }).systemLocale(), 'fr', 'fr-CA -> fr');
 	assert.strictEqual(makeEnv({ navigatorLang: 'es-MX' }).systemLocale(), 'es', 'es-MX -> es');
+	assert.strictEqual(makeEnv({ navigatorLang: 'uk-UA' }).systemLocale(), 'uk', 'uk-UA -> uk');
 	assert.strictEqual(makeEnv({ navigatorLang: 'de-DE' }).systemLocale(), 'en', 'no German -> en');
 	assert.strictEqual(makeEnv({ navigatorLang: 'en-US' }).systemLocale(), 'en', 'en stays en');
 	assert.strictEqual(makeEnv({ navigatorLang: 'FR-fr' }).systemLocale(), 'fr', 'case-insensitive');
@@ -97,6 +99,7 @@ function makeStubDom(entries) {
 	const api = makeEnv({ navigatorLang: 'de-DE' });
 	assert.strictEqual(api.effectiveLocale('fr'), 'fr', 'an explicit fr wins over the system');
 	assert.strictEqual(api.effectiveLocale('es'), 'es');
+	assert.strictEqual(api.effectiveLocale('uk'), 'uk');
 	assert.strictEqual(api.effectiveLocale('en'), 'en');
 	assert.strictEqual(api.effectiveLocale('de'), 'en', 'unsupported stored -> system (de -> en)');
 	assert.strictEqual(api.effectiveLocale('auto'), 'en', 'auto follows the system');
@@ -113,6 +116,7 @@ function makeStubDom(entries) {
 {
 	assert.strictEqual(await makeEnv({ storedLanguage: 'fr' }).storedLanguage(), 'fr');
 	assert.strictEqual(await makeEnv({ storedLanguage: 'es' }).storedLanguage(), 'es');
+	assert.strictEqual(await makeEnv({ storedLanguage: 'uk' }).storedLanguage(), 'uk');
 	assert.strictEqual(await makeEnv({ storedLanguage: 'auto' }).storedLanguage(), 'auto');
 	assert.strictEqual(await makeEnv({ withStorage: false }).storedLanguage(), 'auto', 'no storage -> auto');
 	console.log('3) storedLanguage  ->  settings.language / auto  OK');
@@ -139,6 +143,17 @@ function makeStubDom(entries) {
 	assert.strictEqual(api.t('histClear'), ES.histClear.message, 'the real Spanish translation');
 	assert.notStrictEqual(api.t('histClear'), EN.histClear.message);
 	console.log('5) stored language  ->  wins over the system  OK');
+}
+
+// 5b) a user-forced Ukrainian wins over the system (real uk dictionary)
+{
+	const api = makeEnv({ navigatorLang: 'de-DE', storedLanguage: 'uk' });
+	await api.init(null);
+	assert.strictEqual(api._locale, 'uk', 'the stored choice wins');
+	assert.strictEqual(api.t('histClear'), UK.histClear.message, 'the real Ukrainian translation');
+	assert.notStrictEqual(api.t('histClear'), EN.histClear.message);
+	assert.strictEqual(api.t('popTitle'), UK.popTitle.message, 'another real Ukrainian string');
+	console.log('5b) stored language uk  ->  wins over the system  OK');
 }
 
 // 6) $1 substitutions are applied to the translation
@@ -211,7 +226,7 @@ function makeStubDom(entries) {
 	};
 	sandbox.fetch = async (url) => {
 		const m = String(url).match(/_locales\/([a-z]{2})\/messages\.json$/);
-		if (!m || !['en', 'fr', 'es'].includes(m[1])) return { ok: false, status: 404, text: async () => '' };
+		if (!m || !['en', 'fr', 'es', 'uk'].includes(m[1])) return { ok: false, status: 404, text: async () => '' };
 		return { ok: true, status: 200, text: async () => JSON.stringify(dict(m[1])) };
 	};
 	sandbox.globalThis = sandbox;
@@ -239,27 +254,33 @@ function makeStubDom(entries) {
 	console.log('10) reinit  ->  language change re-translates + notifies  OK');
 }
 
-// 11) the locale files: same key set x3, every message non-empty, and
-//     fr/es really differ from en (not copies)
+// 11) the locale files: same key set x4, every message non-empty, and
+//     fr/es/uk really differ from en (not copies)
 {
 	const enKeys = Object.keys(EN).sort();
 	const frKeys = Object.keys(FR).sort();
 	const esKeys = Object.keys(ES).sort();
+	const ukKeys = Object.keys(UK).sort();
 	assert(enKeys.length >= 100, 'a real dictionary (>= 100 keys)');
 	assert.strictEqual(frKeys.length, enKeys.length, 'fr key count == en');
 	assert.strictEqual(esKeys.length, enKeys.length, 'es key count == en');
+	assert.strictEqual(ukKeys.length, enKeys.length, 'uk key count == en');
 	assert.deepStrictEqual(frKeys, enKeys, 'fr key set == en key set');
 	assert.deepStrictEqual(esKeys, enKeys, 'es key set == en key set');
+	assert.deepStrictEqual(ukKeys, enKeys, 'uk key set == en key set');
 	for (const k of enKeys) {
 		assert(EN[k] && typeof EN[k].message === 'string' && EN[k].message, `en[${k}] non-empty`);
 		assert(FR[k] && typeof FR[k].message === 'string' && FR[k].message, `fr[${k}] non-empty`);
 		assert(ES[k] && typeof ES[k].message === 'string' && ES[k].message, `es[${k}] non-empty`);
+		assert(UK[k] && typeof UK[k].message === 'string' && UK[k].message, `uk[${k}] non-empty`);
 	}
 	const frDiffers = enKeys.filter((k) => FR[k].message !== EN[k].message).length;
 	assert(frDiffers > enKeys.length / 2, 'fr differs from en for most keys');
 	const esDiffers = enKeys.filter((k) => ES[k].message !== EN[k].message).length;
 	assert(esDiffers > enKeys.length / 2, 'es differs from en for most keys');
-	console.log(`11) locale files  ->  ${enKeys.length} keys x3, non-empty, real translations  OK`);
+	const ukDiffers = enKeys.filter((k) => UK[k].message !== EN[k].message).length;
+	assert(ukDiffers > enKeys.length / 2, 'uk differs from en for most keys');
+	console.log(`11) locale files  ->  ${enKeys.length} keys x4, non-empty, real translations  OK`);
 }
 
 console.log('\nall i18n tests passed');
