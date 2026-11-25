@@ -67,7 +67,6 @@
 	"popPartialTip": { "message": "Captura PARCIAL: se alcanzó el límite de flujo de 1,5 GiB." },
 	"popAudioToggle": { "message": "audio" },
 	"popAudioTip": { "message": "Guardar este vídeo solo como audio (.wav/.mp3)" },
-	"popAudioNoTrack": { "message": "Este vídeo no tiene pista de audio" },
 	"popAlsoToggle": { "message": "también audio" },
 	"popAlsoTip": { "message": "También guardar un archivo de audio separado (.wav/.mp3) junto al vídeo" },
 	"popFullCap": { "message": "captura completa" },

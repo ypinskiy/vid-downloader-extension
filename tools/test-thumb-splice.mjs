@@ -1,29 +1,66 @@
 /* Test the background thumbnail pipeline (fetch head + tail, splice moov)
-   against a synthetic moov-at-end MP4 served by a fake Range-capable server.
+   against REAL videos from tools/assets, served by a fake Range-capable
+   server:
+   - a moov-at-end file (test-withaudio.mp4 remuxed by ffmpeg) splices
+     cleanly: well-formed boxes, byte-identical moov, valid stco offset;
+   - a valid faststart file (test-withaudio.mp4 as-is) returns the plain
+     head, with or without a tail request;
+   - a truncated file (test-partlycorrupted.mp4: header and first seconds
+     intact, the rest missing) degrades gracefully — the head comes back
+     with a complete moov index;
+   - a broken file (test-totalcorrupted.mp4: damaged header and frames,
+     does not play) degrades gracefully too — no crash, no hang, the head
+     bytes are intact (the thumbnail simply will not decode; the decode
+     itself is covered by test-splice-real.mjs).
+   Prereqs: ffmpeg on PATH (remuxes the asset to moov-at-end).
    Run: node tools/test-thumb-splice.mjs */
 import { readFileSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
 import vm from 'node:vm';
 import assert from 'node:assert';
 
-/* ---------- build a synthetic moov-at-end MP4 ---------- */
-const box = (type, payload) => {
-	const b = Buffer.alloc(8 + payload.length);
-	b.writeUInt32BE(payload.length + 8, 0);
-	b.write(type, 4, 'ascii');
-	payload.copy(b, 8);
-	return b;
-};
+const ASSETS = new URL('./assets/', import.meta.url);
+const WITHAUDIO_PATH = fileURLToPath(new URL('test-withaudio.mp4', ASSETS));
+const WITHAUDIO = readFileSync(new URL('test-withaudio.mp4', ASSETS));      // valid, faststart, audio in
+const PARTIAL = readFileSync(new URL('test-partlycorrupted.mp4', ASSETS));  // truncated mid-mdat, faststart
+const BROKEN = readFileSync(new URL('test-totalcorrupted.mp4', ASSETS));    // damaged header + frames
 
-const ftyp = box('ftyp', Buffer.from([0, 0, 0, 0, 0, 0, 2, 0, 0x69, 0x73, 0x6f, 0x6d, 0x69, 0x73, 0x6f, 0x6d, 0x61, 0x76, 0x63, 0x31]));
-const mdatPayload = Buffer.alloc(1024 * 1024, 0x07); // 1 MiB of "video data"
-const mdat = box('mdat', mdatPayload);
+/* Sanity: the assets are what they claim to be. */
+const isMp4 = (b) => b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70;
+assert(isMp4(WITHAUDIO) && isMp4(PARTIAL) && isMp4(BROKEN), 'assets are MP4s');
 
-// moov containing an stco that points at the first chunk of mdat data
-const firstChunkOffset = ftyp.length + 8; // absolute offset of mdat data in the full file
-const stco = box('stco', (() => { const p = Buffer.alloc(12); p.writeUInt32BE(1, 4); p.writeUInt32BE(firstChunkOffset, 8); return p; })());
-const moov = box('moov', Buffer.concat([box('mvhd', Buffer.alloc(100)), stco]));
+/* Top-level box walk: [{ off, size, type }]; stops at the first bad size. */
+function walkBoxes(buf) {
+	const out = [];
+	let off = 0;
+	while (off + 8 <= buf.length) {
+		const size = buf.readUInt32BE(off);
+		const type = buf.toString('ascii', off + 4, off + 8);
+		if (size < 8) break;
+		out.push({ off, size, type });
+		off += size;
+	}
+	return { boxes: out, end: off };
+}
 
-const FILE = Buffer.concat([ftyp, mdat, moov]);
+/* 1) remux the real video to moov-at-end (ffmpeg default without
+     +faststart) — the layout the splice path exists for. */
+const dir = mkdtempSync(join(tmpdir(), 'vid-dl-thumb-'));
+const MOOV_END_FILE = join(dir, 'moov-end.mp4');
+execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', WITHAUDIO_PATH, '-c', 'copy', MOOV_END_FILE],
+	{ stdio: 'inherit' });
+const MOOV_END = readFileSync(MOOV_END_FILE);
+const me = walkBoxes(MOOV_END);
+assert.deepStrictEqual(me.boxes.map((b) => b.type), ['ftyp', 'free', 'mdat', 'moov'],
+	'remuxed layout is ftyp, free, mdat, moov');
+assert.strictEqual(me.end, MOOV_END.length, 'boxes tile the remuxed file');
+const moovBox = me.boxes[3];
+const moovSize = moovBox.size;
+const moovBytes = MOOV_END.subarray(moovBox.off, moovBox.off + moovSize);
 
 /* ---------- fake Range-capable server for a given file ---------- */
 const makeFakeFetch = (file) => (url, opts = {}) => {
@@ -71,7 +108,7 @@ const sandbox = {
 	atob: (b) => Buffer.from(b, 'base64').toString('binary'),
 	URL: { createObjectURL: () => 'blob:x', revokeObjectURL: noop },
 	Blob: class { },
-	fetch: makeFakeFetch(FILE),
+	fetch: makeFakeFetch(MOOV_END),
 	chrome: {
 		alarms: { onAlarm: { addListener: noop }, create: noop, clear: noop },
 		runtime: { onInstalled: { addListener: noop }, onMessage: { addListener: noop }, onConnect: { addListener: noop } },
@@ -86,66 +123,100 @@ sandbox.globalThis = sandbox;
 vm.createContext(sandbox);
 vm.runInContext(src, sandbox);
 const fetchThumbnailPrefix = sandbox.fetchThumbnailPrefix;
+const serve = (file) => { const orig = sandbox.fetch; sandbox.fetch = makeFakeFetch(file); return orig; };
 
-/* ---------- test 1: head + tail splice (the user's case: moov at the end) ---------- */
+/* ---------- T1: head + tail splice on the real video (moov at the end) ---------- */
 {
-	const HEAD = 110000; // cuts mid-mdat; the moov is NOT in the head
-	const TAIL = 512;    // contains the whole 136-byte moov
+	const HEAD = moovBox.off - 100000; // cuts mid-mdat; the moov is NOT in the head
+	const TAIL = 65536;               // covers the whole moov (48 kB)
 	const res = await fetchThumbnailPrefix('http://x/v.mp4', HEAD, TAIL);
 	assert(res.ok, 'response ok');
 	const out = Buffer.from(res.data);
 
-	// walk top-level boxes of the spliced output
-	const boxes = [];
-	let off = 0;
-	while (off + 8 <= out.length) {
-		const size = out.readUInt32BE(off);
-		const type = out.toString('ascii', off + 4, off + 8);
-		boxes.push({ off, size, type });
-		off += size;
+	const { boxes, end } = walkBoxes(out);
+	assert.deepStrictEqual(boxes.map((b) => b.type), ['ftyp', 'free', 'mdat', 'moov'], 'box layout');
+	assert.strictEqual(end, out.length, 'boxes tile the file exactly');
+	assert.strictEqual(out.length, HEAD + moovSize, 'output = head + moov exactly (no over-read)');
+
+	const moovOut = boxes[3];
+	assert.strictEqual(out.subarray(moovOut.off, moovOut.off + moovSize).equals(moovBytes), true,
+		'moov byte-identical to the source');
+
+	// the mdat box was resized to the head's extent (the truncated mdat
+	// ran to the end of the head; moov is appended after it)
+	assert.strictEqual(boxes[2].size, HEAD - boxes[2].off, 'mdat resized to the bytes actually present');
+
+	// the stco offset still points at the same data byte as in the original
+	// file (the head bytes sit at their original file offsets).
+	const fourcc = (b, o) => b.toString('ascii', o, o + 4);
+	let stcoOff = -1;
+	for (let i = moovOut.off + 8; i + 8 <= out.length; i++) {
+		if (fourcc(out, i) === 'stco') { stcoOff = i; break; }
 	}
-	assert.deepStrictEqual(boxes.map((b) => b.type), ['ftyp', 'mdat', 'moov'], 'box layout');
-	assert.strictEqual(off, out.length, 'boxes tile the file exactly');
-	assert.strictEqual(out.length, HEAD + moov.length, 'output = head + moov exactly (no over-read)');
-
-	const moovBox = boxes[2];
-	assert.deepStrictEqual(out.subarray(moovBox.off, moovBox.off + moovBox.size), moov, 'moov byte-identical');
-
-	// the mdat box was resized to the bytes actually present
-	// (boxes tile exactly: ftyp + mdat + moov = out.length)
-	assert.strictEqual(boxes[1].size, out.length - ftyp.length - moov.length, 'mdat size == header + actual data');
-
-	// stco offset still points at the same data byte as in the original file
-	// stco box: [size:4][type:4][version/flags:4][entry_count:4][offsets:4n]
-	const stcoOff = moovBox.off + 8 + (8 + 100); // mvhd (108 B) then stco inside moov
-	assert.strictEqual(out.readUInt32BE(stcoOff + 12), 1, 'one stco entry');
-	const entryOffset = out.readUInt32BE(stcoOff + 16);
-	assert.strictEqual(entryOffset, firstChunkOffset, 'stco offset preserved');
-	assert.strictEqual(out[entryOffset], 0x07, 'stco points at real mdat data');
-	console.log('test 1 OK: head+tail splice produces a well-formed MP4 with valid stco offsets');
+	assert(stcoOff >= 0, 'the moov carries an stco');
+	const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+	const entryCount = dv.getUint32(stcoOff + 12, false);
+	assert(entryCount >= 1, 'at least one stco entry');
+	const entryOffset = dv.getUint32(stcoOff + 16, false);
+	const mdatDataOff = boxes[2].off + 8;
+	assert(entryOffset >= mdatDataOff && entryOffset < boxes[2].off + boxes[2].size,
+		'stco points inside the mdat data region');
+	assert.strictEqual(out[entryOffset], MOOV_END[entryOffset], 'stco points at the real data byte');
+	console.log('T1) moov-at-end  ->  spliced, boxes tile, moov identical, stco valid  OK');
 }
 
-/* ---------- test 2: faststart file — plain head returned, no splice ---------- */
+/* ---------- T2: valid faststart file — plain head, no splice ---------- */
 {
-	const FASTSTART = Buffer.concat([ftyp, moov, mdat]); // moov at the front
-	const origFetch = sandbox.fetch;
-	sandbox.fetch = makeFakeFetch(FASTSTART);
-	const res = await fetchThumbnailPrefix('http://x/v.mp4', 1024, undefined);
-	sandbox.fetch = origFetch;
-	assert(res.ok);
-	assert.strictEqual(Buffer.from(res.data).length, 1024, 'plain head, no splice appended');
-	console.log('test 2 OK: without tailBytes the plain head is returned');
+	const restore = serve(WITHAUDIO);
+	const plain = await fetchThumbnailPrefix('http://x/v.mp4', 1024 * 1024, undefined);
+	assert(plain.ok);
+	assert.strictEqual(Buffer.from(plain.data).length, 1024 * 1024, 'plain head, nothing appended');
+	// A tail request too: the tail is mdat data, no moov in it -> still the
+	// plain head (no garbage spliced on).
+	const withTail = await fetchThumbnailPrefix('http://x/v.mp4', 1024 * 1024, 512);
+	assert(withTail.ok);
+	assert.strictEqual(Buffer.from(withTail.data).length, 1024 * 1024, 'tail request finds no moov: plain head');
+	sandbox.fetch = restore;
+	console.log('T2) faststart  ->  plain head returned, no splice  OK');
 }
 
-/* ---------- test 3: non-MP4 bytes (e.g. an HTML error page) — never spliced ---------- */
+/* ---------- T3: truncated file — graceful, head carries a complete moov ---------- */
 {
-	const origFetch = sandbox.fetch;
-	sandbox.fetch = makeFakeFetch(Buffer.from('<html><body>403 forbidden</body></html>'));
+	const restore = serve(PARTIAL);
+	const res = await fetchThumbnailPrefix('http://x/v.mp4', 1024 * 1024, 512);
+	assert(res.ok, 'the truncated file does not break the pipeline');
+	const out = Buffer.from(res.data);
+	assert(out.subarray(0, 1024 * 1024).equals(PARTIAL.subarray(0, 1024 * 1024)),
+		'the head bytes come back intact');
+	const { boxes } = walkBoxes(out);
+	assert.strictEqual(boxes[0].type, 'ftyp', 'ftyp first');
+	assert.strictEqual(boxes[1].type, 'moov', 'a complete moov is in the head');
+	sandbox.fetch = restore;
+	console.log('T3) partly corrupted  ->  graceful, head keeps a complete moov  OK');
+}
+
+/* ---------- T4: broken file — graceful, no crash, bytes intact ---------- */
+{
+	const restore = serve(BROKEN);
+	const res = await fetchThumbnailPrefix('http://x/v.mp4', 1024 * 1024, 512);
+	assert(res.ok, 'the broken file does not break the pipeline (no throw)');
+	const out = Buffer.from(res.data);
+	// 73 kB < the 1 MiB head -> the whole file is the "head".
+	assert.strictEqual(out.length, BROKEN.length, 'serves the whole file');
+	assert(out.subarray(0, 1024).equals(BROKEN.subarray(0, 1024)), 'the head bytes come back intact');
+	sandbox.fetch = restore;
+	console.log('T4) total corrupted  ->  graceful, head bytes intact  OK');
+}
+
+/* ---------- T5: non-MP4 bytes (e.g. an HTML error page) — never spliced ---------- */
+{
+	const restore = serve(Buffer.from('<html><body>403 forbidden</body></html>'));
 	const res = await fetchThumbnailPrefix('http://x/v.mp4', 1024, 512);
-	sandbox.fetch = origFetch;
+	sandbox.fetch = restore;
 	assert(res.ok);
-	assert.strictEqual(Buffer.from(res.data).toString(), '<html><body>403 forbidden</body></html>', 'bytes passed through untouched');
-	console.log('test 3 OK: non-MP4 responses are passed through untouched');
+	assert.strictEqual(Buffer.from(res.data).toString(), '<html><body>403 forbidden</body></html>',
+		'bytes passed through untouched');
+	console.log('T5) non-MP4  ->  passed through untouched  OK');
 }
 
-console.log('all splice tests passed');
+console.log('\nall splice tests passed (real videos from tools/assets)');

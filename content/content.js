@@ -163,18 +163,22 @@
 			entry.mime = mime;
 			entry.mimeTypes = mimeTypes;
 			entry.size = size;
-			/* Does it carry an audio track? The popup disables the audio
-			   options up front when the answer is "no". blob:/MSE: an
-			   audio/* SourceBuffer type means yes; types seen but none
-			   audio means no; no types recorded yet means unknown (null).
-			   Direct file: audioTracks — but only once the metadata has
-			   loaded (readyState >= 1); before that it reads 0 even for a
-			   file that has audio, so that is "unknown", not "no". */
+			/* Does it carry an audio track? The popup offers no audio
+			   options when the answer is "no". blob:/MSE: an audio/*
+			   SourceBuffer type means yes; types seen but none audio
+			   means no; no types recorded yet means unknown (null).
+			   Direct file: the audioTracks API — but only once the
+			   metadata has loaded (readyState >= 1); before that it reads
+			   0 even for a file that has audio, so that is "unknown", not
+			   "no". A browser WITHOUT the API (Chrome) cannot answer at
+			   all: that is "unknown" too — never a false "no audio". */
 			entry.hasAudio = kind === 'blob'
 				? (mimeTypes.some((m) => String(m || '').toLowerCase().startsWith('audio/'))
 					? true
 					: (mimeTypes.length ? false : null))
-				: (video.readyState >= 1 ? !!(video.audioTracks && video.audioTracks.length) : null);
+				: (video.readyState >= 1
+					? (video.audioTracks ? video.audioTracks.length > 0 : null)
+					: null);
 			entry.duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : null;
 			entry.title = cands.length ? cands[0].text : `Video ${index}`;
 			entry.titleFromPage = cands.length > 0;

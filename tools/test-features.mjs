@@ -1,14 +1,22 @@
 /* Feature tests for the four new popup/background/content features:
     1. "Also save audio" — one click saves the video AND a separate audio
-       file (video primary; audio failure surfaced, video still saved);
+       file (video primary; audio failure surfaced, video still saved),
+       run on the REAL test videos: one WITH an audio track (the separate
+       file carries the real track), and a SILENT one (the decode fails,
+       the video still saves byte-for-byte);
     2. "Save thumbnail" / "Save subtitles" — per-row saves through the
        background's saveFile handler (subtitles from the page's textTracks);
     3. "Source picker" — a row dropdown when a <video> has multiple sources;
        the chosen URL rides the download as srcOverride;
     4. "Select rows for Download all" — per-row checkboxes make the batch
        not all-or-nothing.
+    Prereqs: ffmpeg on PATH (extracts the real audio track).
     Run: node tools/test-features.mjs */
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
 import vm from 'node:vm';
 import assert from 'node:assert';
 
@@ -22,20 +30,56 @@ const FOLDER = 'Videos/Movies';
 
 const BG = readFileSync(new URL('../background.js', import.meta.url), 'utf8');
 
-/** A decoded-AudioBuffer stand-in: 2 ch x 8 frames @ 8 kHz. */
-function makeFakeAudio() {
-	return {
-		numberOfChannels: 2,
-		length: 8,
-		sampleRate: 8000,
-		getChannelData: () => new Float32Array([0, 0.5, -0.5, 1, -1, 0.25, -0.25, 0]),
-	};
+/* ================= the real test videos (tools/assets) ================= */
+const WITHAUDIO = readFileSync(new URL('./assets/test-withaudio.mp4', import.meta.url));   // video + audio track
+const SILENT = readFileSync(new URL('./assets/test-silent.mp4', import.meta.url));         // video, NO audio track
+
+/** Does this MP4's moov box declare an audio track (an 'mp4a' sample
+    entry)? The same structural fact Web Audio's decodeAudioData() uses
+    to accept or reject a file. */
+function moovHasAudioTrack(bytes) {
+	const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	let off = 0;
+	while (off + 8 <= buf.length) {
+		const size = buf.readUInt32BE(off);
+		if (size < 8) return false;
+		const type = buf.toString('ascii', off + 4, off + 8);
+		if (type === 'moov') return buf.subarray(off + 8, Math.min(off + size, buf.length)).includes('mp4a');
+		off += size;
+	}
+	return false;
 }
+assert(moovHasAudioTrack(WITHAUDIO), 'test-withaudio.mp4 declares an audio track');
+assert(!moovHasAudioTrack(SILENT), 'test-silent.mp4 has NO audio track');
+
+/* The REAL audio track of test-withaudio.mp4 (~2 s @ 44.1 kHz stereo,
+   extracted by ffmpeg) — what the sandbox's decodeAudioData() hands
+   back, the way Web Audio hands back a decoded AudioBuffer. */
+const PCM = (() => {
+	const dir = mkdtempSync(join(tmpdir(), 'vid-dl-features-'));
+	const f = join(dir, 'pcm.raw');
+	execFileSync('ffmpeg', ['-v', 'error', '-y',
+		'-i', fileURLToPath(new URL('./assets/test-withaudio.mp4', import.meta.url)),
+		'-vn', '-t', '2', '-ar', '44100', '-ac', '2', '-f', 's16le', f], { stdio: 'inherit' });
+	return readFileSync(f);
+})();
+const AUDIO_FRAMES = PCM.length / 4; // interleaved stereo 16-bit
+const AUDIO_L = new Float32Array(AUDIO_FRAMES);
+const AUDIO_R = new Float32Array(AUDIO_FRAMES);
+for (let i = 0; i < AUDIO_FRAMES; i++) {
+	AUDIO_L[i] = PCM.readInt16LE(i * 4) / 0x8000;
+	AUDIO_R[i] = PCM.readInt16LE(i * 4 + 2) / 0x8000;
+}
+const realAudio = {
+	numberOfChannels: 2,
+	length: AUDIO_FRAMES,
+	sampleRate: 44100,
+	getChannelData: (i) => (i === 0 ? AUDIO_L : AUDIO_R),
+};
 
 function makeBgEnv({
-	folder = '', fakeAudio = null, pageFetch = null, extraSettings = null,
-	hostGranted = true, notifGranted = true, audioDecodeError = false,
-	lamejs = null,
+	folder = '', realAudio = null, pageFetch = null, extraSettings = null,
+	hostGranted = true, notifGranted = true, lamejs = null,
 } = {}) {
 	const sent = [];
 	const changeListeners = [];
@@ -44,6 +88,7 @@ function makeBgEnv({
 	const connectListeners = [];
 	const downloadCalls = [];
 	let savedBlob = null;
+	const savedBlobs = [];
 
 	const chrome = {
 		alarms: { create: () => { }, clear: () => { }, onAlarm: { addListener: () => { } } },
@@ -106,17 +151,24 @@ function makeBgEnv({
 		URL: Object.assign(
 			function URL(input, base) { return new globalThis.URL(input, base); },
 			{
-				createObjectURL: (b) => { savedBlob = b; return 'blob:fake'; },
+				createObjectURL: (b) => { savedBlob = b; savedBlobs.push(b); return 'blob:fake'; },
 				revokeObjectURL: () => { },
 			},
 		),
 		Blob, atob, btoa,
 	};
-	if (fakeAudio || audioDecodeError) {
+	if (realAudio) {
+		// decodeAudioData inspects the REAL bytes being decoded: a file
+		// WITH an audio track decodes (to the real track), a silent file
+		// rejects — the way Web Audio behaves.
 		sandbox.AudioContext = function AudioContext() {
-			this.decodeAudioData = audioDecodeError
-				? async () => { throw new Error('no decodable audio track'); }
-				: async () => fakeAudio;
+			this.decodeAudioData = async (arrayBuffer) => {
+				const bytes = new Uint8Array(arrayBuffer);
+				if (!moovHasAudioTrack(bytes)) {
+					throw new Error('EncodingError: the file has no audio track');
+				}
+				return realAudio;
+			};
 			this.close = () => Promise.resolve();
 		};
 	}
@@ -129,6 +181,7 @@ function makeBgEnv({
 	return {
 		sent,
 		downloadCalls,
+		savedBlobs,
 		get savedBlob() { return savedBlob; },
 		callMessage(msg, onResponse, s = sender) {
 			for (const fn of msgListeners) fn(msg, s, onResponse);
@@ -149,16 +202,17 @@ function makeBgEnv({
 	};
 }
 
-/** Start a chunk job, ship the bytes, and settle the save. Each saveBlob()
-    waits for a 'complete' state, and an also-audio save calls it twice
-    (video, then audio) — so fire the state after each save registers its
-    listener, until the result is posted on the port. */
-async function runChunkJob(env, msg) {
-	env.callMessage({ type: 'downloadStart', jobId: msg.jobId, total: 8,
+/** Start a chunk job with the given REAL video bytes, ship them, and
+    settle the save. Each saveBlob() waits for a 'complete' state, and an
+    also-audio save calls it twice (video, then audio) — so fire the state
+    after each save registers its listener, until the result is posted on
+    the port. */
+async function runChunkJob(env, msg, videoBytes) {
+	env.callMessage({ type: 'downloadStart', jobId: msg.jobId, total: videoBytes.length,
 		mime: 'video/mp4', filename: 'clip.mp4', videoId: 'v1', ...msg }, () => { });
 	const port = env.openStreamPort(msg.jobId);
-	port._onMessage({ type: 'chunk', data: new Uint8Array(4) });
-	port._onMessage({ type: 'chunk', data: new Uint8Array(4) });
+	port._onMessage({ type: 'chunk', data: videoBytes.subarray(0, videoBytes.length / 2) });
+	port._onMessage({ type: 'chunk', data: videoBytes.subarray(videoBytes.length / 2) });
 	port._onMessage({ type: 'done' });
 	const posted = () => port.postMessages.some((m) => m && m.ok !== undefined && m.type !== 'chunk');
 	for (let i = 0; i < 5 && !posted(); i++) {
@@ -246,31 +300,40 @@ function makeSaveFetch() {
 	console.log('B3) saveFile url  ->  saved when granted, no-host-permission when not  OK');
 }
 
-// B4) chunk stream with alsoAudio: the video AND a separate .wav are saved
-//     (video primary, keeps its own extension)
+// B4) chunk stream with alsoAudio: the REAL video AND a separate .wav
+//     (the file's real audio track) are saved — video primary, keeps its
+//     own extension and its bytes
 {
-	const env = makeBgEnv({ fakeAudio: makeFakeAudio() });
-	const port = await runChunkJob(env, { jobId: 'j1', audioOnly: false, alsoAudio: true });
+	const env = makeBgEnv({ realAudio });
+	const port = await runChunkJob(env, { jobId: 'j1', audioOnly: false, alsoAudio: true }, WITHAUDIO);
 	assert(port.postMessages.some((m) => m && m.ok === true), 'result posted ok');
 	assert.strictEqual(env.downloadCalls.length, 2, 'two saves: video + audio');
 	assert.strictEqual(env.downloadCalls[0].filename, 'clip.mp4', 'video first, .mp4 kept');
 	assert.strictEqual(env.downloadCalls[1].filename, 'clip.wav', 'audio second, .wav');
+	assert.strictEqual(env.savedBlobs.length, 2, 'two blobs saved');
+	assert.strictEqual(Buffer.from(await env.savedBlobs[0].arrayBuffer()).equals(WITHAUDIO), true,
+		'the video is saved byte-for-byte');
 	assert.strictEqual(env.savedBlob.type, 'audio/wav', 'the last save is the audio');
-	console.log('B4) chunk + alsoAudio  ->  video + separate .wav saved  OK');
+	assert.strictEqual(env.savedBlob.size, 44 + AUDIO_FRAMES * 4, 'the real track, 16-bit PCM');
+	console.log('B4) chunk + alsoAudio  ->  real video + separate .wav of the real track  OK');
 }
 
-// B5) alsoAudio with an undecodable audio track: the video is still saved,
-//     and the result carries audioError (not a hard failure)
+// B5) alsoAudio on a SILENT video (the real test-silent.mp4, no audio
+//     track): the decode fails exactly as Web Audio would — but the
+//     video is still saved (byte-for-byte) and the result carries
+//     audioError (not a hard failure)
 {
-	const env = makeBgEnv({ audioDecodeError: true });
-	const port = await runChunkJob(env, { jobId: 'j2', alsoAudio: true });
+	const env = makeBgEnv({ realAudio });
+	const port = await runChunkJob(env, { jobId: 'j2', alsoAudio: true }, SILENT);
 	const result = port.postMessages.find((m) => m && m.type !== 'chunk' && m.ok !== undefined);
 	assert(result, 'a result was posted');
 	assert.strictEqual(result.ok, true, 'the video counts as saved');
 	assert(/audio/i.test(result.audioError || ''), 'audioError is surfaced');
 	assert.strictEqual(env.downloadCalls.length, 1, 'only the video was saved');
 	assert.strictEqual(env.downloadCalls[0].filename, 'clip.mp4');
-	console.log('B5) alsoAudio + bad audio  ->  video saved, audioError surfaced  OK');
+	assert.strictEqual(Buffer.from(await env.savedBlob.arrayBuffer()).equals(SILENT), true,
+		'the silent video itself is saved byte-for-byte');
+	console.log('B5) alsoAudio + SILENT video  ->  video saved, audioError surfaced  OK');
 }
 
 // B6) alsoAudio with the MP3 setting + a fake encoder: the separate audio
@@ -281,11 +344,11 @@ function makeSaveFetch() {
 		this.flush = () => new Int8Array(8);
 	}
 	const env = makeBgEnv({
-		fakeAudio: makeFakeAudio(),
+		realAudio,
 		extraSettings: { audioFormat: 'mp3', mp3Bitrate: 192 },
 		lamejs: { Mp3Encoder: FakeMp3Encoder },
 	});
-	const port = await runChunkJob(env, { jobId: 'j6', alsoAudio: true, title: 'T', host: 'h' });
+	const port = await runChunkJob(env, { jobId: 'j6', alsoAudio: true, title: 'T', host: 'h' }, WITHAUDIO);
 	const result = port.postMessages.find((m) => m && m.ok !== undefined && m.type !== 'chunk');
 	assert(result && result.ok === true, 'result ok');
 	assert.strictEqual(env.downloadCalls.length, 2, 'video + audio saved');

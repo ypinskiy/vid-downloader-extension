@@ -686,8 +686,12 @@ function makeRow(video) {
 	}
 
 
-	const meta = document.createElement('div');
-	meta.className = 'meta';
+	/* Line 1 of the row's right side: the video title and its info badges
+	   (the select checkbox and the thumbnail sit to the left, the
+	   checkboxes / buttons line and the Download button below — see the
+	   .row-main layout in popup.css). */
+	const head = document.createElement('div');
+	head.className = 'row-head';
 
 	const title = document.createElement('div');
 	title.className = 'title';
@@ -740,11 +744,13 @@ function makeRow(video) {
 		filenameBadgeEl.hidden = filenameIsTitle(name, video.title);
 	}
 
-	meta.append(title, badges);
+	head.append(title, badges);
 
 	const btn = document.createElement('button');
 	btn.className = 'download';
-	applyStatusToButton(btn, video.status);
+	// The initial state/label is applied after the row is assembled (see
+	// below): saveModeFor() reads the row's audio toggles through the DOM,
+	// and the pause button is looked up via the row.
 	btn.addEventListener('click', () => {
 		// While a download is in flight this button IS the cancel button —
 		// the row is the user's only handle on the in-flight transfer.
@@ -755,63 +761,59 @@ function makeRow(video) {
 		downloadRow(btn, li, video);
 	});
 
-	// Per-video override of the global audio-only setting: defaults to it,
-	// and resets to it every time the list is re-rendered (refresh button
-	// or a new popup open) — it is deliberately kept in the popup's DOM
-	// only, so it never outlives the current view.
-	const audioToggle = document.createElement('label');
-	audioToggle.className = 'audio-toggle';
-	const audioCb = document.createElement('input');
-	audioCb.type = 'checkbox';
-	audioCb.checked = audioOnly;
-	audioCb.title = L('popAudioTip', 'Save this video as audio only (.wav/.mp3)');
-	const audioSpan = document.createElement('span');
-	audioSpan.textContent = L('popAudioToggle', 'audio');
-	audioToggle.append(audioCb, audioSpan);
+	/* Per-video audio options — offered only when the video is NOT known
+	   to have no audio track: a silent video cannot yield an audio file,
+	   so its row carries no audio options at all (the "no audio" badge
+	   says why) instead of a guaranteed-failing decode step. "audio"
+	   overrides the global audio-only setting (it defaults to it and
+	   resets with it on every re-render — refresh button or a new popup
+	   open); "also audio" saves the video AND a separate audio file in
+	   one click (the background decodes the audio track at the end) and
+	   is off by default. Both are deliberately kept in the popup's DOM
+	   only, so they never outlive the current view, and they are mutually
+	   exclusive: a video has one primary output, so checking one unchecks
+	   the other. */
+	let audioToggle = null;
+	let audioCb = null;
+	let alsoToggle = null;
+	let alsoCb = null;
+	if (video.hasAudio !== false) {
+		audioToggle = document.createElement('label');
+		audioToggle.className = 'audio-toggle';
+		audioCb = document.createElement('input');
+		audioCb.type = 'checkbox';
+		audioCb.checked = audioOnly;
+		audioCb.title = L('popAudioTip', 'Save this video as audio only (.wav/.mp3)');
+		const audioSpan = document.createElement('span');
+		audioSpan.textContent = L('popAudioToggle', 'audio');
+		audioToggle.append(audioCb, audioSpan);
 
-	// "Also save audio": save the video AND a separate audio file in one
-	// click (the background decodes the audio track at the end). Off by
-	// default and, like the audio toggle, kept in the popup's DOM only —
-	// it resets on every re-render. Mutually exclusive with audio-only:
-	// a video has one primary output, so checking one unchecks the other.
-	const alsoToggle = document.createElement('label');
-	alsoToggle.className = 'also-toggle';
-	const alsoCb = document.createElement('input');
-	alsoCb.type = 'checkbox';
-	alsoCb.checked = false;
-	alsoCb.title = L('popAlsoTip', 'Also save a separate audio file (.wav/.mp3) alongside the video');
-	const alsoSpan = document.createElement('span');
-	alsoSpan.textContent = L('popAlsoToggle', 'also audio');
-	alsoToggle.append(alsoCb, alsoSpan);
+		alsoToggle = document.createElement('label');
+		alsoToggle.className = 'also-toggle';
+		alsoCb = document.createElement('input');
+		alsoCb.type = 'checkbox';
+		alsoCb.checked = false;
+		alsoCb.title = L('popAlsoTip', 'Also save a separate audio file (.wav/.mp3) alongside the video');
+		const alsoSpan = document.createElement('span');
+		alsoSpan.textContent = L('popAlsoToggle', 'also audio');
+		alsoToggle.append(alsoCb, alsoSpan);
 
-	/* A video the page reports as having NO audio track cannot yield an
-	   audio file — the decode step would always fail. Disable both audio
-	   options up front instead of letting the download fail with
-	   "no decodable audio track". */
-	if (video.hasAudio === false) {
-		const noTrack = L('popAudioNoTrack', 'This video has no audio track');
-		audioCb.disabled = true;
-		audioCb.checked = false;
-		audioCb.title = noTrack;
-		alsoCb.disabled = true;
-		alsoCb.title = noTrack;
+		// Keep the button label in step; terminal states and the in-flight
+		// "Cancel" state keep their own labels.
+		const refreshIdleLabel = () => {
+			if (!btn.disabled && !btn.classList.contains('error') && !btn.classList.contains('cancel')) {
+				btn.textContent = idleButtonLabel(btn);
+			}
+		};
+		audioCb.addEventListener('change', () => {
+			if (audioCb.checked) alsoCb.checked = false; // mutually exclusive
+			refreshIdleLabel();
+		});
+		alsoCb.addEventListener('change', () => {
+			if (alsoCb.checked) audioCb.checked = false; // mutually exclusive
+			refreshIdleLabel();
+		});
 	}
-
-	// Keep the button label in step; terminal states and the in-flight
-	// "Cancel" state keep their own labels.
-	const refreshIdleLabel = () => {
-		if (!btn.disabled && !btn.classList.contains('error') && !btn.classList.contains('cancel')) {
-			btn.textContent = idleButtonLabel(btn);
-		}
-	};
-	audioCb.addEventListener('change', () => {
-		if (audioCb.checked) alsoCb.checked = false; // mutually exclusive
-		refreshIdleLabel();
-	});
-	alsoCb.addEventListener('change', () => {
-		if (alsoCb.checked) audioCb.checked = false; // mutually exclusive
-		refreshIdleLabel();
-	});
 
 	// Per-video "full capture" override (stream rows only): defaults to
 	// the global setting and resets with it on every re-render, like the
@@ -973,12 +975,31 @@ function makeRow(video) {
 	fill.className = 'fill';
 	progress.appendChild(fill);
 
-	const children = [selCb, thumb, meta, audioToggle, alsoToggle];
-	if (fullCapToggle) children.push(fullCapToggle); // stream rows only
-	if (sourcePick) children.push(sourcePick);
-	if (qualityPick) children.push(qualityPick); // manifest rows only
-	children.push(extra, renameBtn, btn, renameWrap, progressMeta, progress);
+	/* The right side of the row is three stacked lines (see popup.css):
+	   (1) title + badges, (2) the optional checkboxes and buttons,
+	   (3) the Download button. The select checkbox and the thumbnail stay
+	   on the left; the rename editor, the speed/ETA readout and the
+	   progress bar span the row's full width below (their flex-basis: 100%
+	   wrapping in .row is unchanged). */
+	const controls = document.createElement('div');
+	controls.className = 'row-controls';
+	if (audioToggle) controls.append(audioToggle, alsoToggle); // no-audio rows: none
+	if (fullCapToggle) controls.appendChild(fullCapToggle); // stream rows only
+	if (sourcePick) controls.appendChild(sourcePick);
+	if (qualityPick) controls.appendChild(qualityPick); // manifest rows only
+	controls.append(extra, renameBtn);
+
+	const action = document.createElement('div');
+	action.className = 'row-action';
+	action.appendChild(btn);
+
+	const main = document.createElement('div');
+	main.className = 'row-main';
+	main.append(head, controls, action);
+
+	const children = [selCb, thumb, main, renameWrap, progressMeta, progress];
 	li.append(...children);
+	applyStatusToButton(btn, video.status);
 	if (video.status && video.status.state === 'downloading') {
 		startProgressBar(li);
 		// A download paused BEFORE this popup opened must start its
@@ -1008,11 +1029,14 @@ function makeRow(video) {
     'both' (video + a separate audio file), or 'video' (the video alone).
     The row's per-video toggles win over the global audio-only setting; the
     "also audio" toggle is always off by default. The two toggles are
-    mutually exclusive, so at most one of audio/both is ever active. */
+    mutually exclusive, so at most one of audio/both is ever active. A row
+    WITHOUT audio options (a known no-audio video) always saves the video,
+    whatever the global audio-only setting says. */
 function saveModeFor(btn) {
 	const row = btn.closest && btn.closest('.row');
 	const audioCb = row && row.querySelector('.audio-toggle input');
-	const audioOn = audioCb ? audioCb.checked : audioOnly;
+	if (!audioCb) return 'video'; // no audio options on this row
+	const audioOn = audioCb.checked;
 	const alsoCb = row && row.querySelector('.also-toggle input');
 	const alsoOn = !!(alsoCb && alsoCb.checked);
 	if (audioOn) return 'audio';

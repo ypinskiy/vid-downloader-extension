@@ -67,7 +67,6 @@
 	"popPartialTip": { "message": "Capture PARTIELLE : la limite de flux de 1,5 Gio a été atteinte." },
 	"popAudioToggle": { "message": "audio" },
 	"popAudioTip": { "message": "Enregistrer cette vidéo en audio seul (.wav/.mp3)" },
-	"popAudioNoTrack": { "message": "Cette vidéo n'a pas de piste audio" },
 	"popAlsoToggle": { "message": "aussi audio" },
 	"popAlsoTip": { "message": "Enregistrer aussi un fichier audio séparé (.wav/.mp3) avec la vidéo" },
 	"popFullCap": { "message": "capture complète" },

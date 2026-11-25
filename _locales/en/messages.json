@@ -67,7 +67,6 @@
 	"popPartialTip": { "message": "PARTIAL capture: the 1.5 GiB stream cap was hit." },
 	"popAudioToggle": { "message": "audio" },
 	"popAudioTip": { "message": "Save this video as audio only (.wav/.mp3)" },
-	"popAudioNoTrack": { "message": "This video has no audio track" },
 	"popAlsoToggle": { "message": "also audio" },
 	"popAlsoTip": { "message": "Also save a separate audio file (.wav/.mp3) alongside the video" },
 	"popFullCap": { "message": "full capture" },

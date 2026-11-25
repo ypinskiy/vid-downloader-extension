@@ -17,7 +17,7 @@
      video (hidden ones are skipped, off = no push);
    - popup: the speed/ETA readout above the progress bar, the live row
      appended without re-render (dedup included), the richer badges
-     (codec, audio, DRM), and the audio toggles disabled for
+     (codec, audio, DRM), and no audio options offered for
      no-audio videos;
    - options: uiMode / liveMode load, save, and normalize.
    Run: node tools/test-ui-features.mjs */
@@ -495,13 +495,22 @@ function makeMetaEnv({ video = {} } = {}) {
 	console.log('D4) MSE types  ->  recorded per buffer, hasAudio from them  OK');
 }
 
-// D5) the page requested a key system -> every row carries the DRM flag
+// D5) direct file on a browser WITHOUT the audioTracks API (Chrome):
+//     the answer is "unknown", never a false "no audio"
+{
+	const env = makeMetaEnv({ video: { readyState: 1 } });
+	const resp = await env.list();
+	assert.strictEqual(resp.videos[0].hasAudio, null);
+	console.log('D5) hasAudio  ->  null (unknown) when the audioTracks API is missing  OK');
+}
+
+// D6) the page requested a key system -> every row carries the DRM flag
 {
 	const env = makeMetaEnv();
 	env.postHook({ __pv: '__pageVideoGrabber', type: 'drm-detected', keySystem: 'com.example.drm' });
 	const resp = await env.list();
 	assert.strictEqual(resp.videos[0].drm, true);
-	console.log('D5) DRM  ->  page-level flag set from the EME hook  OK');
+	console.log('D6) DRM  ->  page-level flag set from the EME hook  OK');
 }
 
 /* ================= content: live mode (push new videos) ================= */
@@ -888,7 +897,8 @@ function makePopupEnv({ settings = {}, video = null } = {}) {
 	console.log('F5) badges  ->  resolution / audio / H.264 + AAC / DRM  OK');
 }
 
-// F6) no-audio video: both audio options are disabled up front
+// F6) no-audio video: the audio options are not offered at all (a silent
+//     video cannot yield an audio file), the warning badge still explains
 {
 	const env = makePopupEnv({
 		video: {
@@ -911,14 +921,11 @@ function makePopupEnv({ settings = {}, video = null } = {}) {
 	});
 	await flush();
 	const row = env.row();
-	const audioCb = query(row, '.audio-toggle input');
-	const alsoCb = query(row, '.also-toggle input');
-	assert.strictEqual(audioCb.disabled, true, '"audio only" disabled');
-	assert.strictEqual(alsoCb.disabled, true, '"also audio" disabled');
-	assert.match(audioCb.title, /no audio track/);
+	assert.strictEqual(query(row, '.audio-toggle'), null, '"audio only" not offered');
+	assert.strictEqual(query(row, '.also-toggle'), null, '"also audio" not offered');
 	const badges = walk(row).filter((el) => clsOf(el).includes('badge')).map((el) => el.textContent);
 	assert.ok(badges.includes('no audio'), 'the warning badge is shown');
-	console.log('F6) no audio  ->  toggles disabled + warning badge  OK');
+	console.log('F6) no audio  ->  no audio options, warning badge only  OK');
 }
 
 /* ================= options: uiMode / liveMode ================= */

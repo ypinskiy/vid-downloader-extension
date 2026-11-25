@@ -67,7 +67,6 @@
 	"popPartialTip": { "message": "ЧАСТИННЕ захоплення: досягнуто ліміт потоку 1,5 GiB." },
 	"popAudioToggle": { "message": "аудіо" },
 	"popAudioTip": { "message": "Зберегти це відео лише як аудіо (.wav/.mp3)" },
-	"popAudioNoTrack": { "message": "У цього відео немає аудіодоріжки" },
 	"popAlsoToggle": { "message": "також аудіо" },
 	"popAlsoTip": { "message": "Також зберегти окремий аудіофайл (.wav/.mp3) поряд з відео" },
 	"popFullCap": { "message": "повне захоплення" },
