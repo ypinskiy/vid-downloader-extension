@@ -899,17 +899,6 @@ function makeRow(video) {
 		ccSave.addEventListener('click', () => saveSubtitles(li, video, ccSave));
 		extra.appendChild(ccSave);
 	}
-	// Pause / resume the in-flight download (the background is the
-	// authority and answers whether the pause applied — a path that
-	// cannot be paused says so in the button's title). Hidden except
-	// while this row is downloading: applyStatusToButton toggles it.
-	const pauseBtn = document.createElement('button');
-	pauseBtn.className = 'pause-toggle';
-	pauseBtn.textContent = '⏸';
-	pauseBtn.hidden = true;
-	pauseBtn.title = L('popPause', 'Pause');
-	pauseBtn.addEventListener('click', () => togglePause(pauseBtn, video));
-	extra.appendChild(pauseBtn);
 
 	// Per-row select checkbox so Download-all is not all-or-nothing. When
 	// any row is checked, Download-all takes only the checked rows; when
@@ -986,10 +975,11 @@ function makeRow(video) {
 
 	/* The right side of the row is three stacked lines (see popup.css):
 	   (1) title + badges, (2) the optional checkboxes and buttons,
-	   (3) the Download button. The select checkbox and the thumbnail stay
-	   on the left; the rename editor, the speed/ETA readout and the
-	   progress bar span the row's full width below (their flex-basis: 100%
-	   wrapping in .row is unchanged). */
+	   (3) the Download button (Pause/Resume beside it while in flight).
+	   The select checkbox and the thumbnail stay on the left; the rename
+	   editor, the speed/ETA readout and the progress bar span the row's
+	   full width below (their flex-basis: 100% wrapping in .row is
+	   unchanged). */
 	const controls = document.createElement('div');
 	controls.className = 'row-controls';
 	if (audioToggle) controls.append(audioToggle, alsoToggle); // no-audio rows: none
@@ -998,9 +988,22 @@ function makeRow(video) {
 	if (qualityPick) controls.appendChild(qualityPick); // manifest rows only
 	controls.append(extra, renameBtn);
 
+	// Pause / resume the in-flight download (the background is the
+	// authority and answers whether the pause applied — a path that
+	// cannot be paused says so in the button's title). Hidden except
+	// while this row is downloading: applyStatusToButton toggles it.
+	// It shares the Download/Cancel line and wears its style (see the
+	// .pause-toggle rules in popup.css).
+	const pauseBtn = document.createElement('button');
+	pauseBtn.className = 'pause-toggle';
+	pauseBtn.textContent = '⏸';
+	pauseBtn.hidden = true;
+	pauseBtn.title = L('popPause', 'Pause');
+	pauseBtn.addEventListener('click', () => togglePause(pauseBtn, video));
+
 	const action = document.createElement('div');
 	action.className = 'row-action';
-	action.appendChild(btn);
+	action.append(pauseBtn, btn);
 
 	const main = document.createElement('div');
 	main.className = 'row-main';

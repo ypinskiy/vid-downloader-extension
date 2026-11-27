@@ -201,8 +201,9 @@ button {
 
 /* The right side of the row: three stacked lines — (1) the video title
    and its info badges, (2) the optional checkboxes and buttons, (3) the
-   Download button. The select checkbox and the thumbnail stay on the
-   left; the rename editor and the progress bar span the full width. */
+   Download button (Pause/Resume beside it while in flight). The select
+   checkbox and the thumbnail stay on the left; the rename editor and the
+   progress bar span the full width. */
 .row-main {
 	flex: 1 1 auto;
 	min-width: 0;
@@ -223,6 +224,7 @@ button {
 }
 .row-action {
 	display: flex;
+	gap: 8px;
 }
 .title {
 	font-weight: 500;
@@ -341,8 +343,7 @@ button {
 	gap: 5px;
 }
 .thumb-save,
-.cc-save,
-.pause-toggle {
+.cc-save {
 	flex: 0 0 auto;
 	min-width: 26px;
 	height: 26px;
@@ -357,18 +358,36 @@ button {
 	cursor: pointer;
 }
 .thumb-save:hover,
-.cc-save:hover,
-.pause-toggle:hover:not(:disabled) {
+.cc-save:hover {
 	background: var(--hover-bg);
 }
 .thumb-save:disabled,
-.cc-save:disabled,
-.pause-toggle:disabled {
+.cc-save:disabled {
 	opacity: 0.6;
 	cursor: default;
 }
-/* The pause button while the transfer IS paused: it reads "resume", so
-   it takes the warn treatment (the transfer is held, not running). */
+/* Pause/resume shares the Download/Cancel line, so it wears the same
+   treatment as the .download button: the green ok colors while the
+   transfer runs, and the danger colors (like the in-flight Cancel
+   button) while it reads "resume" — the transfer is held, not running. */
+.pause-toggle {
+	flex: 0 0 auto;
+	padding: 6px 12px;
+	border-radius: 8px;
+	border: 1px solid var(--ok-border);
+	background: var(--ok-bg);
+	color: var(--ok);
+	font-size: 13px;
+	font-weight: 600;
+	cursor: pointer;
+}
+.pause-toggle:hover:not(:disabled) {
+	background: var(--ok-hover);
+}
+.pause-toggle:disabled {
+	opacity: 0.7;
+	cursor: default;
+}
 .pause-toggle.paused {
 	border-color: var(--danger-border);
 	background: var(--danger-bg);
