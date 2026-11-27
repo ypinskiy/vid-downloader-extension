@@ -1,0 +1,150 @@
+/* Local test media server.
+   - Serves the generated assets with full Range support.
+   - /flaky?file=NAME — fails (socket destroy) while the shared counter file
+     says so; once the counter is exhausted it serves the file. The counter
+     lives in a JSON file so the test process (a different process than this
+     server) can arm it and later assert how many attempts were consumed.
+   - /slow?file=NAME&chunk=N&delay=MS — serves the file in N-byte chunks
+     with a delay between them (pause/resume / cancel window).
+   - /denied — always 403. /gone — always 404.
+   - /status — JSON of the last observed counter file. */
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const MIME = {
+	'.mp4': 'video/mp4', '.m4s': 'video/iso.segment', '.ts': 'video/mp2t',
+	'.m3u8': 'application/vnd.apple.mpegurl', '.mpd': 'application/dash+xml',
+	'.vtt': 'text/vtt', '.wav': 'audio/wav', '.mp3': 'audio/mpeg',
+	'.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg',
+	'.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8',
+	'.js': 'text/javascript', '.css': 'text/css', '.txt': 'text/plain',
+};
+
+function typeFor(file) { return MIME[path.extname(file).toLowerCase()] || 'application/octet-stream'; }
+
+function serveFile(req, res, file) {
+	const data = fs.readFileSync(file);
+	const type = typeFor(file);
+	const range = req.headers.range;
+	if (range) {
+		const m = /bytes=(\d*)-(\d*)/.exec(range);
+		let start = m && m[1] ? Number(m[1]) : 0;
+		let end = m && m[2] ? Number(m[2]) : data.length - 1;
+		if (m && !m[1] && m[2]) { start = Math.max(0, data.length - Number(m[2])); end = data.length - 1; } // suffix
+		if (start >= data.length) {
+			res.writeHead(416, { 'Content-Range': `bytes */${data.length}` });
+			return res.end();
+		}
+		end = Math.min(end, data.length - 1);
+		res.writeHead(206, {
+			'Access-Control-Allow-Origin': '*',
+			'Content-Type': type,
+			'Content-Range': `bytes ${start}-${end}/${data.length}`,
+			'Content-Length': end - start + 1,
+			'Accept-Ranges': 'bytes',
+		});
+		return res.end(data.subarray(start, end + 1));
+	}
+	res.writeHead(200, {
+		'Access-Control-Allow-Origin': '*',
+		'Content-Type': type,
+		'Content-Length': data.length,
+		'Accept-Ranges': 'bytes',
+	});
+	res.end(data);
+}
+
+/** @param {{ assetsDir: string, stateFile: string, port?: number }} opts
+    @returns {Promise<{ server, port, url, close(): Promise<void> }>} */
+export function startServer({ assetsDir, stateFile, port = 0 }) {
+	const server = http.createServer((req, res) => {
+		const u = new URL(req.url, 'http://localhost');
+		const send = (code, body, headers = {}) => {
+			res.writeHead(code, { 'Access-Control-Allow-Origin': '*', ...headers });
+			res.end(body);
+		};
+		try {
+			if (u.pathname === '/status') {
+				const raw = fs.existsSync(stateFile) ? fs.readFileSync(stateFile, 'utf8') : '{}';
+				return send(200, raw, { 'Content-Type': 'application/json' });
+			}
+			if (u.pathname === '/denied') {
+				// Count every hit (the test asserts a 403 gets the strategy
+				// chain's share of attempts — never a retry) and log each
+				// request so the breakdown is visible in /status.
+				let st = { deniedHits: 0, deniedLog: [] };
+				try { if (fs.existsSync(stateFile)) st = { ...st, ...JSON.parse(fs.readFileSync(stateFile, 'utf8')) }; } catch { }
+				if (!Array.isArray(st.deniedLog)) st.deniedLog = [];
+				st.deniedHits = (st.deniedHits || 0) + 1;
+				st.deniedLog.push({ m: req.method, range: !!req.headers.range, ua: String(req.headers['user-agent'] || '').slice(-40) });
+				if (st.deniedLog.length > 30) st.deniedLog = st.deniedLog.slice(-30);
+				fs.writeFileSync(stateFile, JSON.stringify(st));
+				return send(403, 'Forbidden', { 'Content-Type': 'text/plain' });
+			}
+			if (u.pathname === '/gone') return send(404, 'Not Found', { 'Content-Type': 'text/plain' });
+
+			if (u.pathname === '/flaky') {
+				const target = path.join(assetsDir, 'media', path.basename(u.searchParams.get('file') || 'video-withaudio.mp4'));
+				// Only FULL GETs (a real download attempt) draw on the
+				// budget: HEAD and Range requests (the popup's size probe,
+				// thumbnail prefix, the player's own requests) are served
+				// normally, so the budget maps 1:1 onto download attempts.
+				// Shared counter: { remaining, consumed }.
+				const fullGet = (req.method === 'GET') && !req.headers.range;
+				let st = { remaining: 0, consumed: 0 };
+				try { if (fs.existsSync(stateFile)) st = JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch { }
+				if (fullGet && st.remaining > 0) {
+					st.remaining--; st.consumed++;
+					fs.writeFileSync(stateFile, JSON.stringify(st));
+					req.socket.destroy(); // a dropped connection — a transient failure
+					return;
+				}
+				return serveFile(req, res, target);
+			}
+
+			if (u.pathname === '/slow') {
+				const file = path.join(assetsDir, 'media', path.basename(u.searchParams.get('file') || 'video-large.mp4'));
+				const data = fs.readFileSync(file);
+				const chunk = Number(u.searchParams.get('chunk') || 256 * 1024);
+				const delay = Number(u.searchParams.get('delay') || 20);
+				res.writeHead(200, {
+					'Access-Control-Allow-Origin': '*',
+					'Content-Type': typeFor(file),
+					'Content-Length': data.length,
+				});
+				(async () => {
+					for (let i = 0; i < data.length; i += chunk) {
+						res.write(data.subarray(i, i + chunk));
+						await new Promise((r) => setTimeout(r, delay));
+					}
+					res.end();
+				})();
+				return;
+			}
+
+			if (u.pathname === '/' || u.pathname === '') {
+				return send(200, 'ok', { 'Content-Type': 'text/plain' });
+			}
+			const rel = decodeURIComponent(u.pathname.replace(/^\/+/, ''));
+			const file = path.resolve(assetsDir, rel);
+			if (!file.startsWith(path.resolve(assetsDir))) return send(403, 'Forbidden');
+			if (!fs.existsSync(file)) return send(404, 'Not Found');
+			return serveFile(req, res, file);
+		} catch (e) {
+			try { send(500, String((e && e.message) || e)); } catch { }
+		}
+	});
+
+	return new Promise((resolve, reject) => {
+		server.once('error', reject);
+		server.listen(port, '127.0.0.1', () => {
+			resolve({
+				server,
+				port: server.address().port,
+				url: `http://127.0.0.1:${server.address().port}`,
+				close: () => new Promise((r) => server.close(r)),
+			});
+		});
+	});
+}

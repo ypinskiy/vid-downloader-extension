@@ -10,12 +10,13 @@
 		"contextMenus",
 		"downloads",
 		"downloads.open",
+		"offscreen",
 		"sidePanel",
 		"storage",
 		"tabs",
 		"webNavigation"
 	],
-	"optional_host_permissions": [
+	"host_permissions": [
 		"http://*/*",
 		"https://*/*"
 	],

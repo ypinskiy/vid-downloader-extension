@@ -659,13 +659,20 @@ async function notifyDownload(filename, ok, error, videoId, downloadsId) {
 }
 
 /* ---------------- completion sound (optional, OFF by default) --------
-   A short two-tone "ding" through the Web Audio API — the service worker
-   has an AudioContext (there is no DOM <audio> to play a file with). It
-   is its OWN setting (completionSound), independent of notifyOnComplete:
-   a sound is not a system notification and works with them off. It is
-   debounced per video so an "also audio" save (two saveBlob calls, video
-   then audio) dings ONCE. Everything is try/caught: a failed ding must
-   never break the save it celebrates. */
+   A short two-tone "ding" through the Web Audio API. Web Audio is
+   document-scoped in Chromium — a real MV3 service worker has NO
+   AudioContext — so the ding is played by the offscreen document
+   (chrome.offscreen, AUDIO_PLAYBACK); the worker's own context is the
+   fallback for non-Chrome environments that have one. It is its OWN
+   setting (completionSound), independent of notifyOnComplete: a sound
+   is not a system notification and works with them off. It is debounced
+   per video so an "also audio" save (two saveBlob calls, video then
+   audio) dings ONCE. Everything is try/caught: a failed ding must never
+   break the save it celebrates. */
+const COMPLETION_SOUND_TONES = [
+	{ f: 880, at: 0, dur: 0.25 },       // A5
+	{ f: 1174.66, at: 0.18, dur: 0.3 }, // D6 — the "ding"
+];
 const recentCompletionSounds = new Map();
 const COMPLETION_SOUND_DEBOUNCE_MS = 4000;
 
@@ -687,8 +694,22 @@ async function playCompletionSound(videoId) {
 	try {
 		const s = await getSettings();
 		if (!s.completionSound) return; // off by default
-		if (typeof AudioContext !== 'function') return; // no audio in this env
 		if (!claimCompletionSound(videoId)) return; // already dinged
+		// 1) Offscreen document — a real Chrome MV3 worker has NO
+		//    AudioContext (it is document-scoped), so the ding is played
+		//    by the extension page (extension pages are exempt from the
+		//    autoplay policy, so it rings even though the page is hidden).
+		if (offscreenSupported()) {
+			const r = await offscreenMessage(
+				{ type: 'osPlayTone', tones: COMPLETION_SOUND_TONES, volume: 0.2 }, 10000);
+			if (r && r.ok) {
+				console.log('[video-dl bg] completion ding scheduled (offscreen document)');
+				return;
+			}
+			console.warn('[video-dl bg] offscreen ding failed:', (r && r.error) || 'no response');
+		}
+		// 2) The worker's own context (non-Chrome environments only).
+		if (typeof AudioContext !== 'function') return; // no audio in this env
 		const ctx = new AudioContext();
 		const t0 = (typeof ctx.currentTime === 'number') ? ctx.currentTime : 0;
 		const tone = (freq, at, dur) => {
@@ -1461,8 +1482,8 @@ async function getPauseState(videoId) {
 
 const HOST_ORIGINS = ['http://*/*', 'https://*/*'];
 
-/** True if the optional host permission is already granted. (No prompt
-    here: the popup asks, since it holds the user gesture.) */
+/** True if the host permission is granted. (No prompt here: if it were
+    ever missing, the popup asks, since it holds the user gesture.) */
 async function hasHostPermission() {
 	try {
 		return await chrome.permissions.contains({ origins: HOST_ORIGINS });
@@ -1472,7 +1493,8 @@ async function hasHostPermission() {
 }
 
 /** True if we may fetch cross-origin URLs from the worker. The host
-    permission is optional: if the user has not granted it yet, ask once. */
+    permission is required (granted at install); the request below is a
+    defensive fallback in case it is ever missing. */
 async function ensureHostPermission() {
 	try {
 		if (await hasHostPermission()) return true;
@@ -1995,8 +2017,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 		// a thumbnail's data URL, or a remote poster URL — saved through
 		// the same chrome.downloads funnel as a video, so the download
 		// folder, conflict handling and "save as" all apply. A remote
-		// URL needs the optional host permission: the popup holds the
-		// user gesture, asks on 'no-host-permission', and retries.
+		// URL needs the host permission (granted at install): if it is
+		// ever missing, the popup holds the user gesture, asks on
+		// 'no-host-permission', and retries.
 		(async () => {
 			try {
 				const filename = String(msg.filename || 'file');
@@ -2498,6 +2521,131 @@ async function backgroundFetchOnce(url, filename, report, audioOnly, alsoAudio, 
 	return saveMediaBlob(blob, filename, audioOnly, videoId, tags, alsoAudio, ctx);
 }
 
+/* ---------------- offscreen document ----------------
+   A Chrome MV3 service worker has NO URL.createObjectURL and NO Web
+   Audio API — both are document-scoped in Chromium (the worker throws
+   on both; a page has both). The offscreen document (offscreen/) does
+   the two things the worker cannot: create object URLs for blob saves,
+   and decode audio tracks. Everything else (fetch, encode, save,
+   history) stays in the worker. When the offscreen API is absent
+   (non-Chrome test sandboxes) every call falls back to the worker's
+   own capabilities, so the code keeps running there. */
+
+let offscreenReadyPromise = null;
+
+function offscreenSupported() {
+	return typeof chrome !== 'undefined'
+		&& !!(chrome.offscreen && typeof chrome.offscreen.createDocument === 'function')
+		&& typeof chrome.runtime !== 'undefined'
+		&& typeof chrome.runtime.sendMessage === 'function';
+}
+
+/** Make sure the offscreen document is open (idempotent — it survives
+    worker restarts, and creating a second one throws, which we treat
+    as "already open"). Resolves true when available, null otherwise. */
+function ensureOffscreen() {
+	if (!offscreenSupported()) return Promise.resolve(null);
+	if (!offscreenReadyPromise) {
+		offscreenReadyPromise = (async () => {
+			try {
+				await chrome.offscreen.createDocument({
+					url: 'offscreen/offscreen.html',
+					reasons: [chrome.offscreen.Reason.WORKERS, chrome.offscreen.Reason.AUDIO_PLAYBACK],
+					justification: 'Create blob URLs for downloads and decode audio tracks',
+				});
+			} catch (e) {
+				// "Only a single offscreen document can be created" — the
+				// worker restarted and the document is still open. Fine.
+			}
+			return true;
+		})();
+		offscreenReadyPromise.catch(() => { offscreenReadyPromise = null; });
+	}
+	return offscreenReadyPromise.then(() => true).catch(() => null);
+}
+
+/** Send a message to the offscreen document and wait for its response.
+    Returns the response, or null when the document is unavailable (the
+    caller falls back to the worker's own APIs). The document's listener
+    may still be registering when createDocument resolves, so the ping
+    retries briefly before the real message goes. Real message failures
+    (timeout, clone error) are reported to the console and also yield
+    null — the caller decides whether a fallback makes sense. */
+async function offscreenMessage(msg, timeoutMs) {
+	if (!(await ensureOffscreen())) return null;
+
+	const send = (m, ms) => new Promise((resolve, reject) => {
+		const to = setTimeout(() => reject(new Error('The offscreen helper timed out.')), ms);
+		try {
+			chrome.runtime.sendMessage(m, (r) => {
+				clearTimeout(to);
+				const err = (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError);
+				if (err) reject(new Error(err.message));
+				else resolve(r);
+			});
+		} catch (e) {
+			clearTimeout(to);
+			reject(e);
+		}
+	});
+
+	// Wait for the receiving end to be up (listener registration).
+	let up = false;
+	const deadline = Date.now() + 8000;
+	while (!up && Date.now() < deadline) {
+		try {
+			await send({ type: 'offscreenPing' }, 2000);
+			up = true;
+		} catch {
+			await new Promise((r) => setTimeout(r, 250));
+		}
+	}
+	if (!up) return null;
+
+	try {
+		return await send(msg, timeoutMs || 30000);
+	} catch (e) {
+		console.warn('[video-dl bg] offscreen message failed:', (e && e.message) || e);
+		return null;
+	}
+}
+
+/** Ship a blob's bytes to the offscreen document and assemble the Blob
+    there. BINARY TYPES DO NOT SURVIVE extension messaging (a Blob and an
+    ArrayBuffer both arrive as plain objects — verified), so the bytes go
+    as base64 chunks; a base64 string always makes the trip. 1 MiB per
+    chunk (~1.33 MiB base64) stays far under the 64 MiB runtime-message
+    cap. Returns the blob id; on any failure the partial assembly is
+    aborted and the error is rethrown. */
+const OFFSCREEN_CHUNK_BYTES = 1024 * 1024;
+async function shipBlobToOffscreen(blob) {
+	const begin = await offscreenMessage(
+		{ type: 'osBeginBlob', mime: blob.type || '', size: blob.size }, 10000);
+	if (!begin || !begin.ok || !begin.blobId) {
+		throw new Error('The offscreen helper is not available.');
+	}
+	const blobId = begin.blobId;
+	try {
+		for (let off = 0; off < blob.size; off += OFFSCREEN_CHUNK_BYTES) {
+			const part = new Uint8Array(
+				await blob.slice(off, off + OFFSCREEN_CHUNK_BYTES).arrayBuffer());
+			const r = await offscreenMessage(
+				{ type: 'osBlobChunk', blobId, b64: bytesToBase64(part) }, 30000);
+			if (!r || !r.ok) {
+				throw new Error((r && r.error) || 'The blob transfer to the offscreen helper failed.');
+			}
+		}
+		const fin = await offscreenMessage({ type: 'osFinishBlob', blobId }, 60000);
+		if (!fin || !fin.ok) {
+			throw new Error((fin && fin.error) || 'The offscreen helper could not assemble the blob.');
+		}
+		return blobId;
+	} catch (e) {
+		offscreenMessage({ type: 'osAbort', blobId }, 5000).catch(() => { });
+		throw e;
+	}
+}
+
 /** Save a blob through chrome.downloads under the given filename and wait
     for the (local) download to finish. The configured subfolder (settings
     page) is prefixed here — chrome.downloads filenames are relative to
@@ -2508,8 +2656,36 @@ async function backgroundFetchOnce(url, filename, report, audioOnly, alsoAudio, 
     save is recorded in the download history once it has an id. */
 async function saveBlob(blob, filename, videoId, ctx) {
 	const c = ctx || {};
-	const objectUrl = URL.createObjectURL(blob);
-	console.log(`[video-dl bg] saving blob as "${filename}" (${blob.size} bytes)`);
+	// Object URLs are document-scoped: a real MV3 worker does not have
+	// URL.createObjectURL. The bytes are shipped to the offscreen
+	// document (base64 chunks — binary types do not survive extension
+	// messaging) and the object URL is created there. The worker-own
+	// call is the fallback for non-Chrome environments that have it.
+	let objectUrl = null;
+	let offscreenBlobId = null;
+	if (offscreenSupported()) {
+		try {
+			offscreenBlobId = await shipBlobToOffscreen(blob);
+			const r = await offscreenMessage({ type: 'osObjectUrl', blobId: offscreenBlobId }, 30000);
+			if (r && r.ok && r.url) objectUrl = r.url;
+			else throw new Error((r && r.error) || 'The offscreen helper could not create the object URL.');
+		} catch (e) {
+			console.warn('[video-dl bg] offscreen object URL failed:', (e && e.message) || e);
+			if (offscreenBlobId != null) {
+				// Drop the assembled blob (no URL was created).
+				offscreenMessage({ type: 'osRevoke', blobId: offscreenBlobId }, 5000).catch(() => { });
+			}
+			objectUrl = null;
+			offscreenBlobId = null;
+		}
+	}
+	if (!objectUrl && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+		objectUrl = URL.createObjectURL(blob);
+	}
+	if (!objectUrl) {
+		throw new Error('Object URLs are not available in this browser (blob saves need the offscreen helper).');
+	}
+	console.log(`[video-dl bg] saving blob as "${filename}" (${blob.size} bytes, objectUrl ${offscreenBlobId != null ? 'via offscreen document' : 'in worker'})`);
 	try {
 		const s = await getSettings();
 		const id = await chrome.downloads.download({
@@ -2557,7 +2733,13 @@ async function saveBlob(blob, filename, videoId, ctx) {
 		return { ok: false, error: errMsg(e) };
 	} finally {
 		if (videoId != null) browserDlByVideo.delete(videoId);
-		URL.revokeObjectURL(objectUrl);
+		if (offscreenBlobId != null) {
+			// Revoke where it was created (fire-and-forget).
+			offscreenMessage({ type: 'osRevoke', blobId: offscreenBlobId }, 5000)
+				.catch(() => { });
+		} else if (objectUrl) {
+			try { URL.revokeObjectURL(objectUrl); } catch { }
+		}
 	}
 }
 
@@ -2579,11 +2761,73 @@ function ensureWavName(filename) {
 	return ensureAudioName(filename, 'wav');
 }
 
-/** Decode the audio track of a media blob into an AudioBuffer.
-    AudioContext is worker-scoped in Chromium; OfflineAudioContext is the
-    spec-guaranteed worker fallback. Both expose decodeAudioData, and it
-    works on a suspended context — no audio output is involved. */
+/** Pull the decoded channels back from the offscreen document (base64
+    parts — binary types do not cross the messaging boundary, and a long
+    track's float32 data does not fit in one 64 MiB message), and
+    duck-type them as the AudioBuffer the encoders consume
+    (numberOfChannels / sampleRate / length / getChannelData) — no Web
+    Audio object is needed in the worker. */
+async function decodedAudioFrom(blobId, meta) {
+	const channels = [];
+	const partCount = Math.max(1, Number(meta.partCount) || 1);
+	for (let c = 0; c < meta.channels; c++) {
+		const parts = [];
+		let total = 0;
+		for (let p = 0; p < partCount; p++) {
+			const r = await offscreenMessage(
+				{ type: 'osDecodePart', blobId, channel: c, part: p }, 60000);
+			if (!r || !r.ok) {
+				throw new Error((r && r.error) || 'The offscreen helper lost the decoded audio.');
+			}
+			const u8 = base64ToBytes(r.b64 || '');
+			parts.push(u8);
+			total += u8.length;
+		}
+		const merged = new Uint8Array(total);
+		let o = 0;
+		for (const u8 of parts) { merged.set(u8, o); o += u8.length; }
+		channels.push(new Float32Array(merged.buffer, 0, meta.length));
+	}
+	return {
+		numberOfChannels: channels.length,
+		sampleRate: meta.sampleRate,
+		length: meta.length,
+		duration: (meta.length / meta.sampleRate) || 0,
+		getChannelData: (i) => channels[i],
+	};
+}
+
+/** Decode the audio track of a media blob into an AudioBuffer-shaped
+    object. Web Audio is document-scoped in Chromium — a real MV3
+    service worker has NO AudioContext at all — so the offscreen
+    document does the decodeAudioData and hands back the decoded
+    channels. When the offscreen API is absent (non-Chrome test
+    sandboxes) the worker's own context is the fallback, if it has one. */
 async function decodeAudioTrack(blob) {
+	// 1) Offscreen document (the real-browser path): ship the bytes
+	//    (base64 chunks) and let the document do the decodeAudioData.
+	//    The document is authoritative — in real Chrome the worker has
+	//    no decoder, so a failed shipment or a failed decode is the
+	//    final error (no silent fall-through).
+	if (offscreenSupported()) {
+		const blobId = await shipBlobToOffscreen(blob);
+		try {
+			const meta = await offscreenMessage({ type: 'osDecode', blobId }, 180000);
+			if (meta && meta.ok) {
+				const audio = await decodedAudioFrom(blobId, meta);
+				console.log(`[video-dl bg] audio track decoded (offscreen): ${audio.duration.toFixed(1)} s, ${audio.numberOfChannels} channel(s), ${audio.sampleRate} Hz`);
+				return audio;
+			}
+			throw new Error('Could not extract audio from this video (no decodable audio track?): '
+				+ ((meta && meta.error) || 'the offscreen audio helper is not available'));
+		} finally {
+			// Free the document's copy (the assembled blob and, after a
+			// decode, its channels — a long video's can be gigabytes).
+			offscreenMessage({ type: 'osRevoke', blobId }, 5000).catch(() => { });
+		}
+	}
+
+	// 2) The worker's own context (non-Chrome environments only).
 	const arrayBuffer = await blob.arrayBuffer();
 	let ctx = null;
 	if (typeof AudioContext === 'function') {
@@ -2849,17 +3093,35 @@ function waitDownloadState(id, timeoutMs = 5 * 60 * 1000) {
 		const finish = (state) => {
 			if (settled) return;
 			settled = true;
-			chrome.downloads.onChanged.removeListener(listener);
+			try { chrome.downloads.onChanged.removeListener(listener); } catch { }
 			clearTimeout(timer);
 			resolve(state);
 		};
-		const timer = setTimeout(() => finish('timeout'), timeoutMs);
 		const listener = (delta) => {
 			if (delta.id === id && delta.state && delta.state.current) {
 				const s = delta.state.current;
 				if (s === 'complete' || s === 'canceled' || s === 'interrupted') finish(s);
 			}
 		};
+		const timer = setTimeout(() => finish('timeout'), timeoutMs);
+		// Register the listener FIRST, then check the live state: a
+		// download that settles before the listener is up (a fast 403 /
+		// 404, or an instant blob save) would otherwise never be seen and
+		// this would hang until the timeout. The post-registration check
+		// closes that window; from now on the listener catches every
+		// transition. The re-check is belt-and-braces for a state commit
+		// that lands between the listener and the search.
 		chrome.downloads.onChanged.addListener(listener);
+		const TERMINAL = ['complete', 'canceled', 'interrupted'];
+		const check = () => {
+			try {
+				chrome.downloads.search({ id }).then((list) => {
+					const item = (list || []).find((d) => d.id === id);
+					if (item && TERMINAL.indexOf(item.state) !== -1) finish(item.state);
+				}).catch(() => { });
+			} catch { /* search unavailable: the listener or timeout settles it */ }
+		};
+		check();
+		setTimeout(check, 150);
 	});
 }

@@ -278,7 +278,16 @@ try {
 		});
 	}
 } catch { /* no storage/onChanged (sandbox): the settings page still works */ }
-main();
+
+/* Resolve the interface language BEFORE the first paint (the options page
+   does the same): the stored language must apply when the popup opens,
+   not only when it is changed while a popup is already open. A dictionary
+   that cannot be read keeps the markup's English text either way. */
+if (I18N && typeof I18N.init === 'function') {
+	I18N.init(document).then(() => { main(); }).catch(() => { main(); });
+} else {
+	main();
+}
 
 /* The side panel outlives the page: it stays open when the user reloads
    the page or switches tabs, and a plain popup would be closed by then
@@ -1283,7 +1292,7 @@ function buildFilename(video) {
    without a thumbnail, the row shows the placeholder, and this fetch runs
    async — cross-origin videos without CORS would taint the page's canvas,
    so the background fetches a small byte prefix in the extension context
-   (bypasses CORS with the optional host permission) and we decode the
+   (bypasses CORS with the host permission) and we decode the
    first frame here — a blob from our own origin never taints the canvas.
    blob:/MSE videos instead get their frame pushed in by the content
    script (see the videoThumbnailReady listener). */
@@ -1567,7 +1576,7 @@ chrome.permissions.onAdded.addListener(() => {
 /* ---------------- late file sizes ----------------
    Directly linked videos only report their size in response headers, which
    the page context cannot read cross-origin. The background probes with a
-   HEAD / single-byte range (same optional host permission as the
+   HEAD / single-byte range (same host permission as the
    thumbnails); the size badge appears as soon as the answer arrives, and
    stays absent when the server does not say. */
 
@@ -1625,7 +1634,7 @@ function addSizeBadge(badges, size) {
 
 const HOST_ORIGINS = ['http://*/*', 'https://*/*'];
 
-/** The background-fetch path (name-guaranteed) needs the optional host
+/** The background-fetch path (name-guaranteed) needs the host
     permission. chrome.permissions.request only works from a user gesture,
     so ask here — inside the Download click handler — before the download
     starts. One-time: Chrome remembers the user's decision. Concurrent asks
@@ -1878,7 +1887,7 @@ async function downloadRow(btn, row, video) {
 
 	try {
 		// The background-fetch step (manifest downloads always, direct
-		// http(s) files sometimes) needs the optional host permission.
+		// http(s) files sometimes) needs the host permission.
 		// Ask now, while this is still a user gesture (blob:/MSE captures
 		// of a plain file never need it).
 		if (manifestUrl || (video.kind === 'url' && /^https?:/i.test(video.src || ''))) {

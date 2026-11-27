@@ -1,3 +1,14 @@
 opencode.jsonc
 /.opencode
 AGENTS.md
+.playwright-cli/
+/.agents
+/e2e/node_modules
+/e2e/.assets
+/e2e/.profile
+/e2e/.profile-*
+/e2e/.downloads
+/e2e/.downloads-*
+/e2e/.run
+/e2e/test-report
+/e2e/test-results

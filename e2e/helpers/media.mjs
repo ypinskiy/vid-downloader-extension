@@ -1,0 +1,240 @@
+/* Generate the test media once (idempotent — skips files that already
+   exist) using ffmpeg:
+
+   media/video-withaudio.mp4   small MP4 with a real AAC audio track
+   media/video-silent.mp4      small MP4, NO audio track
+   media/video-large.mp4       bigger MP4 (pause/resume window)
+   hls/master.m3u8             master playlist, 2 variants
+   hls/v720.m3u8 / v360.m3u8   media playlists with #EXTINF + .ts segments
+   hls/seg-NN.ts               MPEG-TS segments
+   dash/stream.mpd             DASH MPD: 2 video Representations, $Number$ + initialization
+   dash/init.mp4               fMP4 initialization segment
+   dash/seg-NN.m4s             fMP4 media segments
+
+   The byte content of the DASH segments only needs to be fetchable — the
+   product under test concatenates the fetched bytes; whether the result
+   plays in a player is out of scope. We still generate real fMP4
+   fragments where ffmpeg makes it easy. */
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { paths } from './paths.mjs';
+
+function run(cmd, args) {
+	execFileSync(cmd, args, { stdio: 'pipe' });
+}
+
+function makeMp4(file, { audio, duration, size = '640x360', rate = 15 }) {
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	const args = [
+		'-y',
+		'-f', 'lavfi', '-i', `testsrc2=duration=${duration}:size=${size}:rate=${rate}`,
+	];
+	if (audio) args.push('-f', 'lavfi', '-i', `sine=frequency=440:duration=${duration}`);
+	args.push(
+		'-c:v', 'libx264', '-profile:v', 'main', '-pix_fmt', 'yuv420p',
+		'-preset', 'ultrafast',
+		// One keyframe per second so the TS/fMP4 segmenters can split.
+		'-g', String(rate), '-keyint_min', String(rate), '-sc_threshold', '0',
+	);
+	if (audio) {
+		args.push('-c:a', 'aac', '-b:a', '96k', '-shortest');
+	} else {
+		args.push('-an');
+	}
+	args.push(file);
+	run('ffmpeg', args);
+}
+
+function makeHls(dir, baseMp4) {
+	fs.mkdirSync(dir, { recursive: true });
+	// One source of TS segments: slice the base mp4 into 1s TS chunks.
+	const tsDir = path.join(dir, '.ts');
+	fs.mkdirSync(tsDir, { recursive: true });
+	// Copy the (already keyframed every second) codecs into TS segments.
+	run('ffmpeg', [
+		'-y', '-i', baseMp4,
+		'-c', 'copy',
+		'-f', 'segment', '-segment_time', '1', '-segment_format', 'mpegts',
+		'-segment_list', path.join(tsDir, 'list.m3u8'),
+		path.join(tsDir, 'seg-%02d.ts'),
+	]);
+	const segs = fs.readdirSync(tsDir).filter((f) => /^seg-\d+\.ts$/.test(f)).sort();
+	if (!segs.length) throw new Error('no TS segments generated');
+	// Copy into hls/ with stable names + a master/media playlist pair.
+	const segNames = segs.map((f) => {
+		const name = f.replace('seg-', '');
+		fs.copyFileSync(path.join(tsDir, f), path.join(dir, name));
+		return name;
+	});
+	const dur = 1; // 1s chunks
+	const playlist = (segsList) => [
+		'#EXTM3U',
+		'#EXT-X-VERSION:3',
+		'#EXT-X-TARGETDURATION:' + dur,
+		...segsList.map((s) => `#EXTINF:${dur},\n${s}`),
+		'#EXT-X-ENDLIST',
+		'',
+	].join('\n');
+	fs.writeFileSync(path.join(dir, 'v720.m3u8'), playlist(segNames));
+	fs.writeFileSync(path.join(dir, 'v360.m3u8'), playlist(segNames));
+	// A master with TWO variants: the parser must distinguish them by
+	// BANDWIDTH/RESOLUTION and 'auto' picks the highest.
+	fs.writeFileSync(path.join(dir, 'master.m3u8'), [
+		'#EXTM3U',
+		'#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=640x360,CODECS=avc1.4d001f,mp4a.40.2',
+		'v720.m3u8',
+		'#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=320x180,CODECS=avc1.4d001f,mp4a.40.2',
+		'v360.m3u8',
+		'',
+	].join('\n'));
+	fs.rmSync(tsDir, { recursive: true, force: true });
+}
+
+function makeDash(dir, baseMp4) {
+	fs.mkdirSync(dir, { recursive: true });
+	// Fragmented MP4: init + media fragments from the base video.
+	const frag = path.join(dir, 'frag.mp4');
+	run('ffmpeg', [
+		'-y', '-i', baseMp4,
+		'-c', 'copy',
+		'-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+		frag,
+	]);
+	const buf = fs.readFileSync(frag);
+	// Walk the top-level boxes. Everything before the first moof is the
+	// initialization segment (ftyp + moov/mvex). After that, each
+	// moof+mdat pair is one media fragment.
+	const fragments = []; // [{ moof: Buffer, mdat: Buffer|null }]
+	let i = 0;
+	while (i + 8 <= buf.length) {
+		let size = buf.readUInt32BE(i);
+		const type = buf.toString('latin1', i + 4, i + 8);
+		if (size === 1) size = buf.length - i; // 64-bit size marker (rare here)
+		if (size < 8) break;
+		if (type === 'moof') {
+			fragments.push({ moof: buf.subarray(i, i + size), mdat: null });
+		} else if (type === 'mdat' && fragments.length && !fragments[fragments.length - 1].mdat) {
+			fragments[fragments.length - 1].mdat = buf.subarray(i, i + size);
+		}
+		i += size;
+	}
+	let initBuf;
+	if (fragments.length) {
+		initBuf = buf.subarray(0, fragments[0].moof.byteOffset);
+	} else {
+		initBuf = buf; // no mvex fragments — ship the whole file as the init
+	}
+	fs.writeFileSync(path.join(dir, 'init.mp4'), initBuf);
+	const frags = fragments.map((f) => concat([f.moof, f.mdat || Buffer.alloc(0)]))
+		.filter((b) => b.length > 0);
+	const mediaFrags = frags.length ? frags : [buf];
+	const half = Math.max(1, Math.ceil(mediaFrags.length / 2));
+	segWrite(dir, 1, concat(mediaFrags.slice(0, half)));
+	segWrite(dir, 2, concat(mediaFrags.slice(half)));
+
+	const segCount = 2;
+	const mpd = `<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT2S" minBufferTime="PT2S">
+  <Period>
+    <AdaptationSet mimeType="video/mp4" segmentAlignment="true">
+      <SegmentTemplate timescale="1" duration="1" startNumber="1" media="seg-$Number$.m4s" initialization="init.mp4"/>
+      <Representation id="v360" bandwidth="400000" codecs="avc1.4d001f" width="320" height="180"/>
+      <Representation id="v720" bandwidth="1200000" codecs="avc1.4d001f" width="640" height="360"/>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+	fs.writeFileSync(path.join(dir, 'stream.mpd'), mpd);
+}
+
+function segWrite(dir, n, buf) {
+	fs.writeFileSync(path.join(dir, `seg-${n}.m4s`), buf);
+}
+
+function concat(parts) {
+	const total = parts.reduce((a, p) => a + p.length, 0);
+	const out = Buffer.alloc(total);
+	let o = 0;
+	for (const p of parts) { out.set(p, o); o += p.length; }
+	return out;
+}
+
+function makePages(A) {
+	const pages = path.join(A, 'pages');
+	fs.mkdirSync(pages, { recursive: true });
+	const base = { head: '<meta charset="utf-8"><title>%TITLE%</title>' };
+	const write = (name, title, body) =>
+		fs.writeFileSync(path.join(pages, name),
+			`<!doctype html><html><head>${base.head.replace('%TITLE%', title)}</head><body>${body}</body></html>\n`);
+
+	write('direct.html', 'Direct video page', `
+		<h1>Direct MP4</h1>
+		<video id="v1" controls src="/media/video-withaudio.mp4" width="360"></video>`);
+
+	write('silent.html', 'Silent video page', `
+		<h1>Silent MP4 (no audio track)</h1>
+		<video id="v1" controls src="/media/video-silent.mp4" width="360"></video>`);
+
+	write('multi.html', 'Multiple videos', `
+		<h1>Two videos</h1>
+		<video id="v1" controls src="/media/video-withaudio.mp4" width="360"></video>
+		<video id="v2" controls src="/media/video-silent.mp4" width="360"></video>`);
+
+	write('hls.html', 'HLS page', `
+		<h1>HLS stream</h1>
+		<video id="v1" controls width="360">
+			<source src="/hls/master.m3u8" type="application/vnd.apple.mpegurl">
+		</video>`);
+
+	write('dash.html', 'DASH page', `
+		<h1>DASH stream</h1>
+		<video id="v1" controls width="360">
+			<source src="/dash/stream.mpd" type="application/dash+xml">
+		</video>`);
+
+	write('flaky.html', 'Flaky video page', `
+		<h1>Flaky server (drops full-GET requests while armed)</h1>
+		<video id="v1" controls src="/flaky?file=video-withaudio.mp4" width="360"></video>`);
+
+	write('slow.html', 'Slow video page', `
+		<h1>Slow server (chunked, delayed — pause/resume window)</h1>
+		<video id="v1" controls src="/slow?file=video-large.mp4&chunk=131072&delay=800" width="360"></video>`);
+
+	// preload="none": the player must not fetch /denied itself — the
+	// /denied hit counter exists to count the EXTENSION's strategy
+	// attempts (a 403 gets exactly one per strategy, never a retry), and
+	// the player's own load retries would pollute it.
+	write('denied.html', 'Denied video page', `
+		<h1>Server that refuses (403)</h1>
+		<video id="v1" controls preload="none" src="/denied" width="360"></video>`);
+}
+
+/** Generate every media asset; returns the assets dir. */
+export function generateMedia({ force = false } = {}) {
+	const A = paths.assetsDir;
+	const media = path.join(A, 'media');
+	const hls = path.join(A, 'hls');
+	const dash = path.join(A, 'dash');
+
+	const withAudio = path.join(media, 'video-withaudio.mp4');
+	const silent = path.join(media, 'video-silent.mp4');
+	const large = path.join(media, 'video-large.mp4');
+
+	if (force) fs.rmSync(A, { recursive: true, force: true });
+
+	const need = (f) => !(fs.existsSync(f) && fs.statSync(f).size > 0);
+	if (need(withAudio)) makeMp4(withAudio, { audio: true, duration: 3, size: '640x360' });
+	if (need(silent)) makeMp4(silent, { audio: false, duration: 2, size: '640x360' });
+	if (need(large)) makeMp4(large, { audio: true, duration: 15, size: '640x360', rate: 10 });
+
+	if (force || need(path.join(hls, 'master.m3u8')) || !fs.existsSync(path.join(hls, 'seg-01.ts'))) {
+		fs.rmSync(hls, { recursive: true, force: true });
+		makeHls(hls, withAudio);
+	}
+	if (force || need(path.join(dash, 'stream.mpd'))) {
+		fs.rmSync(dash, { recursive: true, force: true });
+		makeDash(dash, silent);
+	}
+	makePages(A);
+	return A;
+}

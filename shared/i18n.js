@@ -1,8 +1,7 @@
 /* i18n — the extension's interface language (en / fr / es / uk).
-   A classic script so it loads three ways:
+   A classic script so it loads two ways:
      - <script src="../shared/i18n.js"> in the popup / options pages;
-     - importScripts('shared/i18n.js') in the service worker;
-     - vm.runInContext() in the test sandboxes (degrades to English).
+     - importScripts('shared/i18n.js') in the service worker.
    It attaches PageVideoDlI18n to globalThis.
 
    The effective language is the user's choice (settings.language:
