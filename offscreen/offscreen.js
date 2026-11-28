@@ -112,6 +112,10 @@
 			if (!rec || !rec.blob) { sendResponse({ ok: false, error: 'Unknown blob' }); return; }
 			try {
 				rec.url = URL.createObjectURL(rec.blob);
+				// The object URL is the chrome.downloads target for this
+				// save — if a file ever lands under a blob-UUID name, this
+				// is the line that shows which save it was.
+				console.log(`[video-dl offscreen] object URL for blob ${msg.blobId}: type="${rec.blob.type}" size=${rec.blob.size} -> ${rec.url}`);
 				sendResponse({ ok: true, url: rec.url });
 			} catch (e) {
 				sendResponse({ ok: false, error: String((e && e.message) || e) });

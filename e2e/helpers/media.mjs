@@ -171,6 +171,13 @@ function makePages(A) {
 		<h1>Direct MP4</h1>
 		<video id="v1" controls src="/media/video-withaudio.mp4" width="360"></video>`);
 
+	// NO heading, label or link: the title-candidate list is empty, so the
+	// built-in naming rules fall past the tab title to the URL's own file
+	// name (the "server-side name" case — the rename control and the
+	// filename pattern are the user's way out of it).
+	write('plain.html', 'Plain video page', `
+		<video id="v1" controls src="/media/video-silent.mp4" width="360"></video>`);
+
 	write('silent.html', 'Silent video page', `
 		<h1>Silent MP4 (no audio track)</h1>
 		<video id="v1" controls src="/media/video-silent.mp4" width="360"></video>`);
@@ -207,6 +214,14 @@ function makePages(A) {
 	write('denied.html', 'Denied video page', `
 		<h1>Server that refuses (403)</h1>
 		<video id="v1" controls preload="none" src="/denied" width="360"></video>`);
+
+	// The server FORCES its own name: /cd serves the file's bytes under a
+	// Content-Disposition header ("server-forced-name.mp4"). The page's
+	// own title is the name the extension must pin and land on disk
+	// instead.
+	write('cd.html', 'Content-Disposition video page', `
+		<h1>Forced Name CD</h1>
+		<video id="v1" controls preload="none" src="/cd?file=video-silent.mp4" width="360"></video>`);
 }
 
 /** Generate every media asset; returns the assets dir. */

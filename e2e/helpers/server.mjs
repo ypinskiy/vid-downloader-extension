@@ -6,6 +6,8 @@
      server) can arm it and later assert how many attempts were consumed.
    - /slow?file=NAME&chunk=N&delay=MS — serves the file in N-byte chunks
      with a delay between them (pause/resume / cancel window).
+   - /cd?file=NAME — serves the file under a FORCED server name
+     (Content-Disposition: attachment; filename="server-forced-name.mp4").
    - /denied — always 403. /gone — always 404.
    - /status — JSON of the last observed counter file. */
 import http from 'node:http';
@@ -23,7 +25,9 @@ const MIME = {
 
 function typeFor(file) { return MIME[path.extname(file).toLowerCase()] || 'application/octet-stream'; }
 
-function serveFile(req, res, file) {
+/** Serve a file with full Range support; `extraHeaders` (e.g. a forced
+    Content-Disposition) are added to both the 200 and 206 responses. */
+function serveFile(req, res, file, extraHeaders = {}) {
 	const data = fs.readFileSync(file);
 	const type = typeFor(file);
 	const range = req.headers.range;
@@ -43,6 +47,7 @@ function serveFile(req, res, file) {
 			'Content-Range': `bytes ${start}-${end}/${data.length}`,
 			'Content-Length': end - start + 1,
 			'Accept-Ranges': 'bytes',
+			...extraHeaders,
 		});
 		return res.end(data.subarray(start, end + 1));
 	}
@@ -51,6 +56,7 @@ function serveFile(req, res, file) {
 		'Content-Type': type,
 		'Content-Length': data.length,
 		'Accept-Ranges': 'bytes',
+		...extraHeaders,
 	});
 	res.end(data);
 }
@@ -121,6 +127,19 @@ export function startServer({ assetsDir, stateFile, port = 0 }) {
 					res.end();
 				})();
 				return;
+			}
+
+			if (u.pathname === '/cd') {
+				// Serve a fixture file under a FORCED server name (the
+				// Content-Disposition header the extension's filename must
+				// beat). Range-capable like the static files: the popup's
+				// size probe, the thumbnail prefix fetch and the download
+				// itself all go through it.
+				const target = path.join(assetsDir, 'media', path.basename(u.searchParams.get('file') || 'video-silent.mp4'));
+				if (!fs.existsSync(target)) return send(404, 'Not Found', { 'Content-Type': 'text/plain' });
+				return serveFile(req, res, target, {
+					'Content-Disposition': 'attachment; filename="server-forced-name.mp4"',
+				});
 			}
 
 			if (u.pathname === '/' || u.pathname === '') {

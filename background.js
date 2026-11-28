@@ -793,6 +793,68 @@ chrome.webNavigation.onCommitted.addListener((details) => {
 	refreshTabState(details.tabId);
 });
 
+/* ---------------- filename pinning (onDeterminingFilename) ----------------
+   chrome.downloads.download({ filename }) is only a CREATOR SUGGESTION:
+   the browser still runs its own filename determination, where the
+   server's Content-Disposition can win — and on some Chromium builds the
+   API parameter is not honored at all. When the browser implements
+   downloads.onDeterminingFilename, we pin the wanted name through that
+   event instead: a listener's suggestion outranks the creator suggestion
+   (Chromium source: BeginFilenameDetermination seeds the winner from the
+   creator suggestion with install-time 0 — explicitly "lower priority
+   than any actual onDeterminingFilename listeners"), and it is applied
+   before the target path is reserved, i.e. before a single byte is
+   written. The pin is stored per-URL right before each
+   downloads.download call and consumed by the event. Downloads we did
+   not pin (another extension's API downloads also dispatch the event to
+   us) are answered immediately with the browser's own tentative name —
+   a listener that never answers stalls that download for the browser's
+   15-second determination timeout. Browsers without the event keep
+   today's behavior (the API filename + the enforceName rename below). */
+
+const filenamePins = new Map(); // url -> [{ name, conflictAction, expires }]
+const PIN_TTL_MS = 10 * 60 * 1000;
+
+function pinFilename(url, name, conflictAction) {
+	if (!url || !name) return;
+	const now = Date.now();
+	const arr = (filenamePins.get(url) || []).filter((e) => e.expires > now);
+	arr.push({ name, conflictAction: conflictAction || 'uniquify', expires: now + PIN_TTL_MS });
+	filenamePins.set(url, arr);
+}
+
+function takeFilenamePin(url) {
+	const arr = filenamePins.get(url);
+	if (!url || !arr) return null;
+	const now = Date.now();
+	for (let i = 0; i < arr.length; i++) {
+		if (arr[i].expires > now) { arr.splice(0, i); return arr.shift(); }
+	}
+	filenamePins.delete(url);
+	return null;
+}
+
+if (typeof chrome !== 'undefined' && typeof chrome.downloads?.onDeterminingFilename?.addListener === 'function') {
+	chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+		try {
+			const pin = takeFilenamePin(item && item.url);
+			if (pin) {
+				console.log(`[video-dl bg] onDeterminingFilename: pinning "${pin.name}" for "${item && item.url}"`);
+				suggest({ filename: pin.name, conflictAction: pin.conflictAction });
+				return;
+			}
+			// Not one of ours: keep the browser's tentative name (the
+			// item's own filename) and answer, so the download is never
+			// held for the determination timeout.
+			const base = String((item && item.filename) || '').split(/[\\/]/).pop() || '';
+			if (base) suggest({ filename: base });
+		} catch (e) {
+			console.warn('[video-dl bg] onDeterminingFilename suggest failed:', e);
+		}
+	});
+	console.log('[video-dl bg] onDeterminingFilename listener registered (filename pinning active)');
+}
+
 /* ---------------- direct downloads ----------------
    The browser downloads the URL itself (instant, bytes stream straight to
    disk). Shared by the content-script path (downloadDirect message) and
@@ -854,6 +916,11 @@ async function runDirectDownload(url, filename, ctx) {
 	const attempt = async () => {
 		const hasOnProgress = typeof chrome.downloads?.onProgress?.addListener === 'function';
 		try {
+			// Pin the name through onDeterminingFilename (when the browser
+			// has the event): a listener suggestion outranks the API's
+			// filename parameter, so a server Content-Disposition cannot
+			// steal the name before the file is written.
+			pinFilename(url, fname, s.conflictAction || 'uniquify');
 			const id = await chrome.downloads.download({
 				url,
 				filename: fname,
@@ -1586,6 +1653,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 	}
 
 	if (msg.type === 'downloadDirect') {
+		// The request as the content script sent it (runDirectDownload
+		// logs the folder-resolved name right before it starts).
+		console.log(`[video-dl bg] direct download requested: url="${msg.url}" filename="${msg.filename}" videoId=${msg.videoId != null ? msg.videoId : 'null'}`);
 		// The folder setting is applied in runDirectDownload (and in
 		// saveBlob() for the other paths): the filename is relative to the
 		// browser's download directory and subfolders are created on the
@@ -1816,6 +1886,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 	}
 
 	if (msg.type === 'downloadStream') {
+		// The request as the popup sent it (the segment fetch and the save
+		// log the manifest, the segment count and the final name).
+		console.log(`[video-dl bg] stream download requested: url="${msg.url}" variant=${JSON.stringify(msg.variant)} filename="${msg.filename}" audioOnly=${!!msg.audioOnly} alsoAudio=${!!msg.alsoAudio}`);
 		// A manifest video (.m3u8 / .mpd): the worker fetches the chosen
 		// variant's segments (or the highest bandwidth for 'auto') and
 		// saves them through the normal blob funnel — folder, conflict,
@@ -1901,6 +1974,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 	}
 
 	if (msg.type === 'downloadStart') {
+		// The job's full parameters as the content script sent them (it
+		// logs the same set on the send side); the filename here is the
+		// one the finished capture saves as.
+		console.log(`[video-dl bg] download job ${msg.jobId}: total=${msg.total} byte(s), mime="${msg.mime || 'application/octet-stream'}", filename="${msg.filename || 'video'}", videoId=${msg.videoId != null ? msg.videoId : 'null'}, audioOnly=${!!msg.audioOnly}, alsoAudio=${!!msg.alsoAudio}, title=${JSON.stringify(msg.title || null)}, host=${JSON.stringify(msg.host || null)}, frameId=${senderFrameId(sender)}`);
 		jobs.set(msg.jobId, {
 			parts: [],
 			// Paused (user hit the popup's pause button): incoming chunks
@@ -1948,6 +2025,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 	}
 
 	if (msg.type === 'downloadViaBackground') {
+		// The request as the content script sent it (backgroundFetchDownload
+		// logs the fetch start; saveBlob the name that lands on disk).
+		console.log(`[video-dl bg] background fetch requested: url="${msg.url}" filename="${msg.filename}" audioOnly=${!!msg.audioOnly} alsoAudio=${!!msg.alsoAudio} videoId=${msg.videoId != null ? msg.videoId : 'null'}`);
 		// Name-guaranteed fetch: the worker fetches the URL in the extension
 		// context (bypasses CORS, keeps the profile's cookies) and saves it
 		// through an object URL, so our filename always wins and
@@ -2688,9 +2768,14 @@ async function saveBlob(blob, filename, videoId, ctx) {
 	console.log(`[video-dl bg] saving blob as "${filename}" (${blob.size} bytes, objectUrl ${offscreenBlobId != null ? 'via offscreen document' : 'in worker'})`);
 	try {
 		const s = await getSettings();
+		const fname = await withDownloadFolder(String(filename || ''));
+		// Pin the name like the direct path does — the object URL has no
+		// server name to fight, but the pin keeps this path identical to
+		// the direct one on every browser.
+		pinFilename(objectUrl, fname, s.conflictAction || 'uniquify');
 		const id = await chrome.downloads.download({
 			url: objectUrl,
-			filename: await withDownloadFolder(String(filename || '')),
+			filename: fname,
 			conflictAction: s.conflictAction || 'uniquify',
 			saveAs: !!s.saveAs,
 		});

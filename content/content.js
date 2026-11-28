@@ -959,6 +959,9 @@
 
 	function streamDownload(chunks, total, mime, filename, videoId, audioOnly, entry, alsoAudio) {
 		const jobId = newJobId();
+		// The chunk-stream job's full parameters — the background logs the
+		// same set on receipt, so the two lines pair up per job id.
+		console.log(`[video-dl content] download job ${jobId}: total=${total} byte(s), mime="${mime}", filename="${filename}", videoId=${videoId}, audioOnly=${!!audioOnly}, alsoAudio=${!!alsoAudio}, title=${JSON.stringify(entry ? entry.title || null : null)}, host=${JSON.stringify(pageHost)}`);
 		return chrome.runtime
 			// videoId lets the background attribute the transfer's progress
 			// to the right row in the popup. audioOnly ("save as audio
@@ -1180,6 +1183,10 @@
 	    (or finished / failed) while the popup was closed is shown correctly
 	    on the next open. */
 	async function downloadVideo(id, opts) {
+		// The request exactly as it arrived (a popup row or the right-click
+		// menu) — the filename here is the name that must land on disk, so
+		// it is the first thing to check when a saved file is misnamed.
+		console.log(`[video-dl content] download requested: id=${id} filename="${(opts && opts.filename) || 'video'}" audioOnly=${!!(opts && opts.audioOnly)} alsoAudio=${!!(opts && opts.alsoAudio)} fullCapture=${!!(opts && opts.fullCapture)}${opts && opts.srcOverride ? ` srcOverride=${opts.srcOverride}` : ''}`);
 		const entry = videoState.get(id);
 		if (!entry) throw new Error('That video element is no longer on the page.');
 		if (entry.status.state === 'downloading') {

@@ -1882,8 +1882,14 @@ async function downloadRow(btn, row, video) {
 	const manifestUrl = manifestUrlFor(video);
 	const qualityPickEl = row && row.querySelector && row.querySelector('.quality-pick');
 	const quality = qualityPickEl && qualityPickEl.value ? qualityPickEl.value : 'auto';
+	// Which naming rule produced the name (the row's rename control beats
+	// the options-page pattern, which beats the built-in rules) — the
+	// first place to look when a file lands under an unexpected name.
+	const nameSource = (row && filenameOverride.has(row))
+		? 'rename'
+		: (filenamePattern.trim() ? 'pattern' : 'built-in');
 	log(`download requested: frameId=${video.frameId} id=${video.id} kind=${video.kind} mode=${mode} fullCapture=${fullCap}` +
-		`${manifestUrl ? ` manifest=${manifestUrl} quality=${quality}` : srcOverride ? ` srcOverride=${srcOverride}` : ''} filename="${filename}"`);
+		`${manifestUrl ? ` manifest=${manifestUrl} quality=${quality}` : srcOverride ? ` srcOverride=${srcOverride}` : ''} filename="${filename}" nameSource=${nameSource}`);
 	progressByKey.delete(progressKey(video.frameId, video.id)); // fresh start (also on retry)
 	applyStatusToButton(btn, { state: 'downloading', filename });
 	startProgressBar(row);
