@@ -1678,6 +1678,29 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 		return true; // async response
 	}
 
+	if (msg.type === 'saveCapture') {
+		// A SEALED MediaSource capture from the content script: the url is
+		// a blob: object URL the page created over its storage-bucket
+		// capture file. The browser process resolves page-origin blob:
+		// URLs, so the SAME chrome.downloads funnel as a direct download
+		// saves it — download subfolder, filename pin + conflict action,
+		// save-as, history, progress, notification and completion sound
+		// all apply unchanged. The tab must stay alive until the save
+		// settles (the object URL is tied to its registry).
+		console.log(`[video-dl bg] capture save requested: url="${msg.url}" filename="${msg.filename}" videoId=${msg.videoId != null ? msg.videoId : 'null'} size=${msg.size != null ? msg.size : 'unknown'}`);
+		(async () => {
+			sendResponse(await runDirectDownload(
+				String(msg.url || ''), String(msg.filename || ''),
+				{
+					videoId: msg.videoId != null ? msg.videoId : null,
+					frameId: senderFrameId(sender),
+					tabId: (sender && sender.tab && sender.tab.id != null) ? sender.tab.id : null,
+					kind: 'video',
+				}));
+		})();
+		return true; // async response
+	}
+
 	if (msg.type === 'getDownloadHistory') {
 		// The popup's history view: the recorded entries with their LIVE
 		// state (a download that is still running / was canceled shows as
@@ -2216,37 +2239,57 @@ function drainHold(job) {
 }
 
 chrome.runtime.onConnect.addListener((port) => {
-	if (port.name !== 'videoStream' || !jobs.has(port.jobId)) {
+	if (port.name !== 'videoStream') {
 		try { port.disconnect(); } catch { }
 		return;
 	}
-	const job = jobs.get(port.jobId);
-	portsByJob.set(port.jobId, port);
-	// The port is in: cancel the never-connected cleanup timer.
-	const connectTimer = jobConnectTimers.get(port.jobId);
-	if (connectTimer) {
-		clearTimeout(connectTimer);
-		jobConnectTimers.delete(port.jobId);
-	}
-	console.log(`[video-dl bg] stream port connected for job ${port.jobId} (${job.received} bytes received so far)`);
+	// The job id travels as the port's FIRST message (connectInfo only
+	// accepts `name` / `includeTlsChannelId` — extra properties are
+	// rejected, and properties set on the port object stay local to the
+	// sender's realm). `hello` always precedes the first chunk.
+	let job = null;
+	let jobId = null;
+
+	const adopt = () => {
+		job = jobs.get(jobId) || null;
+		if (!job) {
+			console.warn(`[video-dl bg] stream port for unknown job ${jobId} — dropping`);
+			try { port.disconnect(); } catch { }
+			return;
+		}
+		portsByJob.set(jobId, port);
+		// The port is in: cancel the never-connected cleanup timer.
+		const connectTimer = jobConnectTimers.get(jobId);
+		if (connectTimer) {
+			clearTimeout(connectTimer);
+			jobConnectTimers.delete(jobId);
+		}
+		console.log(`[video-dl bg] stream port connected for job ${jobId} (${job.received} bytes received so far)`);
+	};
 
 	const dropJob = () => {
-		portsByJob.delete(port.jobId);
-		const pendingConnect = jobConnectTimers.get(port.jobId);
+		portsByJob.delete(jobId);
+		const pendingConnect = jobConnectTimers.get(jobId);
 		if (pendingConnect) {
 			clearTimeout(pendingConnect);
-			jobConnectTimers.delete(port.jobId);
+			jobConnectTimers.delete(jobId);
 		}
-		const j = jobs.get(port.jobId);
+		const j = jobs.get(jobId);
 		if (j && j.videoId != null) jobByVideo.delete(j.videoId);
-		if (jobs.delete(port.jobId)) {
+		if (jobs.delete(jobId)) {
 			endTransfer();
-			console.log(`[video-dl bg] job ${port.jobId} dropped (${job.received} bytes received)`);
+			console.log(`[video-dl bg] job ${jobId} dropped (${job.received} bytes received)`);
 		}
 	};
 
 	port.onMessage.addListener((msg) => {
 		if (!msg) return;
+		if (msg.type === 'hello') {
+			jobId = msg.jobId;
+			adopt();
+			return;
+		}
+		if (!job) return; // `hello` always precedes the first chunk
 		if (msg.type === 'chunk') {
 			// Some browsers mangle typed arrays in postMessage (they arrive
 			// as plain objects); the sender ships a base64 copy for that.
@@ -2275,7 +2318,10 @@ chrome.runtime.onConnect.addListener((port) => {
 			pushProgress(job.frameId, job.videoId, job.received, job.total);
 			finishJob(job).then(
 				(result) => {
-					try { port.postMessage(result); } catch { }
+					// The content script settles on `type: 'result'` — the
+					// save's own payload ({ ok, audioError? } or
+					// { ok: false, error }) rides inside it.
+					try { port.postMessage({ type: 'result', ...(result || { ok: true }) }); } catch { }
 				},
 				(e) => {
 					// A save / encode failure (e.g. the audio track could
@@ -2295,7 +2341,9 @@ chrome.runtime.onConnect.addListener((port) => {
 	});
 
 	// The page went away (navigation, reload) mid-transfer: free the job.
-	port.onDisconnect.addListener(dropJob);
+	// (Before `hello` there is no job to free — the connect timer owns
+	// that cleanup.)
+	port.onDisconnect.addListener(() => { if (job) dropJob(); });
 });
 
 const THUMB_PREFIX_BYTES = 2 * 1024 ** 2;   // default: fetch the first 2 MiB

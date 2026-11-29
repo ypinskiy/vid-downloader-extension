@@ -33,11 +33,13 @@ live state — open the file, or download it again.
 
 The extension tries each strategy in order and uses the first one that works:
 
-1. **MediaSource capture** — for MSE/HLS/DASH players, segments recorded from
-   `SourceBuffer.appendBuffer` are reassembled into a file (name guaranteed).
-   With *full capture* enabled for that video, the player is first driven
-   through the remaining timeline (see *Streams* below) so the capture holds
-   the whole stream, not just what was buffered.
+1. **MediaSource capture** — for MSE/HLS/DASH players, the segments the
+   player appends via `SourceBuffer.appendBuffer` are written to a file in
+   the page's own storage bucket as they arrive — disk-backed, so there is
+   no size cap and no "partial capture" (name guaranteed). With *full
+   capture* enabled for that video, the player is first driven through the
+   remaining timeline (see *Streams* below) so the capture holds the whole
+   stream, not just what was buffered.
 2. **Direct browser download** — for directly linked files: the browser
    downloads the URL itself, so the download starts immediately and the bytes
    stream straight to disk (no in-memory buffering). The background waits for
@@ -197,13 +199,11 @@ found and hidden instead of "no videos found".
   toggle that overrides this setting for that one download (see below).
   The player's mute, rate, and pause state are restored afterwards.
 
-  **Capture cap (1.5 GiB).** To keep memory bounded, a MediaSource
-  capture stops accumulating at 1.5 GiB. A stream longer than that is
-  saved as a **partial capture** — the first 1.5 GiB, playable, but not the
-  whole file. The popup says so: the status bar reports the capture as
-  PARTIAL, and the saved button's hover note explains the cap. (The cap
-  only applies to MSE/blob streams held in memory; direct-file downloads
-  stream straight to disk and are not capped.)
+  **No capture cap.** The capture is written to disk in the page's storage
+  bucket as the segments arrive, so a MediaSource capture is not limited by
+  memory — a two-hour stream is saved whole, not truncated to a partial
+  file. Canceled or failed saves keep the capture on disk, so a retry
+  re-saves what was captured without re-driving the player.
 
 ### Notifications
 

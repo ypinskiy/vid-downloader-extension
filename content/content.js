@@ -4,7 +4,11 @@
 
 	const HOOK_TAG = '__pageVideoGrabber';
 	const CHUNK_SIZE = 1024 * 1024;              // 1 MiB per posted chunk
-	const MAX_CAPTURED_BYTES = 1536 * 1024 ** 2; // 1.5 GiB soft cap per MSE video
+	const CAP_FILE_PREFIX = 'cap-';              // storage-bucket file prefix (one per capture)
+	// In-memory fallback cap — used ONLY when the page has no storage
+	// bucket (navigator.storage.getDirectory is missing, i.e. very old
+	// engines). Real Chrome has the disk path and no cap at all.
+	const MEM_CAP_BYTES = 1536 * 1024 ** 2;
 
 	/* The host of this frame: the "artist" for ID3 tags (MP3 saves) and
 	   the subject of the site-blocklist check. Guarded: some test
@@ -16,13 +20,126 @@
 			: '';
 	} catch { pageHost = ''; }
 
-	/* ---------- MediaSource capture (filled by the MAIN-world hook) ---------- */
-	const mseStore = new Map(); // blobUrl -> { mimeType, mimeTypes, chunks, bytes, truncated }
+	/* ---------- MediaSource capture (filled by the MAIN-world hook) ----------
+	   Captured segments are piped to a file in the page's storage bucket
+	   (navigator.storage.getDirectory()) AS THEY ARRIVE: disk-backed, no
+	   in-memory cap, no partial-capture failure mode. At save time the
+	   finished file is sealed (writer closed) and either its object URL is
+	   handed to the background (the chrome.downloads funnel) or its bytes
+	   are streamed back for an audio decode. The bucket is per-origin and
+	   survives page loads, so stale capture files are cleaned at startup. */
+	const mseStore = new Map(); // blobUrl -> { mimeType, mimeTypes, chunks, bytes, cap, capOpening }
 	// Page-level DRM flag: the MAIN-world hook sets it the moment the page
 	// asks the browser for a media key system (EME). It cannot say WHICH
 	// player — only that something on the page is DRM-protected, so every
 	// row of the page carries the warning.
 	let drmDetected = false;
+
+	let capDir = null;        // FileSystemDirectoryHandle (the page's storage bucket)
+	let capDirFailed = false; // bucket unavailable: the in-memory fallback
+	let capSeq = 0;
+
+	const capBucketOk = () =>
+		typeof navigator !== 'undefined' && !!navigator.storage
+		&& typeof navigator.storage.getDirectory === 'function';
+
+	async function getCapDir() {
+		if (capDir || !capBucketOk()) return capDir || null;
+		try {
+			capDir = await navigator.storage.getDirectory();
+		} catch {
+			capDirFailed = true; // do not retry on this page
+			capDir = null;
+		}
+		return capDir;
+	}
+
+	/** Stale capture files left by a PREVIOUS page load of this origin
+	    (the bucket persists across loads; that page's players are gone, so
+	    their captures can never be saved again). Best-effort. */
+	async function cleanStaleCaptures() {
+		const dir = await getCapDir();
+		if (!dir) return;
+		try {
+			for await (const entry of dir.values()) {
+				if (entry.kind === 'file' && String(entry.name).startsWith(CAP_FILE_PREFIX)) {
+					try { await dir.removeEntry(entry.name, { recursive: false }); } catch { }
+				}
+			}
+		} catch { /* best-effort */ }
+	}
+
+	/** Open the capture file for `rec` (lazy, on first chunk). Until it is
+	    open, chunks pile in `rec.chunks` and are flushed in order once the
+	    writable is ready. When the bucket is unavailable the record simply
+	    stays on the in-memory path. */
+	function ensureCapture(rec) {
+		if (rec.cap || rec.capOpening) return;
+		rec.capOpening = true;
+		(async () => {
+			const dir = await getCapDir();
+			if (!dir) return; // in-memory fallback for this record
+			try {
+				const name = `${CAP_FILE_PREFIX}${Date.now().toString(36)}-${(++capSeq).toString(36)}.bin`;
+				const handle = await dir.getFileHandle(name, { create: true });
+				const writer = await handle.createWritable();
+				rec.cap = { dir, name, handle, writer, tail: Promise.resolve(), sealed: false };
+				// Flush the chunks that arrived while the file opened
+				// (in order — the tail chain serializes the writes).
+				const pending = rec.chunks.splice(0);
+				for (const b of pending) {
+					rec.cap.tail = rec.cap.tail.then(() => writer.write(b)).catch(() => { });
+				}
+			} catch (e) {
+				console.warn('[video-dl content] capture file could not be opened, using the in-memory fallback:', (e && e.name) + ': ' + (e && e.message));
+			} finally {
+				rec.capOpening = false;
+			}
+		})();
+	}
+
+	/** Finish the capture for saving: close the writer (flushing the disk
+	    file) and return { file, size, onDisk }, or — in-memory fallback —
+	    { blob, size, onDisk: false }. Safe to call twice (a re-download of
+	    the same capture seals the same file). */
+	async function sealCapture(rec) {
+		if (rec.cap) {
+			if (!rec.cap.sealed) {
+				try { await rec.cap.tail; } catch { }
+				try { await rec.cap.writer.close(); } catch { }
+				rec.cap.sealed = true;
+			}
+			const file = await rec.cap.handle.getFile();
+			return { file, size: file.size, onDisk: true };
+		}
+		const blob = new Blob(rec.chunks, { type: rec.mimeType || 'video/mp4' });
+		rec.chunks = [];
+		return { file: null, blob, size: blob.size, onDisk: false };
+	}
+
+	/** Drop the capture's bytes (a canceled/failed download, a blocked
+	    site, a removed player). The disk file is removed from the bucket. */
+	async function dropCapture(rec) {
+		if (rec.cap) {
+			try { await rec.cap.tail; } catch { }
+			if (!rec.cap.sealed && rec.cap.writer && typeof rec.cap.writer.abort === 'function') {
+				try { rec.cap.writer.abort().catch(() => { }); } catch { }
+			}
+			try { await rec.cap.dir.removeEntry(rec.cap.name, { recursive: false }); } catch { }
+			rec.cap = null;
+		}
+		rec.chunks = [];
+	}
+
+	/** Shed every capture (site-blocklist shutdown): close the writers,
+	    remove the files, clear the store — no captured data may outlive a
+	    blocked page. */
+	async function teardownAllCaptures() {
+		for (const rec of mseStore.values()) {
+			try { await dropCapture(rec); } catch { }
+		}
+		mseStore.clear();
+	}
 
 	// Named (not inline) so the site-blocklist shutdown can remove it:
 	// on a blocked page captured segments must not reach the background.
@@ -41,7 +158,7 @@
 
 		let rec = mseStore.get(d.blobUrl);
 		if (!rec) {
-			rec = { mimeType: null, mimeTypes: [], chunks: [], bytes: 0, truncated: false };
+			rec = { mimeType: null, mimeTypes: [], chunks: [], bytes: 0, cap: null, capOpening: false };
 			mseStore.set(d.blobUrl, rec);
 		}
 		if (d.type === 'mse-type') {
@@ -53,16 +170,29 @@
 			}
 			return;
 		}
-		if (d.type !== 'mse-chunk') return;
-		if (rec.bytes + d.data.byteLength > MAX_CAPTURED_BYTES) {
-			if (!rec.truncated) {
-				rec.truncated = true;
-				console.warn('[video-dl content] MSE capture hit the 1.5 GiB cap — this stream will be saved as a PARTIAL capture');
-			}
+		if (d.type !== 'mse-chunk' || !d.data) return;
+		ensureCapture(rec);
+		// A SEALED capture is finished: a live stream that keeps appending
+		// after the seal cannot reach the closed file, so those bytes do
+		// not count toward rec.bytes either — rec.bytes is what the UI
+		// and logs report, and a re-save re-uses the sealed file as-is.
+		if (rec.cap && rec.cap.sealed) return;
+		rec.bytes += d.data.byteLength;
+		if (rec.cap) {
+			// Disk path: append to the capture file (the tail chain
+			// keeps the appends in order). No cap — the file is on disk.
+			const b = d.data;
+			rec.cap.tail = rec.cap.tail.then(() => rec.cap.writer.write(b)).catch(() => { });
+			return;
+		}
+		// In-memory fallback (no storage bucket): keep the old soft cap,
+		// so a missing API degrades to the old behavior instead of
+		// unbounded memory.
+		if (rec.bytes > MEM_CAP_BYTES) {
+			console.warn('[video-dl content] MSE in-memory capture hit the fallback cap — this stream will be saved truncated');
 			return;
 		}
 		rec.chunks.push(d.data);
-		rec.bytes += d.data.byteLength;
 	};
 
 	window.addEventListener('message', onMseMessage);
@@ -79,7 +209,7 @@
 	const videoState = new Map();    // id -> entry
 
 	const idleStatus = () => ({
-		state: 'idle', filename: null, error: null, source: null, truncated: false,
+		state: 'idle', filename: null, error: null, source: null,
 	});
 
 	function entryFor(video) {
@@ -165,15 +295,22 @@
 			entry.size = size;
 			/* Does it carry an audio track? The popup offers no audio
 			   options when the answer is "no". blob:/MSE: an audio/*
-			   SourceBuffer type means yes; types seen but none audio
-			   means no; no types recorded yet means unknown (null).
+			   SourceBuffer type means yes; a video buffer whose codec
+			   list carries an audio codec (muxed A/V, e.g.
+			   codecs="avc1.4d001f,mp4a.40.2" — the single-buffer DASH
+			   case) means yes too; types seen but none audio means no;
+			   no types recorded yet means unknown (null).
 			   Direct file: the audioTracks API — but only once the
 			   metadata has loaded (readyState >= 1); before that it reads
 			   0 even for a file that has audio, so that is "unknown", not
 			   "no". A browser WITHOUT the API (Chrome) cannot answer at
 			   all: that is "unknown" too — never a false "no audio". */
+			const hasMuxedAudio = (m) => {
+				const s = String(m || '').toLowerCase();
+				return /(^|[\s;,])mp4a\./.test(s) || /(^|[\s;,])aac/.test(s) || /(^|[\s;,])opus/.test(s);
+			};
 			entry.hasAudio = kind === 'blob'
-				? (mimeTypes.some((m) => String(m || '').toLowerCase().startsWith('audio/'))
+				? (mimeTypes.some((m) => String(m || '').toLowerCase().startsWith('audio/') || hasMuxedAudio(m))
 					? true
 					: (mimeTypes.length ? false : null))
 				: (video.readyState >= 1
@@ -203,7 +340,17 @@
 		}
 		for (const id of [...videoState.keys()]) {
 			if (!seen.has(id)) {
-				cancelThumbWait(videoState.get(id));
+				const gone = videoState.get(id);
+				cancelThumbWait(gone);
+				// The player is gone: its capture can never be saved —
+				// free the disk file (and any pending bytes).
+				if (gone.src && gone.src.startsWith('blob:')) {
+					const rec = mseStore.get(gone.src);
+					if (rec) {
+						dropCapture(rec).catch(() => { });
+						mseStore.delete(gone.src);
+					}
+				}
 				videoState.delete(id);
 			}
 		}
@@ -740,9 +887,12 @@
 		siteBlocked = blocked;
 		if (blocked) {
 			// Shed everything that could observe the page or feed data
-			// to the extension, and clear what we have already collected.
+			// to the extension, and clear what we have already collected
+			// — including the disk capture files (no captured data may
+			// outlive a blocked page).
 			try { observer.disconnect(); } catch { }
 			try { window.removeEventListener('message', onMseMessage); } catch { }
+			teardownAllCaptures().catch(() => { });
 			for (const entry of videoState.values()) cancelThumbWait(entry);
 			videoState.clear();
 			// Clear the badge in case the startup notification got there
@@ -853,9 +1003,11 @@
 	/** Drive `entry`'s player through the remaining timeline. Resolves
 	    true when the buffer covers the whole duration. `isCanceled()` is
 	    polled each step (a cancel during the drive aborts the download).
-	    Live streams (no finite duration) get a single nudge to the live
-	    edge — there is no "rest" to capture. */
-	async function driveFullCapture(entry, isCanceled) {
+	    `onTick` (optional) is called each loop pass — the download path
+	    uses it to report the growing capture as progress. Live streams
+	    (no finite duration) get a single nudge to the live edge — there is
+	    no "rest" to capture. */
+	async function driveFullCapture(entry, isCanceled, onTick) {
 		const video = entry.el;
 		if (!video) return false;
 		const duration = Number.isFinite(video.duration) ? video.duration : null;
@@ -895,6 +1047,8 @@
 					stalled = 0;
 				}
 				lastEnd = now == null ? lastEnd : now;
+				if (onTick) { try { onTick(); } catch { } // progress reporting must never kill the drive
+				}
 			}
 		} finally {
 			try {
@@ -957,19 +1111,21 @@
 		return btoa(bin);
 	}
 
-	function streamDownload(chunks, total, mime, filename, videoId, audioOnly, entry, alsoAudio) {
+	/** Open the chunk-stream job (downloadStart + the long-lived port)
+	    and ship the bytes of `nextChunk` (an async iterable of Uint8Array)
+	    until it is exhausted, then `done`. The port's `result` message
+	    settles the promise. Sources: an in-memory chunk list (the fallback
+	    path and in-page fetches) or a capture file in the page's storage
+	    bucket (the audio decode of a disk capture). videoId lets the
+	    background attribute progress to the right row; audioOnly /
+	    alsoAudio / title / host ride downloadStart as before (audio decode
+	    at the end, ID3 tags for an MP3). */
+	function shipViaPort(nextChunk, total, mime, filename, videoId, audioOnly, entry, alsoAudio) {
 		const jobId = newJobId();
 		// The chunk-stream job's full parameters — the background logs the
 		// same set on receipt, so the two lines pair up per job id.
 		console.log(`[video-dl content] download job ${jobId}: total=${total} byte(s), mime="${mime}", filename="${filename}", videoId=${videoId}, audioOnly=${!!audioOnly}, alsoAudio=${!!alsoAudio}, title=${JSON.stringify(entry ? entry.title || null : null)}, host=${JSON.stringify(pageHost)}`);
 		return chrome.runtime
-			// videoId lets the background attribute the transfer's progress
-			// to the right row in the popup. audioOnly ("save as audio
-			// only"): the background decodes the audio track and saves a
-			// .wav when the stream is complete. alsoAudio ("also save
-			// audio"): the background saves the video AND a separate audio
-			// file. title / host feed the ID3 tags of an MP3 save (title =
-			// the video's name, host = this frame's host).
 			.sendMessage({
 				type: 'downloadStart', jobId, total, mime, filename, videoId,
 				audioOnly: !!audioOnly,
@@ -978,8 +1134,13 @@
 				host: pageHost,
 			})
 			.then(() => new Promise((resolve, reject) => {
-				const port = chrome.runtime.connect({ name: 'videoStream', jobId });
+				const port = chrome.runtime.connect({ name: 'videoStream' });
 				let settled = false;
+				// Correlate with the job: connectInfo accepts only `name`
+				// (extra props are rejected), and props set on the port
+				// object stay in this realm — so the id rides as the
+				// first message, always before the first chunk.
+				port.postMessage({ type: 'hello', jobId });
 
 				port.onMessage.addListener((msg) => {
 					if (!msg || msg.type !== 'result' || settled) return;
@@ -999,18 +1160,40 @@
 				// arrive as plain objects), so each chunk also carries a
 				// base64 copy that the background decodes if the raw bytes
 				// are unusable.
-				let i = 0;
-				(function sendNext() {
-					if (i >= chunks.length) { port.postMessage({ type: 'done' }); return; }
+				(async () => {
 					try {
-						const chunk = chunks[i++];
-						port.postMessage({ type: 'chunk', data: chunk, dataB64: bytesToBase64(chunk) });
-						sendNext();
+						for await (const chunk of nextChunk) {
+							port.postMessage({ type: 'chunk', data: chunk, dataB64: bytesToBase64(chunk) });
+						}
+						port.postMessage({ type: 'done' });
 					} catch (err) {
 						if (!settled) { settled = true; reject(err); }
 					}
 				})();
 			}));
+	}
+
+	/** Ship an in-memory chunk list (the previous behavior, unchanged). */
+	function streamDownload(chunks, total, mime, filename, videoId, audioOnly, entry, alsoAudio) {
+		return shipViaPort(
+			(async function* () { for (const c of chunks) yield c; })(),
+			total, mime, filename, videoId, audioOnly, entry, alsoAudio);
+	}
+
+	/** The bytes of `file` in CHUNK_SIZE slices (an async iterable). */
+	async function* fileSlices(file, size) {
+		for (let off = 0; off < size; off += CHUNK_SIZE) {
+			const end = Math.min(off + CHUNK_SIZE, size);
+			const buf = await file.slice(off, end).arrayBuffer();
+			yield new Uint8Array(buf);
+		}
+	}
+
+	/** Ship a capture file (the page's storage bucket) to the background
+	    — used for an audio-only / also-audio decode of a disk capture,
+	    where the background needs the bytes for its own decodeAudioData. */
+	function streamFileDownload(file, size, mime, filename, videoId, audioOnly, entry, alsoAudio) {
+		return shipViaPort(fileSlices(file, size), size, mime, filename, videoId, audioOnly, entry, alsoAudio);
 	}
 
 	/** Fetch `url` in the page context and ship the whole file to the
@@ -1178,6 +1361,65 @@
 			: base;
 	}
 
+	/** Save a SEALED capture (see sealCapture). Disk path: the video goes
+	    through the background's chrome.downloads funnel via the file's
+	    object URL — a page-origin blob: URL that the downloads API
+	    resolves in the browser process — and an audio-only / also-audio
+	    save streams the file's bytes back through the chunk port for the
+	    background's own decodeAudioData. In-memory fallback path (no
+	    storage bucket in this environment): the old chunk stream, with the
+	    audio flags riding downloadStart as before. */
+	async function saveCaptured(rec, sealed, mime, filename, entry, audioOnly, alsoAudio) {
+		if (sealed.onDisk) {
+			const url = URL.createObjectURL(sealed.file.slice(0, sealed.size));
+			try {
+				if (audioOnly) {
+					// Audio-only: the background decodes the track — it
+					// needs the bytes, so they are streamed back.
+					const r = await streamFileDownload(sealed.file, sealed.size, mime, filename, entry.id, true, entry, false);
+					return withAudioError({ ok: true, source: 'media-source' }, r);
+				}
+				const vres = await chrome.runtime.sendMessage({
+					type: 'saveCapture',
+					url,
+					size: sealed.size,
+					mime,
+					filename,
+					videoId: entry.id,
+					title: entry.title,
+					host: pageHost,
+				});
+				if (!vres || !vres.ok) {
+					throw new Error((vres && vres.error) || 'The capture save failed.');
+				}
+				if (alsoAudio) {
+					// The video is saved; now the separate audio file (its
+					// bytes are streamed back for the decode). A decode
+					// failure must not hide the video save — the same
+					// audioError contract as the background's path.
+					try {
+						const r = await streamFileDownload(sealed.file, sealed.size, mime, filename, entry.id, true, entry, false);
+						return withAudioError({ ok: true, source: 'media-source' }, r);
+					} catch (e) {
+						return { ok: true, source: 'media-source', audioError: (e && e.message) || String(e) };
+					}
+				}
+				return { ok: true, source: 'media-source' };
+			} finally {
+				try { URL.revokeObjectURL(url); } catch { }
+			}
+		}
+		// In-memory fallback (no storage bucket in this environment):
+		// the previous chunk-stream behavior, unchanged.
+		const buffer = await sealed.blob.arrayBuffer();
+		const chunks = [];
+		for (let i = 0; i < buffer.byteLength; i += CHUNK_SIZE) {
+			chunks.push(new Uint8Array(buffer, i, Math.min(CHUNK_SIZE, buffer.byteLength - i)));
+		}
+		const result = await streamDownload(chunks, buffer.byteLength, mime, filename, entry.id, audioOnly, entry, alsoAudio);
+		return withAudioError({ ok: true, source: 'media-source' }, result);
+	}
+
 	/** Update the download status in the state, then do the transfer.
 	    The status outlives the popup: a download that is still running
 	    (or finished / failed) while the popup was closed is shown correctly
@@ -1190,7 +1432,20 @@
 		const entry = videoState.get(id);
 		if (!entry) throw new Error('That video element is no longer on the page.');
 		if (entry.status.state === 'downloading') {
-			throw new Error('A download for this video is already running.');
+			if (!entry.cancelRequested) {
+				throw new Error('A download for this video is already running.');
+			}
+			// A cancel is in flight: the in-flight attempt (e.g. a
+			// full-capture drive) is still stopping — it settles within a
+			// second or two. Wait for it, then start fresh: a "retry" right
+			// after "cancel" is the normal flow, not an error.
+			const waitDeadline = Date.now() + 5000;
+			while (entry.status.state === 'downloading' && Date.now() < waitDeadline) {
+				await new Promise((r) => setTimeout(r, 100));
+			}
+			if (entry.status.state === 'downloading') {
+				throw new Error('A download for this video is already running.');
+			}
 		}
 		// Fresh start: a cancel from a previous attempt does not count.
 		entry.cancelRequested = false;
@@ -1198,15 +1453,14 @@
 		entry.status = {
 			state: 'downloading',
 			filename: (opts && opts.filename) || 'video',
-			error: null, source: null, truncated: false,
+			error: null, source: null,
 		};
 		announceDownloadState(entry);
 		try {
 			const extra = await performDownload(entry, opts);
 			entry.status.state = 'done';
 			entry.status.source = (extra && extra.source) || null;
-			entry.status.truncated = !!(extra && extra.truncated);
-			console.log(`[video-dl content] download finished: "${entry.status.filename}" via ${entry.status.source}${entry.status.truncated ? ' (PARTIAL capture)' : ''}`);
+			console.log(`[video-dl content] download finished: "${entry.status.filename}" via ${entry.status.source}`);
 			announceDownloadState(entry);
 			return extra;
 		} catch (e) {
@@ -1250,29 +1504,46 @@
 		const report = makeProgressReporter(entry);
 
 		// 1) MediaSource blob: use the segments captured from appendBuffer.
-		//    For an audio-only save the background decodes the audio track
-		//    from the captured stream and saves a .wav instead; for an
-		//    also-audio save it saves the video AND a separate audio file.
+		//    They live in a file in the page's storage bucket (disk-backed,
+		//    no cap, no partial capture): seal the file, hand its object
+		//    URL to the background for the video save (the
+		//    chrome.downloads funnel — folder, conflicts, save-as, history
+		//    and sound all apply), and stream the bytes back for an
+		//    audio-only / also-audio decode.
 		const rec = src.startsWith('blob:') ? mseStore.get(src) : undefined;
-		if (rec && rec.chunks.length) {
-			console.log(`[video-dl content] strategy 1 (MediaSource capture, ${rec.bytes} bytes${rec.truncated ? ', TRUNCATED at the 1.5 GiB cap' : ''}) for "${filename}"`);
+		if (rec && rec.bytes > 0) {
+			console.log(`[video-dl content] strategy 1 (MediaSource capture, ${rec.bytes} bytes) for "${filename}"`);
 			// Full capture (opt-in per video / settings): drive the player
 			// through the remaining timeline first, so the MediaSource ends
 			// up with the whole stream, not just what was buffered. A cancel
 			// during the drive aborts the download; a player that resists
-			// just means we ship what we already have.
+			// just means we ship what we already have. Each pass reports
+			// the growing capture (the bar runs indeterminate — the total
+			// is unknown until the save starts).
 			if (opts && opts.fullCapture) {
+				const tick = () => {
+					const r = mseStore.get(src) || rec;
+					report(r.bytes, 0);
+				};
 				try {
-					await driveFullCapture(entry, () => entry.cancelRequested);
+					await driveFullCapture(entry, () => entry.cancelRequested, tick);
 				} catch (e) {
 					if (isCanceledError(e)) throw e;
-					console.warn('[video-dl content] full capture drive failed, using the partial capture:', (e && e.message) || e);
+					console.warn('[video-dl content] full capture drive failed, using what was captured:', (e && e.message) || e);
 				}
 			}
 			const fresh = mseStore.get(src) || rec; // the drive may have appended more
 			const mime = (fresh.mimeType || 'video/mp4').split(';')[0].trim();
-			const result = await streamDownload(fresh.chunks, fresh.bytes, mime, filename, entry.id, audioOnly, entry, alsoAudio);
-			return withAudioError({ ok: true, source: 'media-source', truncated: fresh.truncated }, result);
+			const sealed = await sealCapture(fresh);
+			if (!sealed.size) {
+				throw new Error('The capture is empty — play the video briefly so the stream has data, then try again.');
+			}
+			// The capture file is KEPT no matter what: a "download again"
+			// re-saves it without re-driving the player (a cancel or a
+			// failed save must not throw the captured bytes away). The
+			// file is freed when the player is removed, the site is
+			// blocked, or the next page load cleans the stale bucket.
+			return await saveCaptured(fresh, sealed, mime, filename, entry, audioOnly, alsoAudio);
 		}
 
 		// 2) Direct http(s) file: let the browser download the URL itself —
@@ -1561,6 +1832,10 @@
 
 	refreshVideoState(); // build the list now, at page load — not when the popup opens
 	notifyChange();
+	// The storage bucket survives page loads; capture files left by a
+	// previous load of this origin can never be saved again (their
+	// players are gone) — clean them up. Best-effort, off the startup path.
+	cleanStaleCaptures().catch(() => { });
 	// Blocklist answer arrives from storage; on a blocked site this shuts
 	// the extension down (see setSiteBlocked).
 	loadSiteBlock().catch(() => { });

@@ -10,6 +10,10 @@
    dash/stream.mpd             DASH MPD: 2 video Representations, $Number$ + initialization
    dash/init.mp4               fMP4 initialization segment
    dash/seg-NN.m4s             fMP4 media segments
+   mse/init.mp4                fMP4 init segment (muxed A/V, from the 440 Hz source)
+   mse/seg-NN.m4s              fMP4 media segments — the MSE page appends
+                               exactly these bytes to a MediaSource, so the
+                               capture's expected output is their concatenation
 
    The byte content of the DASH segments only needs to be fetchable — the
    product under test concatenates the fetched bytes; whether the result
@@ -101,10 +105,52 @@ function makeDash(dir, baseMp4) {
 		'-movflags', 'frag_keyframe+empty_moov+default_base_moof',
 		frag,
 	]);
-	const buf = fs.readFileSync(frag);
-	// Walk the top-level boxes. Everything before the first moof is the
-	// initialization segment (ftyp + moov/mvex). After that, each
-	// moof+mdat pair is one media fragment.
+	const { init, frags } = splitFmp4(fs.readFileSync(frag));
+	fs.writeFileSync(path.join(dir, 'init.mp4'), init);
+	const half = Math.max(1, Math.ceil(frags.length / 2));
+	segWrite(dir, 1, concat(frags.slice(0, half)));
+	segWrite(dir, 2, concat(frags.slice(half)));
+
+	const segCount = 2;
+	const mpd = `<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT2S" minBufferTime="PT2S">
+  <Period>
+    <AdaptationSet mimeType="video/mp4" segmentAlignment="true">
+      <SegmentTemplate timescale="1" duration="1" startNumber="1" media="seg-$Number$.m4s" initialization="init.mp4"/>
+      <Representation id="v360" bandwidth="400000" codecs="avc1.4d001f" width="320" height="180"/>
+      <Representation id="v720" bandwidth="1200000" codecs="avc1.4d001f" width="640" height="360"/>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+	fs.writeFileSync(path.join(dir, 'stream.mpd'), mpd);
+}
+
+function makeMse(dir, baseMp4) {
+	fs.mkdirSync(dir, { recursive: true });
+	// Fragmented MP4 (muxed A/V) from the 440 Hz source — the MSE page
+	// appends init + seg-1 + seg-2 to a MediaSource, so the capture's
+	// expected output is exactly those bytes in that order.
+	const frag = path.join(dir, 'frag.mp4');
+	run('ffmpeg', [
+		'-y', '-i', baseMp4,
+		'-c', 'copy',
+		'-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+		frag,
+	]);
+	const { init, frags } = splitFmp4(fs.readFileSync(frag));
+	fs.writeFileSync(path.join(dir, 'init.mp4'), init);
+	const half = Math.max(1, Math.ceil(frags.length / 2));
+	segWrite(dir, 1, concat(frags.slice(0, half)));
+	segWrite(dir, 2, concat(frags.slice(half)));
+}
+
+function segWrite(dir, n, buf) {
+	fs.writeFileSync(path.join(dir, `seg-${n}.m4s`), buf);
+}
+
+/** Split a fragmented MP4 into its initialization segment (everything
+    before the first moof) and its moof+mdat media fragments. */
+function splitFmp4(buf) {
 	const fragments = []; // [{ moof: Buffer, mdat: Buffer|null }]
 	let i = 0;
 	while (i + 8 <= buf.length) {
@@ -125,30 +171,9 @@ function makeDash(dir, baseMp4) {
 	} else {
 		initBuf = buf; // no mvex fragments — ship the whole file as the init
 	}
-	fs.writeFileSync(path.join(dir, 'init.mp4'), initBuf);
 	const frags = fragments.map((f) => concat([f.moof, f.mdat || Buffer.alloc(0)]))
 		.filter((b) => b.length > 0);
-	const mediaFrags = frags.length ? frags : [buf];
-	const half = Math.max(1, Math.ceil(mediaFrags.length / 2));
-	segWrite(dir, 1, concat(mediaFrags.slice(0, half)));
-	segWrite(dir, 2, concat(mediaFrags.slice(half)));
-
-	const segCount = 2;
-	const mpd = `<?xml version="1.0"?>
-<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT2S" minBufferTime="PT2S">
-  <Period>
-    <AdaptationSet mimeType="video/mp4" segmentAlignment="true">
-      <SegmentTemplate timescale="1" duration="1" startNumber="1" media="seg-$Number$.m4s" initialization="init.mp4"/>
-      <Representation id="v360" bandwidth="400000" codecs="avc1.4d001f" width="320" height="180"/>
-      <Representation id="v720" bandwidth="1200000" codecs="avc1.4d001f" width="640" height="360"/>
-    </AdaptationSet>
-  </Period>
-</MPD>`;
-	fs.writeFileSync(path.join(dir, 'stream.mpd'), mpd);
-}
-
-function segWrite(dir, n, buf) {
-	fs.writeFileSync(path.join(dir, `seg-${n}.m4s`), buf);
+	return { init: initBuf, frags: frags.length ? frags : [buf] };
 }
 
 function concat(parts) {
@@ -199,6 +224,64 @@ function makePages(A) {
 			<source src="/dash/stream.mpd" type="application/dash+xml">
 		</video>`);
 
+	// A MediaSource player: the page appends the /mse segments to a
+	// video/mp4 SourceBuffer (muxed A/V — the codecs string carries the
+	// AAC track, so the row's audio options appear). The extension's
+	// capture is exactly those appended bytes, so the saved file must be
+	// their concatenation — a byte-exact end-to-end check of the disk
+	// capture. `duration` (optional) declares a longer timeline than the
+	// appended data (a live-edge shape).
+	//
+	// Timing: the video's blob: src is set immediately (the row appears
+	// right away), but the appends are DEFERRED until the page is idle
+	// (DOMContentLoaded + a beat). Real players append well after page
+	// load (manifest fetch, user gesture) — and the extension's
+	// main-world hook posts each append to a content-script listener
+	// that registers at document_idle, so an append racing ahead of it
+	// would be invisible to the capture. The defer mirrors reality.
+	const msePage = (title, urls, duration) => `
+		<h1>${title}</h1>
+		<video id="v1" controls muted width="360"></video>
+		<script>
+		(function () {
+			var v = document.getElementById('v1');
+			var urls = ${JSON.stringify(urls)};
+			function attach(sb) {
+				var i = 0;
+				function next() {
+					if (i >= urls.length) { v.play().catch(function () {}); return; }
+					fetch(urls[i++]).then(function (r) { return r.arrayBuffer(); })
+						.then(function (b) { sb.appendBuffer(b); })
+						.catch(function () {});
+				}
+				sb.addEventListener('updateend', next);
+				next();
+			}
+			function openWith(mime) {
+				var ms = new MediaSource();
+				v.src = URL.createObjectURL(ms);
+				ms.addEventListener('sourceopen', function () {
+					try {
+						${duration ? 'ms.duration = ' + duration + ';' : ''}
+						attach(ms.addSourceBuffer(mime));
+					} catch (e) {
+						if (mime.indexOf('codecs=') !== -1) openWith('video/mp4');
+					}
+				});
+			}
+			function whenIdle(fn) {
+				if (document.readyState === 'loading') {
+					document.addEventListener('DOMContentLoaded', function () { setTimeout(fn, 500); });
+				} else {
+					setTimeout(fn, 500);
+				}
+			}
+			whenIdle(function () { openWith('video/mp4;codecs=avc1.4d001f,mp4a.40.2'); });
+		})();
+		</script>`;
+	write('mse.html', 'MSE video page', msePage('MSE stream (MediaSource capture)', ['/mse/init.mp4', '/mse/seg-1.m4s', '/mse/seg-2.m4s'], null));
+	write('mse-live.html', 'MSE live-edge page', msePage('MSE stream (live edge)', ['/mse/init.mp4', '/mse/seg-1.m4s'], 60));
+
 	write('flaky.html', 'Flaky video page', `
 		<h1>Flaky server (drops full-GET requests while armed)</h1>
 		<video id="v1" controls src="/flaky?file=video-withaudio.mp4" width="360"></video>`);
@@ -230,6 +313,7 @@ export function generateMedia({ force = false } = {}) {
 	const media = path.join(A, 'media');
 	const hls = path.join(A, 'hls');
 	const dash = path.join(A, 'dash');
+	const mse = path.join(A, 'mse');
 
 	const withAudio = path.join(media, 'video-withaudio.mp4');
 	const silent = path.join(media, 'video-silent.mp4');
@@ -249,6 +333,10 @@ export function generateMedia({ force = false } = {}) {
 	if (force || need(path.join(dash, 'stream.mpd'))) {
 		fs.rmSync(dash, { recursive: true, force: true });
 		makeDash(dash, silent);
+	}
+	if (force || need(path.join(mse, 'init.mp4')) || !fs.existsSync(path.join(mse, 'seg-1.m4s'))) {
+		fs.rmSync(mse, { recursive: true, force: true });
+		makeMse(mse, withAudio);
 	}
 	makePages(A);
 	return A;

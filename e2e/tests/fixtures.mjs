@@ -90,7 +90,7 @@ export async function clickDownload(popup, index = 0) {
     (i.e. the transfer settled: done / error / canceled). */
 export async function waitForSettled(popup, index = 0, timeout = 90000) {
 	await popup.locator('#list .row').nth(index).locator('button.download')
-		.waitForFunction((b) => !b.classList.contains('cancel'), { timeout });
+		.waitForFunction((b) => !b.classList.contains('cancel'), undefined, { timeout });
 }
 
 /** The settled state class of the row's button: 'done' | 'error' | ''. */

@@ -1113,10 +1113,6 @@ function applyStatusToButton(btn, status) {
 		btn.disabled = true;
 		btn.classList.add('done');
 		btn.title = st.filename || '';
-		// A capture that hit the 1.5 GiB MSE cap is incomplete: the row
-		// still shows "Saved" (the bytes captured are real and playable),
-		// but the hover note says the capture is PARTIAL.
-		if (st.truncated) btn.title += `${btn.title ? ' — ' : ''}${L('popPartialNote', 'PARTIAL capture (the 1.5 GiB stream cap was hit)')}`;
 	} else if (st.state === 'error') {
 		btn.textContent = L('popRetry', 'Retry');
 		btn.classList.add('error');
@@ -1124,7 +1120,13 @@ function applyStatusToButton(btn, status) {
 	}
 	// Row-level state: the cancel settle guard reads it (see
 	// cancelDownload) so a late "done" always wins over a local "canceled".
-	if (row && row.dataset) row.dataset.state = st.state;
+	// A terminal state also ends the "initiated" mark: the attempt this
+	// popup started has settled, so pushes may apply again (and a retry
+	// re-sets the mark in downloadRow).
+	if (row && row.dataset) {
+		row.dataset.state = st.state;
+		if (st.state !== 'downloading') row.dataset.initiated = '';
+	}
 }
 
 function badge(text, cls = '') {
@@ -1839,8 +1841,8 @@ function fullCaptureModeFor(btn) {
 }
 
 /** Settle the row after a successful download (any path): the button
-    goes to "saved", and an audio-track failure / a partial capture are
-    surfaced without hiding the success. */
+    goes to "saved", and an audio-track failure is surfaced without
+    hiding the success. */
 function settleDownloadRow(btn, row, resp, filename) {
 	applyStatusToButton(btn, { state: 'done', filename });
 	// "Also save audio": the video is saved, but the audio track may have
@@ -1848,14 +1850,6 @@ function settleDownloadRow(btn, row, resp, filename) {
 	if (resp && resp.audioError) {
 		btn.title = L('popVideoSavedAudioErr', 'Video saved. Audio: $1', resp.audioError);
 		setStatus(L('popSavedAudioErr', 'Saved "$1", but the audio track could not be saved: $2', filename, resp.audioError));
-	}
-	// A stream capture that hit the 1.5 GiB MSE cap is incomplete — the
-	// saved file only contains what was captured before the cap. The
-	// button stays "saved", but the hover note and status say so.
-	if (resp && resp.truncated) {
-		const tip = L('popPartialTip', 'PARTIAL capture: the 1.5 GiB stream cap was hit.');
-		btn.title = btn.title ? `${btn.title} ${tip}` : tip;
-		setStatus(L('popSavedPartial', 'Saved "$1", but the capture is PARTIAL — the 1.5 GiB stream cap was hit and the rest of the stream was dropped.', filename));
 	}
 	finishProgressBar(row, 'done');
 }
@@ -1891,6 +1885,19 @@ async function downloadRow(btn, row, video) {
 	log(`download requested: frameId=${video.frameId} id=${video.id} kind=${video.kind} mode=${mode} fullCapture=${fullCap}` +
 		`${manifestUrl ? ` manifest=${manifestUrl} quality=${quality}` : srcOverride ? ` srcOverride=${srcOverride}` : ''} filename="${filename}" nameSource=${nameSource}`);
 	progressByKey.delete(progressKey(video.frameId, video.id)); // fresh start (also on retry)
+	// A new attempt owns the row (a cancel's late settle — including its
+	// safety-net timer — must not apply to a download that started after it).
+	// "initiated" marks that THIS popup started the attempt: for such a row
+	// the message response is the settle authority, and a terminal state
+	// push is redundant (see applyPushedState).
+	if (row && row.dataset) {
+		row.dataset.attempt = String(Number(row.dataset.attempt || 0) + 1);
+		row.dataset.initiated = '1';
+	}
+	// This attempt's stamp: a settle that arrives after a NEWER attempt has
+	// started belongs to an older one and must not clobber the row.
+	const attempt = row && row.dataset ? row.dataset.attempt : null;
+	const ownsRow = () => attempt == null || !row || !row.dataset || row.dataset.attempt === attempt;
 	applyStatusToButton(btn, { state: 'downloading', filename });
 	startProgressBar(row);
 
@@ -1935,12 +1942,11 @@ async function downloadRow(btn, row, video) {
 		}
 		log('download response:', resp);
 		if (!resp || !resp.ok) throw new Error((resp && resp.error) || L('popDownloadFailed', 'Download failed'));
-		// (The button's partial-capture note is set in settleDownloadRow;
-		// the applyStatusToButton note covers the PUSH path — a popup that
-		// is reopened mid-download settles from the pushed state.)
-		settleDownloadRow(btn, row, resp, filename);
+		if (ownsRow()) settleDownloadRow(btn, row, resp, filename);
 	} catch (err) {
 		logErr('download failed:', err.message || err);
+		// A newer attempt owns the row: its state wins over this stale one.
+		if (!ownsRow()) return;
 		applyStatusToButton(btn, { state: 'error', error: (err && err.message) || String(err) });
 		finishProgressBar(row, 'error');
 	}
@@ -1956,8 +1962,13 @@ function cancelDownload(btn, video, row) {
 	if (!row || !video || video.id == null) return;
 	btn.disabled = true; // one cancel request per click
 	btn.textContent = L('popCanceling', 'Cancel…');
+	// This cancel belongs to the row's CURRENT attempt only: a retry that
+	// starts later bumps row.dataset.attempt, so this cancel's late settle
+	// (the response round-trip, the 5 s safety net) must not apply to it.
+	const attempt = row.dataset ? row.dataset.attempt : null;
 	const settle = () => {
 		if (!row.dataset || row.dataset.state !== 'downloading') return; // already settled
+		if (attempt != null && row.dataset.attempt !== attempt) return; // a newer attempt owns the row
 		applyStatusToButton(btn, { state: 'error', error: L('errCanceled', 'Download was canceled.') });
 		finishProgressBar(row, 'error');
 	};
@@ -2221,6 +2232,18 @@ function applyPushedState(frameId, vidId, status) {
 	const row = rowByProgress(frameId, vidId);
 	if (!row) return;
 	log(`download state for frame ${frameId} video ${vidId}: ${status.state}`);
+	// A terminal push while the row is mid-download is a DUPLICATE for a
+	// row this popup initiated — its own message response settles it (and
+	// when that push is stale, i.e. the canceled attempt's settle landing
+	// after a retry started, applying it would clobber the new attempt:
+	// the row flips to "canceled" and back). Skip it; the response is the
+	// authority. For a row this popup did NOT initiate (reopened mid-
+	// download, right-click download) the push is the ONLY settle, so it
+	// still applies — the mark is empty there.
+	if ((status.state === 'done' || status.state === 'error')
+		&& row.dataset && row.dataset.state === 'downloading' && row.dataset.initiated) {
+		return;
+	}
 	const btn = row.querySelector('.download');
 	if (btn) applyStatusToButton(btn, status);
 	// finishProgressBar() reads the entry for its last speed reading —

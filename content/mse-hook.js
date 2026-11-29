@@ -13,6 +13,12 @@
 	};
 
 	const urlByMediaSource = new Map();
+	// SourceBuffer -> blob URL. Keyed by the SourceBuffer object itself
+	// (method dispatch preserves the caller's identity): in some
+	// Chromium builds the SourceBuffer.mediaSource getter returns a
+	// different object wrapper than the MediaSource the page created,
+	// which breaks a Map keyed on that read-back reference.
+	const urlBySourceBuffer = new Map();
 
 	/* DRM (EME) detection: the moment the page asks the browser for a
 	   media key system, something on the page is DRM-protected. The data
@@ -45,22 +51,41 @@
 	const originalRevoke = URL.revokeObjectURL.bind(URL);
 	URL.revokeObjectURL = function (url, ...rest) {
 		for (const [ms, u] of urlByMediaSource) {
-			if (u === url) { urlByMediaSource.delete(ms); break; }
+			if (u === url) {
+				urlByMediaSource.delete(ms);
+				for (const [sb, su] of urlBySourceBuffer) {
+					if (su === url) urlBySourceBuffer.delete(sb);
+				}
+				break;
+			}
 		}
 		return originalRevoke(url, ...rest);
 	};
 
-	if (typeof SourceBuffer !== 'undefined') {
-		const originalAdd = SourceBuffer.prototype.addSourceBuffer;
-		SourceBuffer.prototype.addSourceBuffer = function (mimeType, ...rest) {
-			const url = urlByMediaSource.get(this.mediaSource);
-			if (url) post({ type: 'mse-type', blobUrl: url, mimeType });
-			return originalAdd.call(this, mimeType, ...rest);
+	// addSourceBuffer lives on MediaSource.prototype (it RETURNS a
+	// SourceBuffer) — there is no SourceBuffer.prototype.addSourceBuffer.
+	if (typeof MediaSource !== 'undefined' && MediaSource.prototype.addSourceBuffer) {
+		const originalAdd = MediaSource.prototype.addSourceBuffer;
+		MediaSource.prototype.addSourceBuffer = function (mimeType, ...rest) {
+			const sb = originalAdd.call(this, mimeType, ...rest);
+			// `this` is the MediaSource the page created — the same object
+			// identity createObjectURL registered — so this lookup is
+			// reliable. (Reading SourceBuffer.mediaSource instead is NOT:
+			// some Chromium builds return a different object wrapper from
+			// that getter, which breaks an identity Map.)
+			const url = urlByMediaSource.get(this);
+			if (url && sb) {
+				urlBySourceBuffer.set(sb, url);
+				post({ type: 'mse-type', blobUrl: url, mimeType });
+			}
+			return sb;
 		};
+	}
 
+	if (typeof SourceBuffer !== 'undefined') {
 		const originalAppend = SourceBuffer.prototype.appendBuffer;
 		SourceBuffer.prototype.appendBuffer = function (chunk, ...rest) {
-			const url = urlByMediaSource.get(this.mediaSource);
+			const url = urlBySourceBuffer.get(this);
 			if (url) {
 				let data = null;
 				try {
