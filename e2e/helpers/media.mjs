@@ -212,6 +212,16 @@ function makePages(A) {
 		<video id="v1" controls src="/media/video-withaudio.mp4" width="360"></video>
 		<video id="v2" controls src="/media/video-silent.mp4" width="360"></video>`);
 
+	// Two players: v1 has a source, v2 does NOT (the page never set one).
+	// v2 is a real, visible player with nothing to download yet — the
+	// "hide hidden videos" filter is what hides it (a source the test
+	// assigns later brings it back). Both sit at a non-zero box, so this
+	// isolates the no-source rule from the zero-size rule.
+	write('nosource.html', 'No-source video page', `
+		<h1>One sourced, one not</h1>
+		<video id="v1" controls src="/media/video-withaudio.mp4" width="360"></video>
+		<video id="v2" controls width="360"></video>`);
+
 	write('hls.html', 'HLS page', `
 		<h1>HLS stream</h1>
 		<video id="v1" controls width="360">

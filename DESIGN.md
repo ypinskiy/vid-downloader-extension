@@ -335,6 +335,8 @@ The full kit lives in `@popup/popup.css` (popup, side panel, history view) and `
 - **download** — the green per-row action; becomes the red cancel while a transfer is in flight, and settles on a "done" state. → `download`, `download-hover`, `download-error`, `download-cancel`, `download-cancel-hover`, `download-done`
 - **badge** — 11px pill metadata: resolution, audio, codecs (the filename badge takes the accent). → `badge`, `badge-warn`, `badge-filename`
 - **picker** — compact 11px `<select>` (source, quality). → `picker`
+- **row-toggle** — the per-row caption-size checkbox controls (the audio options and the full-capture override): a 14px checkbox + 11px label, the accent color on the label when checked. The row's two audio toggles — **"Only Audio"** and **"Also Save Audio"** — are mutually exclusive: selecting one *disables* the other (it greys out), and unchecking the selected one re-enables it, so a video always has exactly one primary output. → `.audio-toggle`, `.also-toggle`, `.fullcap-toggle`
+- **disabled state** — the product's one disabled treatment, shared by every control: `opacity: 0.6` (0.7 for the larger buttons) + `cursor: default`, no color change. It is an instant state swap — never animated. → `:disabled` rules in `popup.css`
 - **input** — rename editor and settings fields; focus is the accent border. → `input`
 - **progress** — 6px pill track with a gradient fill and done/error color states. → `progress-track`, `progress-fill`, `progress-done`, `progress-error`
 - **thumbnail** — 64×40, 6px radius, `thumb-bg` placeholder. → `thumbnail`

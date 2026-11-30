@@ -381,6 +381,21 @@
 		};
 	}
 
+	/** A player that has no usable source yet (no src, or an unclassifiable
+	    one): it cannot be downloaded, so the "hide hidden" filter skips it
+	    too. A source that appears on a later scan re-includes the row — the
+	    predicate is re-evaluated on every refresh, so no extra bookkeeping. */
+	function noSource(entry) {
+		return !entry.src || entry.kind === 'unknown';
+	}
+
+	/** The one "hide hidden" decision, shared by the list, the badge count
+	    and the live-mode pushes so all three always agree: skip a player
+	    that is off-screen (zero box) or that has no source yet. */
+	function hiddenByPrefs(entry) {
+		return listPrefs.hideHidden && (entry.isHidden || noSource(entry));
+	}
+
 	/** Plain (serializable) snapshot of the current state — what
 	    `listVideos` sends to the popup. `hiddenCount` is how many of the
 	    page's videos the "hide hidden videos" filter excluded, so the popup
@@ -389,7 +404,7 @@
 		const out = [];
 		let hiddenCount = 0;
 		for (const entry of videoState.values()) {
-			if (listPrefs.hideHidden && entry.isHidden) { hiddenCount++; continue; }
+			if (hiddenByPrefs(entry)) { hiddenCount++; continue; }
 			out.push(snapshotOne(entry));
 		}
 		return { videos: out, hiddenCount };
@@ -721,13 +736,15 @@
 
 	/* ---------- list filters (from the settings page) ----------
 	   hideHidden — skip players with no on-screen box (display: none, a
-	   hidden iframe, a 0×0 player): ads, preloaded background media.
+	   hidden iframe, a 0×0 player): ads, preloaded background media — and
+	   players that have no source yet (a source that appears on a later
+	   scan re-includes the row; the predicate is re-evaluated every refresh).
 	   Off by default. The content script applies it to its own list AND to
-	   the badge count, so both agree with what the popup shows; the popup
-	   additionally applies hideDuplicates (it is the only place that sees
-	   several frames at once). The values are cached: the list must not
-	   wait on a storage read, and a change from the options page arrives
-	   through the onChanged listener below. */
+	   the badge count (hiddenByPrefs, so both agree with what the popup
+	   shows); the popup additionally applies hideDuplicates (it is the only
+	   place that sees several frames at once). The values are cached: the
+	   list must not wait on a storage read, and a change from the options
+	   page arrives through the onChanged listener below. */
 	let listPrefs = { hideHidden: false, hideDuplicates: false };
 	// The rest of the settings the content script needs: live mode (push
 	// new videos to the open popup) and the naming / audio options the
@@ -794,7 +811,7 @@
 	function countVisibleVideos() {
 		let n = 0;
 		for (const entry of videoState.values()) {
-			if (listPrefs.hideHidden && entry.isHidden) continue;
+			if (hiddenByPrefs(entry)) continue;
 			n++;
 		}
 		return n;
@@ -815,23 +832,24 @@
 	}
 
 	/* ---------- live mode ----------
-	   With live mode on, the list the popup sees keeps growing: whenever
-	   the video set changes, every NEW entry is pushed (through the
-	   background, which tags it with this frame's id) and the popup appends
-	   a row for it without re-rendering. The diff is against the previous
-	   snapshot, so a plain re-scan (a refresh, a settings change) pushes
+	   With live mode on, the list the popup sees keeps growing: an entry is
+	   pushed (through the background, which tags it with this frame's id)
+	   the first time it is VISIBLE and has not been pushed before, and the
+	   popup appends a row for it without re-rendering. That is what lets a
+	   source-less video join the list the moment a source appears — it is
+	   visible now and has not been pushed — while an entry already in the
+	   list the popup took is pushed at most once (the popup dedupes by video
+	   id as a backstop), and a plain re-scan of an unchanged set pushes
 	   nothing. The "hide hidden" filter applies to the pushes too — the
 	   popup would drop such rows anyway. */
-	let lastSeenIds = null; // Set of entry ids in the last snapshot
+	let pushedLiveIds = new Set(); // ids already pushed (or in the taken list)
 
 	function pushLiveAdditions() {
-		const ids = new Set(videoState.keys());
-		const prev = lastSeenIds;
-		lastSeenIds = ids;
-		if (!pageSettings.liveMode || !prev) return; // first pass: the initial list already carries them
+		if (!pageSettings.liveMode) return;
 		for (const entry of videoState.values()) {
-			if (prev.has(entry.id)) continue; // not new
-			if (listPrefs.hideHidden && entry.isHidden) continue; // the popup would hide it
+			if (hiddenByPrefs(entry)) continue; // hidden: the popup would not show it
+			if (pushedLiveIds.has(entry.id)) continue; // already accounted for
+			pushedLiveIds.add(entry.id); // claim it so it is never pushed twice
 			try {
 				chrome.runtime.sendMessage({ type: 'videoLiveAdded', video: snapshotOne(entry) }).catch(() => { });
 			} catch { /* no background (tests) */ }

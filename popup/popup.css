@@ -293,6 +293,13 @@ button {
 .also-toggle input:checked + span {
 	color: var(--accent-soft);
 }
+/* The row's audio toggles are mutually exclusive: selecting one disables
+   the other. Grey it out the same way as the other disabled controls. */
+.audio-toggle:has(input:disabled),
+.also-toggle:has(input:disabled) {
+	opacity: 0.6;
+	cursor: default;
+}
 
 /* Per-row select checkbox (Download-all selection): a compact control on
    the left edge of the row. */

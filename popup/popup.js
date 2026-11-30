@@ -557,7 +557,7 @@ function renderList(videos, filteredCount = 0) {
 		log('renderList: empty list');
 		setStatus(L('popNoVideos', 'No videos detected on this page.'));
 		showEmpty(filteredCount
-			? L('popHidden', '$1 video(s) were found but hidden by the list filters (hidden/zero-size players and/or duplicates) — change that in Settings.', filteredCount)
+			? L('popHidden', '$1 video(s) were found but hidden by the list filters (hidden/zero-size players, videos with no source, and/or duplicates) — change that in Settings.', filteredCount)
 			: L('popNoVideosHint', 'No <video> elements were found on this page.'));
 		return;
 	}
@@ -572,11 +572,42 @@ function renderList(videos, filteredCount = 0) {
 			` src=${(video.src || '').slice(0, 80)}... title="${video.title}"`);
 		const row = makeRow(video);
 		list.appendChild(row);
-		if (!video.thumbnail) {
-			maybeFetchThumbnail(video, row.querySelector('.thumb'));
+		hydrateRowExtras(video, row); // cached-first thumbnail + size (async)
+	}
+}
+
+/** Paint the row's computed values (the URL-video thumbnail and the size
+    badge), cached-first: a value computed by a PREVIOUS popup open of the
+    same video (same src) is painted immediately, so a re-opened popup does
+    not flash the placeholder / drop the size badge; otherwise the usual
+    fetch/probe runs and stores its answer for the next open. A changed src
+    invalidates the cache entry, so a quality switch re-fetches. Blob:/MSE
+    thumbnails are the content script's (already in video.thumbnail) and go
+    through the push path, so they are left alone here. */
+async function hydrateRowExtras(video, row) {
+	if (!row || typeof row.querySelector !== 'function') return; // stub row
+	if (!(video.kind === 'url' && /^https?:/i.test(video.src || ''))) return;
+	const k = rowCache.key(video.frameId, video.id);
+	const thumb = row.querySelector('.thumb');
+	const badges = row.querySelector('.badges');
+	if (!video.thumbnail && thumb) {
+		const cached = await rowCache.get(rowCache.thumbStore, k);
+		if (cached && cached.src === video.src && cached.url) {
+			if (!thumb.isConnected) return; // popup closed / row re-rendered meanwhile
+			setThumbImage(thumb, cached.url);
+			log(`thumbnail restored from cache for "${k}"`);
+		} else {
+			maybeFetchThumbnail(video, thumb);
 		}
-		if (!video.size && video.kind === 'url' && /^https?:/i.test(video.src || '')) {
-			maybeFetchSize(video, row.querySelector('.badges'));
+	}
+	if (!video.size && badges) {
+		const cached = await rowCache.get(rowCache.sizeStore, k);
+		if (cached && cached.src === video.src && cached.size) {
+			if (!badges.isConnected) return; // popup closed / row re-rendered meanwhile
+			addSizeBadge(badges, cached.size);
+			log(`size ${formatBytes(cached.size)} restored from cache for "${k}"`);
+		} else {
+			maybeFetchSize(video, badges);
 		}
 	}
 }
@@ -780,8 +811,8 @@ function makeRow(video) {
 	   one click (the background decodes the audio track at the end) and
 	   is off by default. Both are deliberately kept in the popup's DOM
 	   only, so they never outlive the current view, and they are mutually
-	   exclusive: a video has one primary output, so checking one unchecks
-	   the other. */
+	   exclusive: a video has one primary output, so selecting one DISABLES
+	   the other (it greys out) — uncheck it to enable the other again. */
 	let audioToggle = null;
 	let audioCb = null;
 	let alsoToggle = null;
@@ -794,7 +825,7 @@ function makeRow(video) {
 		audioCb.checked = audioOnly;
 		audioCb.title = L('popAudioTip', 'Save this video as audio only (.wav/.mp3)');
 		const audioSpan = document.createElement('span');
-		audioSpan.textContent = L('popAudioToggle', 'audio');
+		audioSpan.textContent = L('popAudioToggle', 'Only Audio');
 		audioToggle.append(audioCb, audioSpan);
 
 		alsoToggle = document.createElement('label');
@@ -804,7 +835,7 @@ function makeRow(video) {
 		alsoCb.checked = false;
 		alsoCb.title = L('popAlsoTip', 'Also save a separate audio file (.wav/.mp3) alongside the video');
 		const alsoSpan = document.createElement('span');
-		alsoSpan.textContent = L('popAlsoToggle', 'also audio');
+		alsoSpan.textContent = L('popAlsoToggle', 'Also Save Audio');
 		alsoToggle.append(alsoCb, alsoSpan);
 
 		// Keep the button label in step; terminal states and the in-flight
@@ -814,14 +845,16 @@ function makeRow(video) {
 				btn.textContent = idleButtonLabel(btn);
 			}
 		};
-		audioCb.addEventListener('change', () => {
-			if (audioCb.checked) alsoCb.checked = false; // mutually exclusive
+		// Mutually exclusive, expressed by disabling: selecting one greys
+		// out (disables) the other, and unchecking it re-enables the other.
+		const syncToggles = () => {
+			audioCb.disabled = alsoCb.checked;
+			alsoCb.disabled = audioCb.checked;
 			refreshIdleLabel();
-		});
-		alsoCb.addEventListener('change', () => {
-			if (alsoCb.checked) audioCb.checked = false; // mutually exclusive
-			refreshIdleLabel();
-		});
+		};
+		audioCb.addEventListener('change', syncToggles);
+		alsoCb.addEventListener('change', syncToggles);
+		syncToggles(); // apply the initial disable state (the global setting)
 	}
 
 	// Per-video "full capture" override (stream rows only): defaults to
@@ -1292,6 +1325,53 @@ function buildFilename(video) {
 }
 
 
+/* ---------------- row value cache (chrome.storage.session) ----------------
+   The popup is a fresh document on every open: anything it computes itself
+   (the byte-prefix thumbnail of a URL video, the size probe) is gone on
+   close, so a re-opened popup re-computes it — the row flashes the
+   placeholder and the size badge re-appears late. Caching the computed
+   value in chrome.storage.session (keyed by frameId:vidId, stamped with the
+   video's src) lets the next open paint it immediately, and a changed src
+   invalidates the entry so a quality switch re-fetches. Session storage
+   survives the popup close/re-open but not a browser restart — exactly the
+   window these values matter in. Guarded: sandboxes without session
+   storage just skip the cache and re-fetch as before. */
+const rowCache = {
+	ok: (() => {
+		try {
+			return !!(typeof chrome !== 'undefined' && chrome.storage && chrome.storage.session
+				&& typeof chrome.storage.session.get === 'function'
+				&& typeof chrome.storage.session.set === 'function');
+		} catch { return false; }
+	})(),
+	thumbStore: 'pvRowThumbs', // { "frameId:vidId": { src, url } }
+	sizeStore: 'pvRowSizes',   // { "frameId:vidId": { src, size } }
+	key: (frameId, vidId) => `${frameId}:${vidId}`,
+	async get(store, k) {
+		if (!this.ok) return null;
+		try {
+			const out = await chrome.storage.session.get(store);
+			const e = out && out[store];
+			return (e && e[k]) || null;
+		} catch { return null; }
+	},
+	async set(store, k, val) {
+		if (!this.ok) return;
+		try {
+			const out = await chrome.storage.session.get(store);
+			const e = (out && out[store] && typeof out[store] === 'object') ? out[store] : {};
+			e[k] = val;
+			// light cap: a long session over many pages must not grow it forever
+			const keys = Object.keys(e);
+			if (keys.length > 300) {
+				for (const old of keys.slice(0, keys.length - 300)) delete e[old];
+			}
+			await chrome.storage.session.set({ [store]: e });
+		} catch { /* best-effort: a failure just means a re-fetch next open */ }
+	},
+};
+
+
 /* ---------------- late thumbnails ----------------
    This is the placeholder-swap path for URL videos: the list arrives
    without a thumbnail, the row shows the placeholder, and this fetch runs
@@ -1419,10 +1499,7 @@ function addLiveVideo(video) {
 	hideEmpty();
 	const row = makeRow(video);
 	list.appendChild(row);
-	if (!video.thumbnail) maybeFetchThumbnail(video, row.querySelector('.thumb'));
-	if (!video.size && video.kind === 'url' && /^https?:/i.test(video.src || '')) {
-		maybeFetchSize(video, row.querySelector('.badges'));
-	}
+	hydrateRowExtras(video, row); // cached-first thumbnail + size (async)
 	setStatus(L('popLiveAdded', 'Live: added "$1"', video.title || 'video'));
 	log(`live mode: added row for frame ${video.frameId} video ${video.id} "${video.title}"`);
 }
@@ -1488,6 +1565,9 @@ async function fetchThumbnail(id, url, thumb) {
 			if (!thumb.isConnected) return; // popup closed / row re-rendered
 			thumbRetries.delete(id);
 			setThumbImage(thumb, r.dataUrl);
+			// Remember the drawn frame so a re-opened popup paints it at once
+			// (stamped with the src, so a changed source re-fetches).
+			rowCache.set(rowCache.thumbStore, id, { src: url, url: r.dataUrl });
 			log(`thumbnail drawn (head ${step.head / 1048576} MiB${step.tail ? ' + tail' : ''}) for "${id}"`);
 			return;
 		}
@@ -1625,6 +1705,9 @@ async function fetchSize(id, url, badges) {
 	if (!badges.isConnected) return; // popup closed / row re-rendered
 	sizeRetries.delete(id);
 	addSizeBadge(badges, resp.size);
+	// Remember the probed size so a re-opened popup shows the badge at once
+	// (stamped with the src, so a changed source re-probes).
+	rowCache.set(rowCache.sizeStore, id, { src: url, size: resp.size });
 	log(`size ${formatBytes(resp.size)} for "${id}"`);
 }
 
