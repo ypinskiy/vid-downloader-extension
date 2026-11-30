@@ -98,7 +98,8 @@
 
 	/* ---------------- built-in naming rules ----------------
 	   Preference order:
-	    1. Name of the video, from nearby page elements (label / heading / ...)
+	    1. Name of the video, from nearby page elements (label / heading /
+	       title-like id or class / ...)
 	    2. Name of the source file (only for directly linked files, not streams)
 	    3. Tab title
 	    4. Hostname + timestamp

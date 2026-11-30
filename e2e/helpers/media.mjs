@@ -315,6 +315,25 @@ function makePages(A) {
 	write('cd.html', 'Content-Disposition video page', `
 		<h1>Forced Name CD</h1>
 		<video id="v1" controls preload="none" src="/cd?file=video-silent.mp4" width="360"></video>`);
+
+	// The "title-token" candidate level: the player is labelled by an
+	// element whose class names a title (the "video-title" family) —
+	// scored EXACTLY like an h1 heading, so the label above the player
+	// inside the player's own wrapper must beat the page's h1.
+	// titletoken.html is the positive case; subtitle.html is the negative
+	// control ("subtitle" contains the substring "title" but is not a
+	// title element — word-level matching must reject it).
+	write('titletoken.html', 'Title token page', `
+		<h1>Library of clips</h1>
+		<div class="player-wrap">
+			<div class="video-title">Sunset Timelapse over the Bay</div>
+			<video id="v1" controls src="/media/video-withaudio.mp4" width="360"></video>
+		</div>`);
+
+	write('subtitle.html', 'Subtitle decoy page', `
+		<h1>Documentary about birds</h1>
+		<div class="subtitle">A very misleading label</div>
+		<video id="v1" controls src="/media/video-withaudio.mp4" width="360"></video>`);
 }
 
 /** Generate every media asset; returns the assets dir. */

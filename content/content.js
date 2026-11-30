@@ -447,6 +447,10 @@
 	   not (tab title, source file name). So we only collect candidate names
 	   here and rate each one by what the DOM itself tells us:
 	     - heading level: h1 > h2 > h3 > h4 > h5 > h6
+	     - an element whose id or class names a title ("video-title",
+	       "playerTitle", ...) is scored exactly like an h1 heading — the
+	       page itself labels it as the video's title (word-level match, so
+	       "subtitle" does not count)
 	     - position: above the video beats below it
 	     - closeness: the closer a heading sits to the video (in the DOM tree
 	       and on screen), the higher it is rated
@@ -464,8 +468,8 @@
 		link: 40,     // other nearby link text: only wins via the bonuses
 		above: 30,
 		below: 10,
-		treeCloseness: (dist) => Math.max(0, 15 - 2 * dist),
-		rectCloseness: (gap) => Math.max(0, 10 - gap / 100),
+		treeCloseness: (dist) => Math.max(0, 30 - 2 * dist),
+		rectCloseness: (gap) => Math.max(0, 50 - gap / 100),
 	};
 	// Tree hops; generous on purpose — the closeness weights already decay to
 	// zero well before this, so this cap only excludes headings in a
@@ -520,11 +524,11 @@
 		return Math.hypot(dx, dy);
 	}
 
-	/** Heading inside the video's own container — a candidate label for it
+	/** Element inside the video's own container — a candidate label for it
 	    (the caller only awards the bonus when it sits above the video). */
-	function headingRelated(video, h) {
+	function inVideoContainer(video, el) {
 		const vp = video.parentElement;
-		return !!vp && vp.contains(h);
+		return !!vp && vp.contains(el);
 	}
 
 	const MEDIA_EXT = /\.(mp4|webm|ogv|mov|mkv|avi|m4v|flv|wmv|3gp|ts|mts)$/i;
@@ -533,6 +537,25 @@
 		let t = String(text || '').replace(/\s+/g, ' ').trim();
 		t = t.replace(MEDIA_EXT, ''); // drop a trailing file extension ("name.mp4" -> "name")
 		return t.length >= 2 ? t.slice(0, 200) : null;
+	}
+
+	/** True when the element's id or a class token NAMES a title: a title
+	    word ("title" / "heading" / "headline") in the token, alone or joined
+	    to other words — "title", "video-title", "playerTitle",
+	    "media-heading". Word-level on purpose: "subtitle" and "titles" do
+	    not count (a CSS substring prefilter would match both). */
+	function titleLike(el) {
+		const isTitleWord = (w) => w === 'title' || w === 'heading' || w === 'headline';
+		const tokenOk = (token) =>
+			String(token || '')
+				.replace(/([a-z0-9])([A-Z])/g, '$1 $2') // camelCase -> words
+				.toLowerCase()
+				.split(/[^a-z0-9]+/)
+				.filter(Boolean)
+				.some(isTitleWord);
+		if (tokenOk(el.id)) return true;
+		const cls = el.className;
+		return typeof cls === 'string' && cls.split(/\s+/).some(tokenOk);
 	}
 
 	function collectTitleCandidates(video) {
@@ -610,8 +633,29 @@
 			// files in this album" section heading), not a name for the
 			// video — so no association bonus. Level + position therefore
 			// stay the hard ordering: an above h1 always beats a below h2.
-			if (headingRelated(video, h) && above) w += W.related;
+			if (inVideoContainer(video, h) && above) w += W.related;
 			push(h.textContent, w);
+		}
+
+		// 4. Elements that name themselves as a title: an id or class token
+		//    in the "video-title" / "player-title" family. Scored EXACTLY
+		//    like an h1 heading — the page itself labels the element as the
+		//    video's title, so it also earns the container association
+		//    bonus when it sits above the video inside the video's own
+		//    container; position / closeness decide the rest.
+		for (const el of document.querySelectorAll(
+			'[id*="title" i], [class*="title" i], [id*="heading" i], [class*="heading" i], [id*="headline" i], [class*="headline" i]'
+		)) {
+			if (!titleLike(el)) continue; // word-level re-check: "subtitle" no
+			const dist = treeDistance(video, el);
+			if (!Number.isFinite(dist) || dist > MAX_HEADING_DIST) continue;
+			const above = sideOf(video, el) === 'above';
+			let w = W.level[1]
+				+ (above ? W.above : W.below)
+				+ W.treeCloseness(dist)
+				+ rectBonus(el);
+			if (inVideoContainer(video, el) && above) w += W.related;
+			push(el.textContent, w);
 		}
 
 		// The same name twice? Keep only the highest-rated occurrence.

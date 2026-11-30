@@ -472,8 +472,10 @@ async function main() {
 /* ---------------- title selection ----------------
    The content script sends the candidate names with a DOM-derived weight:
    heading level (h1 > h2 > h3 > ...), above the video beats below, the
-   closer a candidate sits to the video the higher it is rated, and a label
-   or link tied directly to the <video> element is rated extra high. On top
+   closer a candidate sits to the video the higher it is rated, a label or
+   link tied directly to the <video> element is rated extra high, and an
+   element whose id/class names a title ("video-title", "playerTitle") is
+   scored like an h1 heading. On top
    of that we add bonuses for names that resemble the source file name or
    the tab title, then keep the highest-weighted candidate.
 
