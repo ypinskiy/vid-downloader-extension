@@ -14,6 +14,9 @@
    mse/seg-NN.m4s              fMP4 media segments — the MSE page appends
                                exactly these bytes to a MediaSource, so the
                                capture's expected output is their concatenation
+   cmaf/master.m3u8            CMAF HLS master (1 variant)
+   cmaf/media.m3u8             CMAF media playlist: #EXT-X-MAP init + the
+                               MSE fixture's fMP4 segments (reused)
 
    The byte content of the DASH segments only needs to be fetchable — the
    product under test concatenates the fetched bytes; whether the result
@@ -184,6 +187,33 @@ function concat(parts) {
 	return out;
 }
 
+function makeCmaf(dir) {
+	fs.mkdirSync(dir, { recursive: true });
+	// CMAF HLS (fMP4 + #EXT-X-MAP init) — reuses the MSE fixture's muxed
+	// A/V fragments (init = ftyp+moov with video AND audio tracks). The
+	// playlists are the new thing: the media playlist's EXT-X-MAP names
+	// the init segment, which the manifest downloader must prepend —
+	// a CMAF save without it has no moov and will not play. (The TS
+	// fixture never exposed this: TS segments are self-contained.)
+	fs.writeFileSync(path.join(dir, 'master.m3u8'),
+		'#EXTM3U\n' +
+		'#EXT-X-VERSION:7\n' +
+		'#EXT-X-INDEPENDENT-SEGMENTS\n' +
+		'#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=320x180,CODECS="avc1.4d001f,mp4a.40.2"\n' +
+		'media.m3u8\n');
+	fs.writeFileSync(path.join(dir, 'media.m3u8'),
+		'#EXTM3U\n' +
+		'#EXT-X-VERSION:7\n' +
+		'#EXT-X-TARGETDURATION:4\n' +
+		'#EXT-X-MEDIA-SEQUENCE:0\n' +
+		'#EXT-X-MAP:URI="/mse/init.mp4"\n' +
+		'#EXTINF:2.000000,\n' +
+		'/mse/seg-1.m4s\n' +
+		'#EXTINF:2.000000,\n' +
+		'/mse/seg-2.m4s\n' +
+		'#EXT-X-ENDLIST\n');
+}
+
 function makePages(A) {
 	const pages = path.join(A, 'pages');
 	fs.mkdirSync(pages, { recursive: true });
@@ -232,6 +262,16 @@ function makePages(A) {
 		<h1>DASH stream</h1>
 		<video id="v1" controls width="360">
 			<source src="/dash/stream.mpd" type="application/dash+xml">
+		</video>`);
+
+	// CMAF HLS (fMP4 + #EXT-X-MAP): the shape of the real-world bug —
+	// the row's manifestUrl routes the download through the background's
+	// manifest path, and the saved file must still be a playable stream:
+	// the init segment (moov) has to lead the concatenated segments.
+	write('cmaf.html', 'CMAF HLS page', `
+		<h1>CMAF HLS (fMP4 + init segment)</h1>
+		<video id="v1" controls width="360">
+			<source src="/cmaf/master.m3u8" type="application/vnd.apple.mpegurl">
 		</video>`);
 
 	// A MediaSource player: the page appends the /mse segments to a
@@ -291,6 +331,48 @@ function makePages(A) {
 		</script>`;
 	write('mse.html', 'MSE video page', msePage('MSE stream (MediaSource capture)', ['/mse/init.mp4', '/mse/seg-1.m4s', '/mse/seg-2.m4s'], null));
 	write('mse-live.html', 'MSE live-edge page', msePage('MSE stream (live edge)', ['/mse/init.mp4', '/mse/seg-1.m4s'], 60));
+
+	// The EARLY-APPEND capture race, made deterministic: a fast real
+	// player (hls.js on a CDN) appends the init segment and the first
+	// segments within milliseconds of page load. Here the appends start
+	// at parse time, and a SLOW blocking subresource holds the load
+	// event — and with it the content script's document_idle injection
+	// — for a second or more. The hook's early posts (the SourceBuffer
+	// type, the init append, the first segments) are therefore delivered
+	// to a listener that is not up yet, exactly like in the field. The
+	// hook must hold them until the content script announces itself:
+	// the capture must still be byte-exact and the row must still show
+	// its audio badge.
+	write('early-mse.html', 'Early-append MSE page', `
+		<h1>Early-append capture (init before the content script is ready)</h1>
+		<video id="v1" controls muted width="360"></video>
+		<script>
+		(function () {
+			var v = document.getElementById('v1');
+			var urls = ['/mse/init.mp4', '/mse/seg-1.m4s', '/mse/seg-2.m4s'];
+			function attach(sb) {
+				var i = 0;
+				function next() {
+					if (i >= urls.length) return;
+					fetch(urls[i++]).then(function (r) { return r.arrayBuffer(); })
+						.then(function (b) { sb.appendBuffer(b); })
+						.catch(function () {});
+				}
+				sb.addEventListener('updateend', next);
+				next();
+			}
+			var ms = new MediaSource();
+			v.src = URL.createObjectURL(ms);
+			ms.addEventListener('sourceopen', function () {
+				try { attach(ms.addSourceBuffer('video/mp4;codecs=avc1.4d001f,mp4a.40.2')); }
+				catch (e) { attach(ms.addSourceBuffer('video/mp4')); }
+			});
+		})();
+		</script>
+		<!-- Blocks the load event (and thus the content script's
+		     document_idle injection) until the appends above have long
+		     finished: the race window, deterministic. -->
+		<script src="/slow?file=video-withaudio.mp4&chunk=262144&delay=500"></script>`);
 
 	write('flaky.html', 'Flaky video page', `
 		<h1>Flaky server (drops full-GET requests while armed)</h1>
@@ -376,6 +458,7 @@ export function generateMedia({ force = false } = {}) {
 	const hls = path.join(A, 'hls');
 	const dash = path.join(A, 'dash');
 	const mse = path.join(A, 'mse');
+	const cmaf = path.join(A, 'cmaf');
 
 	const withAudio = path.join(media, 'video-withaudio.mp4');
 	const silent = path.join(media, 'video-silent.mp4');
@@ -399,6 +482,10 @@ export function generateMedia({ force = false } = {}) {
 	if (force || need(path.join(mse, 'init.mp4')) || !fs.existsSync(path.join(mse, 'seg-1.m4s'))) {
 		fs.rmSync(mse, { recursive: true, force: true });
 		makeMse(mse, withAudio);
+	}
+	if (force || need(path.join(cmaf, 'master.m3u8'))) {
+		fs.rmSync(cmaf, { recursive: true, force: true });
+		makeCmaf(cmaf);
 	}
 	makePages(A);
 	return A;

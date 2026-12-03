@@ -1105,6 +1105,12 @@ function parseHlsManifest(text, baseUrl) {
 	const variants = [];
 	const segments = [];
 	let pending = null;
+	// CMAF/fMP4: the #EXT-X-MAP in effect for the following segments —
+	// its init segment (the moov with the track definitions) must lead
+	// the byte stream, or the concatenated file has no codec/track info
+	// and will not play. A mid-stream MAP change (a remux) re-announces
+	// one; each segment carries the MAP it was announced under.
+	let currentInit = null;
 	for (const rawLine of lines) {
 		const line = rawLine.trim();
 		if (!line) continue;
@@ -1124,6 +1130,22 @@ function parseHlsManifest(text, baseUrl) {
 			pending = { kind: 'segment', duration: Number.isFinite(dur) && dur > 0 ? dur : 0 };
 			continue;
 		}
+		if (line.startsWith('#EXT-X-MAP:')) {
+			const a = line.slice('#EXT-X-MAP:'.length);
+			const uri = hlsAttr(a, 'URI');
+			if (uri) {
+				let size = 0;
+				let offset = 0;
+				const br = hlsAttr(a, 'BYTERANGE'); // "length" or "length@offset"
+				if (br) {
+					const [len, off] = String(br).split('@');
+					size = Number(len) || 0;
+					offset = Number(off) || 0;
+				}
+				currentInit = { url: resolveUrl(baseUrl, uri), size, offset };
+			}
+			continue;
+		}
 		if (line.startsWith('#')) { pending = null; continue; } // other tags
 		const url = resolveUrl(baseUrl, line);
 		if (!url) continue;
@@ -1132,7 +1154,7 @@ function parseHlsManifest(text, baseUrl) {
 			pending.url = url;
 			variants.push(pending);
 		} else {
-			segments.push({ url, size: 0, duration: pending.duration });
+			segments.push({ url, size: 0, duration: pending.duration, init: currentInit });
 		}
 		pending = null;
 	}
@@ -1351,6 +1373,37 @@ function pickVariant(manifest, choice) {
 	return best;
 }
 
+/** The hls-media plan's byte stream: each segment's #EXT-X-MAP init
+    segment (the fMP4 moov) must LEAD the segments it applies to —
+    without it the file has no track definitions and will not play
+    (the CMAF shape). One init per MAP change (a mid-stream remux
+    re-announces a new one); the common single-MAP case is one init in
+    front of the first segment. initRange marks a BYTERANGE init (a
+    slice of a shared init file) for the Range fetch below. */
+function hlsSegmentsWithInit(plan) {
+	const out = [];
+	let lastInitKey = null;
+	for (const seg of (plan && plan.segments) || []) {
+		const init = seg && seg.init;
+		if (init && init.url) {
+			const key = init.url + '@' + (init.offset || 0) + '/' + (init.size || 0);
+			if (key !== lastInitKey) {
+				out.push({
+					url: init.url,
+					size: init.size || 0,
+					duration: 0,
+					initRange: init.size
+						? { start: init.offset || 0, end: (init.offset || 0) + (init.size || 0) - 1 }
+						: null,
+				});
+				lastInitKey = key;
+			}
+		}
+		out.push(seg);
+	}
+	return out;
+}
+
 /** Resolve a variant to { url, segments }: an hls-master variant's media
     playlist is fetched for its segments; hls-media / dash plans already
     carry them; a 'file' plan is the single URL itself. */
@@ -1363,16 +1416,18 @@ async function resolveVariantPlan(manifest, variant, cancelFlag) {
 		return { url: variant.url, segments };
 	}
 	if (plan.kind === 'hls-media') {
-		return { url: variant.url, segments: plan.segments || [] };
+		// CMAF HLS: the EXT-X-MAP init segment must lead too (same rule
+		// as DASH — without the moov the file will not play).
+		return { url: variant.url, segments: hlsSegmentsWithInit(plan) };
 	}
 	if (plan.kind === 'hls-variant' && plan.url) {
 		const inner = await fetchAndParseManifest(plan.url, cancelFlag);
 		if (inner.type === 'hls-media') {
-			return { url: variant.url, segments: (inner.variants[0] && inner.variants[0].plan.segments) || [] };
+			return { url: variant.url, segments: hlsSegmentsWithInit(inner.variants[0] && inner.variants[0].plan) };
 		}
 		const innerVariant = pickVariant(inner, 'auto');
 		if (innerVariant && innerVariant.plan && innerVariant.plan.kind === 'hls-media') {
-			return { url: variant.url, segments: innerVariant.plan.segments || [] };
+			return { url: variant.url, segments: hlsSegmentsWithInit(innerVariant.plan) };
 		}
 		return { url: variant.url, segments: [{ url: plan.url, size: 0 }] };
 	}
@@ -1416,6 +1471,11 @@ async function downloadSegmentList(segments, total, report, cancelFlag) {
 				credentials: 'include',
 				cache: 'no-store',
 				signal: (cancelFlag && cancelFlag.signal) || undefined,
+				// A #EXT-X-MAP with BYTERANGE is a slice of a shared init
+				// file: fetch only that slice.
+				headers: segments[i].initRange
+					? { Range: `bytes=${segments[i].initRange.start}-${segments[i].initRange.end}` }
+					: undefined,
 			});
 		} catch (e) {
 			if (cancelFlag && cancelFlag.cancelled) throw canceled();

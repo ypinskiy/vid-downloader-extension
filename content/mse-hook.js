@@ -8,9 +8,61 @@
 	if (window[TAG] === 'installed') return;
 	window[TAG] = 'installed';
 
-	const post = (payload) => {
+	/* The content script (isolated world) registers its message listener
+	   at document_idle — a fast real player appends the init segment and
+	   the first chunks BEFORE that (hls.js on a CDN: milliseconds after
+	   load). A post delivered before the listener exists is gone for
+	   good (a lost SourceBuffer type = a row with no audio badge; a lost
+	   init append = a capture with no moov that will not play). So: hold
+	   posts in a bounded queue until the content script announces itself
+	   (it sets the data-pv-ready attribute and posts `pv-ready`), then
+	   flush in order. The cap and the timeout are the safety nets for a
+	   content script that never comes (blocked injection, an early
+	   script error): deliver what we have rather than hold it forever. */
+	let csReady = false;
+	const pending = [];
+	let pendingBytes = 0;
+	const PENDING_CAP_BYTES = 32 * 1024 * 1024;
+
+	const csReadyNow = () => {
+		try {
+			return !!(document.documentElement && document.documentElement.getAttribute('data-pv-ready') === '1');
+		} catch { return false; }
+	};
+
+	const postNow = (payload) => {
 		try { window.postMessage({ __pv: TAG, ...payload }, '*'); } catch { }
 	};
+
+	const flushPending = () => {
+		while (pending.length) postNow(pending.shift());
+		pendingBytes = 0;
+	};
+
+	const post = (payload) => {
+		if (csReady || csReadyNow()) {
+			csReady = true;
+			postNow(payload);
+			return;
+		}
+		pending.push(payload);
+		pendingBytes += (payload.data && payload.data.byteLength) || 0;
+		if (pendingBytes > PENDING_CAP_BYTES) flushPending();
+	};
+
+	try {
+		// The content script's ready announcement — the one message the
+		// hook listens for (it travels the other way: isolated world to
+		// main world, same window event dispatch).
+		window.addEventListener('message', (event) => {
+			if (event && event.source === window && event.data &&
+				event.data.__pv === TAG && event.data.type === 'pv-ready') {
+				csReady = true;
+				flushPending();
+			}
+		});
+		setTimeout(() => { if (pending.length) { csReady = true; flushPending(); } }, 20000);
+	} catch { /* the direct post path still works; worst case is the old race */ }
 
 	const urlByMediaSource = new Map();
 	// SourceBuffer -> blob URL. Keyed by the SourceBuffer object itself

@@ -197,6 +197,20 @@
 
 	window.addEventListener('message', onMseMessage);
 
+	/* Announce readiness to the MAIN-world hook (mse-hook.js): its posts
+	   made BEFORE this listener existed (the SourceBuffer type, the FIRST
+	   appended segments — a CMAF stream's init among them) sit in its
+	   queue instead of being delivered into the void — a fast player
+	   appends well before document_idle (a heavy page delays this very
+	   injection). The attribute is the synchronous half of the handshake
+	   (a hook post that sees it goes direct and is therefore safe — this
+	   listener is already registered); the message is what flushes the
+	   queue. Order matters: listener first, then the announcement. */
+	try {
+		if (document.documentElement) document.documentElement.setAttribute('data-pv-ready', '1');
+		window.postMessage({ __pv: HOOK_TAG, type: 'pv-ready' }, '*');
+	} catch { /* no DOM in this sandbox: the hook's timeout flush still covers it */ }
+
 	/* ---------- video state (kept fresh here, rendered by the popup) ----------
 	   The list is built at page load and whenever the video set changes, so
 	   the popup only has to render. Each <video> gets a stable ID on first
