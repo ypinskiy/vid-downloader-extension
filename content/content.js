@@ -248,12 +248,151 @@
 		return entry;
 	}
 
+	/* ---------- shadow-DOM traversal + mutation watching ----------
+	   A <video> inside an OPEN shadow root is invisible to both the
+	   document.querySelectorAll() list above and the document's
+	   MutationObserver (mutations inside a shadow tree never cross the
+	   boundary). Closed shadow roots are sealed away from scripts by
+	   design — el.shadowRoot is null — so no extension, this one
+	   included, can ever see a player hidden in a closed root; only open
+	   roots are reachable.
+
+	   The plan: the walk below finds every open shadow root and gives each
+	   one its OWN MutationObserver (same rules as the document's), so a
+	   player that appears, changes src, or leaves inside a shadow tree
+	   refreshes the list exactly like one in the light DOM. The existence
+	   of a shadow root itself cannot be observed from outside —
+	   attachShadow() changes no light-DOM node or attribute — so a light
+	   periodic re-walk discovers roots attached after the last walk and
+	   adopts them; once adopted, their own observer drives the rest. */
+	const shadowObservers = new Map(); // open shadow root -> MutationObserver
+
+	const videoInNode = (n) =>
+		n.nodeType === 1 && (
+			(n.matches && n.matches('video')) ||
+			(n.querySelector && n.querySelector('video')) ||
+			(n.shadowRoot && n.shadowRoot.querySelector && n.shadowRoot.querySelector('video'))
+		);
+
+	const onMutations = (mutations) => {
+		for (const m of mutations) {
+			if (m.type === 'attributes') {
+				// Only a <video>'s own src change matters here (the observer
+				// sees every src= mutation on the page, incl. <script>).
+				if (m.target && m.target.matches && m.target.matches('video')) notifyChange();
+				return;
+			}
+			const touched = (nodes) => Array.from(nodes).some(videoInNode);
+			if ((m.addedNodes && touched(m.addedNodes)) || (m.removedNodes && touched(m.removedNodes))) {
+				notifyChange();
+				return;
+			}
+		}
+	};
+
+	function observeShadowRoot(sr) {
+		if (!sr || shadowObservers.has(sr) || typeof MutationObserver === 'undefined') return;
+		const obs = new MutationObserver(onMutations);
+		shadowObservers.set(sr, obs);
+		try {
+			obs.observe(sr, {
+				childList: true,
+				subtree: true,
+				attributes: true,
+				attributeFilter: ['src'],
+			});
+		} catch {
+			shadowObservers.delete(sr);
+		}
+	}
+
+	let docObserver = null;
+	function observeDocument() {
+		if (docObserver || typeof MutationObserver === 'undefined' || !document.documentElement) return;
+		docObserver = new MutationObserver(onMutations);
+		docObserver.observe(document.documentElement, {
+			childList: true,
+			subtree: true,
+			attributes: true,
+			attributeFilter: ['src'],
+		});
+	}
+
+	function disconnectObservers() {
+		if (docObserver) {
+			try { docObserver.disconnect(); } catch { }
+			docObserver = null;
+		}
+		for (const obs of shadowObservers.values()) {
+			try { obs.disconnect(); } catch { }
+		}
+		shadowObservers.clear();
+	}
+
+	/** Every <video> in this frame: the light DOM plus every reachable
+	    open shadow root (nested ones included — the walk descends into
+	    each root it finds). The walk adopts any shadow root it descends
+	    into, so that tree's later mutations refresh the list too. */
+	function allVideos() {
+		const out = [];
+		const collect = (root) => {
+			if (!root || typeof root.querySelectorAll !== 'function') return;
+			for (const v of root.querySelectorAll('video')) out.push(v);
+			const els = root.querySelectorAll('*');
+			for (let i = 0; i < els.length; i++) {
+				const sr = els[i].shadowRoot;
+				if (sr) {
+					observeShadowRoot(sr);
+					collect(sr);
+				}
+			}
+		};
+		collect(document);
+		return out;
+	}
+
+	/** Shadow roots attached after the last walk are invisible to the
+	    document observer (see above), so a light periodic re-walk is the
+	    thing that finds them. It also prunes observers on shadow roots
+	    whose host has left the tree (a dead root would observe forever). */
+	const SHADOW_SCAN_MS = 2000;
+	setInterval(() => {
+		if (siteBlocked) return;
+		let adopted = false;
+		const collect = (root) => {
+			if (!root || typeof root.querySelectorAll !== 'function') return;
+			const els = root.querySelectorAll('*');
+			for (let i = 0; i < els.length; i++) {
+				const sr = els[i].shadowRoot;
+				if (sr) {
+					if (!shadowObservers.has(sr)) {
+						observeShadowRoot(sr);
+						adopted = true;
+					}
+					collect(sr);
+				}
+			}
+		};
+		collect(document);
+		for (const [sr, obs] of [...shadowObservers]) {
+			const host = sr.host;
+			if (!host || !host.isConnected) {
+				try { obs.disconnect(); } catch { }
+				shadowObservers.delete(sr);
+			}
+		}
+		if (adopted) {
+			refreshVideoState();
+			notifyChange();
+		}
+	}, SHADOW_SCAN_MS);
+
 	/** Rebuild/refresh every entry from the live DOM. Called at page load,
 	    when the video set changes, and before every list response. */
 	function refreshVideoState() {
 		let index = 0;
 		const seen = new Set();
-		for (const video of document.querySelectorAll('video')) {
+		for (const video of allVideos()) {
 			index++;
 			const entry = entryFor(video);
 			seen.add(entry.id);
@@ -558,6 +697,30 @@
 		return typeof cls === 'string' && cls.split(/\s+/).some(tokenOk);
 	}
 
+	/** The tree `node` lives in: its shadow root when it is inside one,
+	    otherwise the document. treeDistance can only measure WITHIN one
+	    tree, so the candidate searches below run per tree. */
+	function treeRootOf(node) {
+		let root = null;
+		try { root = node.getRootNode ? node.getRootNode() : null; } catch { root = null; }
+		return (root && root !== document && typeof root.querySelectorAll === 'function') ? root : document;
+	}
+
+	/** The light-DOM anchor of `video`: itself when it is in the document,
+	    otherwise the topmost shadow host. A light-DOM heading or link is
+	    measured against that host — a "Now playing" heading above a player
+	    component is still a plausible name for the video inside it. */
+	function lightAnchorOf(video) {
+		let anchor = video;
+		let root = treeRootOf(video);
+		let guard = 0;
+		while (root !== document && root && root.host && guard++ < 64) {
+			anchor = root.host;
+			root = treeRootOf(anchor);
+		}
+		return anchor;
+	}
+
 	function collectTitleCandidates(video) {
 		const W = TITLE_WEIGHTS;
 		const cands = [];
@@ -584,7 +747,13 @@
 
 		if (video.id) {
 			let label = null;
-			try { label = document.querySelector(`label[for="${CSS.escape(video.id)}"]`); } catch { }
+			// The label sits in the video's own tree (for a shadow-DOM
+			// player that is its shadow root); the document is a fallback.
+			const scope = treeRootOf(video);
+			try { label = scope.querySelector(`label[for="${CSS.escape(video.id)}"]`); } catch { label = null; }
+			if (!label) {
+				try { label = document.querySelector(`label[for="${CSS.escape(video.id)}"]`); } catch { label = null; }
+			}
 			if (label) {
 				const dist = treeDistance(video, label);
 				if (Number.isFinite(dist)) {
@@ -601,61 +770,78 @@
 				? W.rectCloseness(rectGap(r, vRect)) : 0;
 		};
 
-		// 2. Nearby links. A link pointing at the video's own file is the
-		//    name the page gives the file -> extra high; other link texts
-		//    are weak candidates the popup's similarity bonuses can promote.
+		// The search trees, in relevance order: the video's own tree FIRST
+		// (for a shadow-DOM player that is its shadow root — its labels,
+		// headings and links are its siblings there, and treeDistance can
+		// only measure within one tree), then — when the video is in a
+		// shadow tree — the document, measured from the topmost shadow
+		// host (a light-DOM heading above the player component still names
+		// the video). A light-DOM video has exactly one tree: the
+		// document, so this is a single pass.
+		const trees = [[treeRootOf(video), video]];
+		const anchor = lightAnchorOf(video);
+		if (anchor !== video) trees.push([document, anchor]);
+
 		const src = resolveSrc(video);
-		for (const a of document.querySelectorAll('a[href]')) {
-			const dist = treeDistance(video, a);
-			if (!Number.isFinite(dist) || dist > MAX_HEADING_DIST) continue;
-			const w = (linkTargetsSameFile(a.href, src) ? W.related : W.link)
-				+ (sideOf(video, a) === 'above' ? W.above : W.below)
-				+ W.treeCloseness(dist)
-				+ rectBonus(a);
-			push(a.textContent, w);
-		}
+		for (const [tree, origin] of trees) {
+			// 2. Nearby links. A link pointing at the video's own file is
+			//    the name the page gives the file -> extra high; other link
+			//    texts are weak candidates the popup's similarity bonuses
+			//    can promote.
+			for (const a of tree.querySelectorAll('a[href]')) {
+				const dist = treeDistance(origin, a);
+				if (!Number.isFinite(dist) || dist > MAX_HEADING_DIST) continue;
+				const w = (linkTargetsSameFile(a.href, src) ? W.related : W.link)
+					+ (sideOf(video, a) === 'above' ? W.above : W.below)
+					+ W.treeCloseness(dist)
+					+ rectBonus(a);
+				push(a.textContent, w);
+			}
 
-		// 3. Nearby headings, wherever they sit relative to the player.
-		for (const h of document.querySelectorAll('h1, h2, h3, h4, h5, h6')) {
-			const level = Number(h.tagName[1]);
-			const dist = treeDistance(video, h);
-			if (!Number.isFinite(dist) || dist > MAX_HEADING_DIST) continue;
+			// 3. Nearby headings, wherever they sit relative to the player.
+			for (const h of tree.querySelectorAll('h1, h2, h3, h4, h5, h6')) {
+				const level = Number(h.tagName[1]);
+				const dist = treeDistance(origin, h);
+				if (!Number.isFinite(dist) || dist > MAX_HEADING_DIST) continue;
 
-			const above = sideOf(video, h) === 'above';
-			let w = (W.level[level] || 40)
-				+ (above ? W.above : W.below)
-				+ W.treeCloseness(dist)
-				+ rectBonus(h);
+				const above = sideOf(video, h) === 'above';
+				let w = (W.level[level] || 40)
+					+ (above ? W.above : W.below)
+					+ W.treeCloseness(dist)
+					+ rectBonus(h);
 
-			// A heading in the video's own container labels the video only
-			// when it sits ABOVE it (a "Now playing" caption). A heading
-			// below the video is content that follows the player (a "More
-			// files in this album" section heading), not a name for the
-			// video — so no association bonus. Level + position therefore
-			// stay the hard ordering: an above h1 always beats a below h2.
-			if (inVideoContainer(video, h) && above) w += W.related;
-			push(h.textContent, w);
-		}
+				// A heading in the video's own container labels the video
+				// only when it sits ABOVE it (a "Now playing" caption). A
+				// heading below the video is content that follows the
+				// player (a "More files in this album" section heading),
+				// not a name for the video — so no association bonus.
+				// Level + position therefore stay the hard ordering: an
+				// above h1 always beats a below h2.
+				if (inVideoContainer(video, h) && above) w += W.related;
+				push(h.textContent, w);
+			}
 
-		// 4. Elements that name themselves as a title: an id or class token
-		//    in the "video-title" / "player-title" family. Scored EXACTLY
-		//    like an h1 heading — the page itself labels the element as the
-		//    video's title, so it also earns the container association
-		//    bonus when it sits above the video inside the video's own
-		//    container; position / closeness decide the rest.
-		for (const el of document.querySelectorAll(
-			'[id*="title" i], [class*="title" i], [id*="heading" i], [class*="heading" i], [id*="headline" i], [class*="headline" i]'
-		)) {
-			if (!titleLike(el)) continue; // word-level re-check: "subtitle" no
-			const dist = treeDistance(video, el);
-			if (!Number.isFinite(dist) || dist > MAX_HEADING_DIST) continue;
-			const above = sideOf(video, el) === 'above';
-			let w = W.level[1]
-				+ (above ? W.above : W.below)
-				+ W.treeCloseness(dist)
-				+ rectBonus(el);
-			if (inVideoContainer(video, el) && above) w += W.related;
-			push(el.textContent, w);
+			// 4. Elements that name themselves as a title: an id or class
+			//    token in the "video-title" / "player-title" family.
+			//    Scored EXACTLY like an h1 heading — the page itself labels
+			//    the element as the video's title, so it also earns the
+			//    container association bonus when it sits above the video
+			//    inside the video's own container; position / closeness
+			//    decide the rest.
+			for (const el of tree.querySelectorAll(
+				'[id*="title" i], [class*="title" i], [id*="heading" i], [class*="heading" i], [id*="headline" i], [class*="headline" i]'
+			)) {
+				if (!titleLike(el)) continue; // word-level re-check: "subtitle" no
+				const dist = treeDistance(origin, el);
+				if (!Number.isFinite(dist) || dist > MAX_HEADING_DIST) continue;
+				const above = sideOf(video, el) === 'above';
+				let w = W.level[1]
+					+ (above ? W.above : W.below)
+					+ W.treeCloseness(dist)
+					+ rectBonus(el);
+				if (inVideoContainer(video, el) && above) w += W.related;
+				push(el.textContent, w);
+			}
 		}
 
 		// The same name twice? Keep only the highest-rated occurrence.
@@ -706,7 +892,10 @@
 
 	function drawEntryThumbnail(entry) {
 		const video = entry.el;
-		if (!document.contains(video) || video.readyState < 2) return; // HAVE_CURRENT_DATA
+		// isConnected (not document.contains): a player inside an open
+		// shadow root is connected even though it is not a child of the
+		// document element.
+		if (!video.isConnected || video.readyState < 2) return; // HAVE_CURRENT_DATA
 		const dataUrl = tryDrawFrame(video);
 		if (dataUrl && !entry.thumbnail) {
 			entry.thumbnail = dataUrl;
@@ -900,29 +1089,7 @@
 		}
 	}
 
-	const observer = new MutationObserver((mutations) => {
-		for (const m of mutations) {
-			if (m.type === 'attributes') {
-				// Only a <video>'s own src change matters here (the observer
-				// sees every src= mutation on the page, incl. <script>).
-				if (m.target && m.target.matches && m.target.matches('video')) notifyChange();
-				return;
-			}
-			const touched = (nodes) => Array.from(nodes).some(
-				(n) => n.nodeType === 1 && (n.matches && n.matches('video')) || (n.querySelector && n.querySelector('video'))
-			);
-			if ((m.addedNodes && touched(m.addedNodes)) || (m.removedNodes && touched(m.removedNodes))) {
-				notifyChange();
-				return;
-			}
-		}
-	});
-	observer.observe(document.documentElement, {
-		childList: true,
-		subtree: true,
-		attributes: true,
-		attributeFilter: ['src'],
-	});
+	observeDocument(); // light-DOM mutations refresh the list (shadow roots get their own)
 
 	/* ---------- site blocklist (from the settings page) ----------
 	   On a blocked site the extension is off: no list, no badge, no
@@ -952,7 +1119,7 @@
 			// to the extension, and clear what we have already collected
 			// — including the disk capture files (no captured data may
 			// outlive a blocked page).
-			try { observer.disconnect(); } catch { }
+			disconnectObservers();
 			try { window.removeEventListener('message', onMseMessage); } catch { }
 			teardownAllCaptures().catch(() => { });
 			for (const entry of videoState.values()) cancelThumbWait(entry);
@@ -961,15 +1128,12 @@
 			// before this answer did.
 			try { chrome.runtime.sendMessage({ type: 'videosChanged', count: 0 }).catch(() => { }); } catch { }
 		} else {
-			// Re-arm (the site was unblocked while this page was open).
+			// Re-arm (the site was unblocked while this page was open): the
+			// document observer comes back, and the next refresh re-adopts
+			// every shadow root that still exists.
 			try {
 				window.addEventListener('message', onMseMessage);
-				observer.observe(document.documentElement, {
-					childList: true,
-					subtree: true,
-					attributes: true,
-					attributeFilter: ['src'],
-				});
+				observeDocument();
 			} catch { }
 			refreshVideoState();
 			notifyChange();
@@ -1736,7 +1900,22 @@
 		document.addEventListener('contextmenu', (event) => {
 			// Walk up from the exact target: players wrap the <video> in
 			// overlays, and the right-click can land on any of them.
-			let el = event && event.target;
+			// composedPath() reaches through the shadow boundary — for a
+			// video inside a shadow root, event.target is retargeted to the
+			// shadow host as seen from the document, but the path still
+			// carries the real element — and it also gives the whole
+			// ancestor chain in one go.
+			let target = event && event.target;
+			if (event && typeof event.composedPath === 'function') {
+				const path = event.composedPath();
+				for (const el of path) {
+					if (el && el.nodeType === 1 && el.tagName === 'VIDEO') {
+						target = el;
+						break;
+					}
+				}
+			}
+			let el = target;
 			while (el && el.nodeType === 1) {
 				if (el.tagName === 'VIDEO') {
 					contextMark = { entry: entryFor(el), t: Date.now() };

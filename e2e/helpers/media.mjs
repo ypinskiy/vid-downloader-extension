@@ -334,6 +334,39 @@ function makePages(A) {
 		<h1>Documentary about birds</h1>
 		<div class="subtitle">A very misleading label</div>
 		<video id="v1" controls src="/media/video-withaudio.mp4" width="360"></video>`);
+
+	// Shadow-DOM players (the extension must discover <video> elements in
+	// OPEN shadow roots, not just the light DOM):
+	//   host1 — the player's <video> lives in an open shadow root present
+	//           from page load (the content script's initial walk finds it),
+	//           labelled by a .player-title INSIDE the shadow tree;
+	//   host2 — bare at load; the TEST attaches its shadow root + player
+	//           AFTER the first scan (attachShadow changes no light-DOM
+	//           node, so only the periodic shadow re-walk can find it);
+	//   host3 — the shadow root exists from load but is EMPTY; the TEST
+	//           appends the player into it later (the shadow root's own
+	//           MutationObserver must catch the addition).
+	// Closed shadow roots are sealed away from scripts by design — no
+	// extension can see them — so they are not part of the fixtures.
+	write('shadow.html', 'Shadow DOM video page', `
+		<h1>Shadow DOM players</h1>
+		<div id="host1"></div>
+		<div id="host2"></div>
+		<div id="host3"></div>
+		<script>
+		(function () {
+			function player() {
+				return '<div class="player-wrap">' +
+					'<div class="player-title">Shadow Stream One</div>' +
+					'<video controls width="360" src="/media/video-withaudio.mp4"></video>' +
+					'</div>';
+			}
+			var sr1 = document.getElementById('host1').attachShadow({ mode: 'open' });
+			sr1.innerHTML = player();
+			var sr3 = document.getElementById('host3').attachShadow({ mode: 'open' });
+			sr3.innerHTML = '<div class="player-wrap"></div>';
+		})();
+		</script>`);
 }
 
 /** Generate every media asset; returns the assets dir. */
