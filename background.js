@@ -14,6 +14,15 @@ if (typeof importScripts === 'function') {
 if (typeof importScripts === 'function') {
 	try { importScripts('shared/i18n.js'); } catch (e) { console.warn('[video-dl bg] i18n failed to load:', e); }
 }
+
+/* fMP4 duration patching — shared/fmp4.js attaches PageVideoDlFmp4 to
+   globalThis. A CMAF/DASH init segment's moov is often written with zero
+   durations (the file plays but shows "no length"); this writes the
+   stream's real duration into it. Guarded: the download must keep working
+   if the file is missing (the save then just lacks a length, as before). */
+if (typeof importScripts === 'function') {
+	try { importScripts('shared/fmp4.js'); } catch (e) { console.warn('[video-dl bg] fmp4 failed to load:', e); }
+}
 const I18N = (typeof globalThis !== 'undefined' ? globalThis : self).PageVideoDlI18n || null;
 const T = (key, fallback, subs) => {
 	if (I18N && typeof I18N.t === 'function') {
@@ -1511,6 +1520,18 @@ async function downloadSegmentList(segments, total, report, cancelFlag) {
 		if (report) report(received, total);
 	}
 	if (!received) throw new Error(T('errEmptyBody', 'The video returned an empty body.'));
+	// CMAF/DASH: the init (the FIRST part) carries the moov, and a live
+	// muxer writes its durations as zero — the file plays but every player
+	// and the OS property panel report "no length". Write the stream's real
+	// total (the segments' declared durations) into it. No-op for a TS
+	// stream (no moov) or when no duration is known.
+	const totalSeconds = (segments || []).reduce((n, s) => n + (Number(s && s.duration) || 0), 0);
+	if (totalSeconds > 0 && parts.length) {
+		try {
+			const fmp4 = (typeof globalThis !== 'undefined' ? globalThis : self).PageVideoDlFmp4;
+			if (fmp4 && typeof fmp4.patchDuration === 'function') fmp4.patchDuration(parts[0], totalSeconds);
+		} catch { /* best-effort: the save still proceeds, just without a length */ }
+	}
 	return { blob: new Blob(parts, { type: mime }), mime };
 }
 

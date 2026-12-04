@@ -201,15 +201,19 @@ function makeCmaf(dir) {
 		'#EXT-X-INDEPENDENT-SEGMENTS\n' +
 		'#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=320x180,CODECS="avc1.4d001f,mp4a.40.2"\n' +
 		'media.m3u8\n');
+	// The EXTINF values sum to the stream's REAL length (~3.02 s for the
+	// current fragments): the product writes that total into the init's
+	// moov durations, and the test asserts the saved file's reported
+	// length matches it (a live muxer leaves those at zero -> "no length").
 	fs.writeFileSync(path.join(dir, 'media.m3u8'),
 		'#EXTM3U\n' +
 		'#EXT-X-VERSION:7\n' +
 		'#EXT-X-TARGETDURATION:4\n' +
 		'#EXT-X-MEDIA-SEQUENCE:0\n' +
 		'#EXT-X-MAP:URI="/mse/init.mp4"\n' +
-		'#EXTINF:2.000000,\n' +
+		'#EXTINF:2.023242,\n' +
 		'/mse/seg-1.m4s\n' +
-		'#EXTINF:2.000000,\n' +
+		'#EXTINF:1.000000,\n' +
 		'/mse/seg-2.m4s\n' +
 		'#EXT-X-ENDLIST\n');
 }

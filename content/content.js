@@ -1489,8 +1489,16 @@
 	    identity as the player's own segment requests — the hotlink gate
 	    the worker's fetch fails passes here), its body read streaming in
 	    slices. A BYTERANGE init (an #EXT-X-MAP slice of a shared init
-	    file) fetches only that slice, like the worker's path. */
+	    file) fetches only that slice, like the worker's path.
+
+	    The FIRST segment is the init (ftyp+moov): a live muxer writes the
+	    moov's durations as zero, so the save would play but show "no
+	    length". It is buffered whole (it is small) and the stream's real
+	    duration is written into it before the bytes ship — the same rule
+	    the worker's path applies. */
 	async function* segmentSlices(segments) {
+		const totalSeconds = (segments || []).reduce((n, s) => n + (Number(s && s.duration) || 0), 0);
+		let didInit = false;
 		for (const seg of segments) {
 			if (!seg || typeof seg.url !== 'string') continue;
 			const rangeHeaders = seg.initRange
@@ -1503,6 +1511,19 @@
 				res = await fetch(seg.url, { cache: 'no-store', headers: rangeHeaders });
 			}
 			if (!res.ok) throw new Error(`Segment fetch failed: HTTP ${res.status}`);
+			if (!didInit) {
+				didInit = true;
+				const buf = await res.arrayBuffer();
+				const u8 = new Uint8Array(buf);
+				if (totalSeconds > 0) {
+					try {
+						const fmp4 = (typeof globalThis !== 'undefined' ? globalThis : window).PageVideoDlFmp4;
+						if (fmp4 && typeof fmp4.patchDuration === 'function') fmp4.patchDuration(u8, totalSeconds);
+					} catch { /* best-effort: the save still ships, just without a length */ }
+				}
+				if (u8.byteLength) yield u8;
+				continue;
+			}
 			if (res.body && typeof res.body.getReader === 'function') {
 				const reader = res.body.getReader();
 				for (;;) {
