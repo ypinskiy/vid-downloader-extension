@@ -8,6 +8,16 @@
      with a delay between them (pause/resume / cancel window).
    - /cd?file=NAME — serves the file under a FORCED server name
      (Content-Disposition: attachment; filename="server-forced-name.mp4").
+   - /gated/<path> — HOTLINK GATE: serves the file under assets/gated/
+     only when the request's Referer comes from THIS server's host (the
+     page's own requests pass; an extension-context fetch with no page
+     Referer gets a 403 — the "plays fine, downloads 403" field case).
+   - /gatedhdr/<path> — HEADER GATE: serves assets/gatedhdr/ only when
+     the request carries x-stream-token: test-token (the player's own
+     fetches pass; plain page/worker fetches get a 403 — the case where
+     NO re-fetch can work and only the captured bytes can).
+     Both log every hit ({ p, ref, tok, status }) to the shared state
+     file so tests can assert WHICH identity made each request.
    - /denied — always 403. /gone — always 404.
    - /status — JSON of the last observed counter file. */
 import http from 'node:http';
@@ -61,11 +71,56 @@ function serveFile(req, res, file, extraHeaders = {}) {
 	res.end(data);
 }
 
+/** Append one hit to the shared state file's gatedLog (capped), the
+    same shared-file pattern /denied and /flaky use. */
+function logGateHit(stateFile, entry) {
+	try {
+		let st = {};
+		if (fs.existsSync(stateFile)) st = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+		if (!Array.isArray(st.gatedLog)) st.gatedLog = [];
+		st.gatedLog.push(entry);
+		if (st.gatedLog.length > 40) st.gatedLog = st.gatedLog.slice(-40);
+		fs.writeFileSync(stateFile, JSON.stringify(st));
+	} catch { /* a log failure must never break a request */ }
+}
+
+/** Serve assets/<dir>/<rel> through an access gate: `allowed(req)` is
+    true for the page's own identity (its Referer / a custom header),
+    false for a bare extension-context fetch. A refused request is a 403
+    (the field case the extension must survive); an allowed one gets
+    full Range support like every other file. Every hit is logged so a
+    test can assert which identity made which request. */
+function gatedHandler(req, res, assetsDir, stateFile, dir, allowed) {
+	const rel = decodeURIComponent(new URL(req.url, 'http://localhost').pathname
+		.replace(new RegExp(`^/${dir}/?`), ''));
+	const file = path.resolve(assetsDir, dir, rel);
+	const entry = (status) => ({
+		d: dir,
+		p: `/${dir}/${rel}`,
+		ref: !!req.headers.referer,
+		tok: req.headers['x-stream-token'] === 'test-token',
+		status,
+	});
+	if (!fs.existsSync(file)) {
+		logGateHit(stateFile, entry(404));
+		res.writeHead(404, { 'Access-Control-Allow-Origin': '*' });
+		return res.end('Not Found');
+	}
+	if (!allowed(req)) {
+		logGateHit(stateFile, entry(403));
+		res.writeHead(403, { 'Access-Control-Allow-Origin': '*' });
+		return res.end('Forbidden');
+	}
+	logGateHit(stateFile, entry(req.headers.range ? 206 : 200));
+	return serveFile(req, res, file);
+}
+
 /** @param {{ assetsDir: string, stateFile: string, port?: number }} opts
     @returns {Promise<{ server, port, url, close(): Promise<void> }>} */
 export function startServer({ assetsDir, stateFile, port = 0 }) {
 	const server = http.createServer((req, res) => {
 		const u = new URL(req.url, 'http://localhost');
+		const host = u.host;
 		const send = (code, body, headers = {}) => {
 			res.writeHead(code, { 'Access-Control-Allow-Origin': '*', ...headers });
 			res.end(body);
@@ -140,6 +195,36 @@ export function startServer({ assetsDir, stateFile, port = 0 }) {
 				return serveFile(req, res, target, {
 					'Content-Disposition': 'attachment; filename="server-forced-name.mp4"',
 				});
+			}
+
+			// HOTLINK GATE: the page's own requests (their Referer names
+			// this server's own origin) pass; a bare extension-context
+			// fetch has no page Referer and is refused — the "plays fine,
+			// downloads 403" case. The extension's page-context fetch
+			// must be the one that gets through. The Referer's host is
+			// compared to the request's OWN Host header (localhost and
+			// 127.0.0.1 are treated as the same loopback origin: the
+			// page's origin and the test's base URL may name it either
+			// way).
+			if (u.pathname.startsWith('/gated/')) {
+				return gatedHandler(req, res, assetsDir, stateFile, 'gated',
+					(r) => {
+						const ref = String(r.headers.referer || '');
+						const m = /^https?:\/\/([^\/:?#]+)/.exec(ref);
+						if (!m) return false;
+						let a = m[1].split(':')[0].toLowerCase();
+						let b = String(r.headers.host || '').split(':')[0].toLowerCase();
+						const loop = new Set(['localhost', '127.0.0.1', '::1']);
+						return (loop.has(a) && loop.has(b)) || (a === b);
+					});
+			}
+			// HEADER GATE: only requests carrying the player's token pass
+			// — NO plain re-fetch (page or worker) can work, so a stream
+			// row on this gate is downloadable ONLY through the captured
+			// bytes the player itself fetched.
+			if (u.pathname.startsWith('/gatedhdr/')) {
+				return gatedHandler(req, res, assetsDir, stateFile, 'gatedhdr',
+					(r) => r.headers['x-stream-token'] === 'test-token');
 			}
 
 			if (u.pathname === '/' || u.pathname === '') {

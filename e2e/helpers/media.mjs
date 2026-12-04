@@ -214,6 +214,18 @@ function makeCmaf(dir) {
 		'#EXT-X-ENDLIST\n');
 }
 
+/** Copy an already-generated tree into a GATED one (same relative
+    references, so the playlists need no rewriting): the /gated/ and
+    /gatedhdr/ server gates refuse every request that is not the page's
+    own, so these copies are the "server side" of the field cases. */
+function copyTree(srcDir, dstDir) {
+	fs.mkdirSync(dstDir, { recursive: true });
+	for (const f of fs.readdirSync(srcDir)) {
+		const s = path.join(srcDir, f);
+		if (fs.statSync(s).isFile()) fs.copyFileSync(s, path.join(dstDir, f));
+	}
+}
+
 function makePages(A) {
 	const pages = path.join(A, 'pages');
 	fs.mkdirSync(pages, { recursive: true });
@@ -273,6 +285,67 @@ function makePages(A) {
 		<video id="v1" controls width="360">
 			<source src="/cmaf/master.m3u8" type="application/vnd.apple.mpegurl">
 		</video>`);
+
+	// HOTLINK GATE (the "plays fine, downloads 403" field case): the
+	// manifest AND the segments are served only to requests whose
+	// Referer carries this server's host. The page's own fetches pass;
+	// a bare extension-context (worker) fetch has no page Referer and is
+	// refused. The extension's download must therefore fetch the
+	// manifest and segments in the PAGE's context — the only identity
+	// the gate accepts.
+	write('gated-hls.html', 'Gated HLS page', `
+		<h1>Gated HLS stream</h1>
+		<video id="v1" controls width="360">
+			<source src="/gated/hls/master.m3u8" type="application/vnd.apple.mpegurl">
+		</video>`);
+
+	// HEADER GATE (the capture-only case): the player fetches its
+	// segments with a custom token header, so the stream plays — and the
+	// extension's hook captures those appended bytes — but NO plain
+	// re-fetch (page or worker) can work: they lack the token. A row on
+	// this gate (it also lists a gated manifest, so the download is
+	// routed through the manifest path first) is downloadable ONLY via
+	// the capture: the extension must fall back to capturing what the
+	// player itself fetched.
+	write('gatedhdr-mse.html', 'Gated header MSE page', `
+		<h1>Gated header MSE stream</h1>
+		<video id="v1" controls muted width="360">
+			<source src="/gatedhdr/hls/master.m3u8" type="application/vnd.apple.mpegurl">
+		</video>
+		<script>
+		(function () {
+			var v = document.getElementById('v1');
+			var urls = ['/gatedhdr/mse/init.mp4', '/gatedhdr/mse/seg-1.m4s', '/gatedhdr/mse/seg-2.m4s'];
+			function attach(sb) {
+				var i = 0;
+				function next() {
+					if (i >= urls.length) { v.play().catch(function () {}); return; }
+					fetch(urls[i++], { headers: { 'x-stream-token': 'test-token' } })
+						.then(function (r) { return r.arrayBuffer(); })
+						.then(function (b) { sb.appendBuffer(b); })
+						.catch(function () {});
+				}
+				sb.addEventListener('updateend', next);
+				next();
+			}
+			function openWith(mime) {
+				var ms = new MediaSource();
+				v.src = URL.createObjectURL(ms);
+				ms.addEventListener('sourceopen', function () {
+					try { attach(ms.addSourceBuffer(mime)); }
+					catch (e) { if (mime.indexOf('codecs=') !== -1) openWith('video/mp4'); }
+				});
+			}
+			function whenIdle(fn) {
+				if (document.readyState === 'loading') {
+					document.addEventListener('DOMContentLoaded', function () { setTimeout(fn, 500); });
+				} else {
+					setTimeout(fn, 500);
+				}
+			}
+			whenIdle(function () { openWith('video/mp4;codecs=avc1.4d001f,mp4a.40.2'); });
+		})();
+		</script>`);
 
 	// A MediaSource player: the page appends the /mse segments to a
 	// video/mp4 SourceBuffer (muxed A/V — the codecs string carries the
@@ -486,6 +559,20 @@ export function generateMedia({ force = false } = {}) {
 	if (force || need(path.join(cmaf, 'master.m3u8'))) {
 		fs.rmSync(cmaf, { recursive: true, force: true });
 		makeCmaf(cmaf);
+	}
+	// Gated copies (the hotlink / header gates): the same bytes under the
+	// gated paths — the pages reference only the gated URLs.
+	const gatedHls = path.join(A, 'gated', 'hls');
+	const gatedHdr = path.join(A, 'gatedhdr');
+	if (force || need(path.join(gatedHls, 'master.m3u8'))) {
+		fs.rmSync(path.join(A, 'gated'), { recursive: true, force: true });
+		copyTree(hls, gatedHls);
+	}
+	if (force || !fs.existsSync(path.join(gatedHdr, 'hls', 'master.m3u8'))
+			|| !fs.existsSync(path.join(gatedHdr, 'mse', 'init.mp4'))) {
+		fs.rmSync(gatedHdr, { recursive: true, force: true });
+		copyTree(hls, path.join(gatedHdr, 'hls'));
+		copyTree(mse, path.join(gatedHdr, 'mse'));
 	}
 	makePages(A);
 	return A;

@@ -1322,10 +1322,9 @@ function parseDashManifest(text, baseUrl) {
 	};
 }
 
-/** Fetch a manifest and parse it into the shared shape. A manifest that
-    parses to nothing is offered as a single plain-file variant — the
-    downloader can still fetch it as-is. */
-async function fetchAndParseManifest(url, cancelFlag) {
+/** Fetch a manifest's TEXT in the worker context. The cancel flag aborts
+    an in-flight fetch (and a cancel before the fetch is a hard stop). */
+async function fetchManifestText(url, cancelFlag) {
 	if (cancelFlag && cancelFlag.cancelled) throw new Error(T('errCanceled', 'Download was canceled.'));
 	let res;
 	try {
@@ -1339,7 +1338,15 @@ async function fetchAndParseManifest(url, cancelFlag) {
 		throw e;
 	}
 	if (!res.ok) throw new Error(T('errFetchFailed', `Fetch failed: HTTP ${res.status}`, res.status));
-	const text = await res.text();
+	return res.text();
+}
+
+/** Parse a manifest's TEXT into the shared shape. A manifest that parses
+    to nothing is offered as a single plain-file variant — the downloader
+    can still fetch it as-is. (Text, not a url: the same parse serves the
+    worker's own fetch AND the manifest text the content script fetches
+    in the page context.) */
+function parseManifestText(text, url) {
 	if (String(text || '').trim() === '') throw new Error(T('errManifestEmpty', 'The stream manifest is empty.'));
 	const isDash = /\.mpd(\?|#|$)/i.test(url) || /^\s*<\?xml/i.test(text) || /<MPD\b/i.test(text);
 	let parsed = isDash ? parseDashManifest(text, url) : parseHlsManifest(text, url);
@@ -1356,6 +1363,13 @@ async function fetchAndParseManifest(url, cancelFlag) {
 		};
 	}
 	return parsed;
+}
+
+/** Fetch a manifest (in the worker) and parse it — the worker-context
+    half of the manifest path. */
+async function fetchAndParseManifest(url, cancelFlag) {
+	const text = await fetchManifestText(url, cancelFlag);
+	return parseManifestText(text, url);
 }
 
 /** The user's variant choice (a variant url) or 'auto' -> the
@@ -1406,8 +1420,12 @@ function hlsSegmentsWithInit(plan) {
 
 /** Resolve a variant to { url, segments }: an hls-master variant's media
     playlist is fetched for its segments; hls-media / dash plans already
-    carry them; a 'file' plan is the single URL itself. */
-async function resolveVariantPlan(manifest, variant, cancelFlag) {
+    carry them; a 'file' plan is the single URL itself. `fetchText(url)`
+    is the manifest-text fetcher for the caller's context: the worker's
+    own fetch (its identity) or the content script's page-context fetch
+    (the page's identity) — a master playlist's media playlist must come
+    through the SAME context as the master did. */
+async function resolveVariantPlan(manifest, variant, fetchText) {
 	const plan = (variant && variant.plan) || {};
 	if (plan.kind === 'dash') {
 		// DASH fMP4: the initialization segment must lead the byte stream.
@@ -1421,7 +1439,7 @@ async function resolveVariantPlan(manifest, variant, cancelFlag) {
 		return { url: variant.url, segments: hlsSegmentsWithInit(plan) };
 	}
 	if (plan.kind === 'hls-variant' && plan.url) {
-		const inner = await fetchAndParseManifest(plan.url, cancelFlag);
+		const inner = await parseManifestText(await fetchText(plan.url), plan.url);
 		if (inner.type === 'hls-media') {
 			return { url: variant.url, segments: hlsSegmentsWithInit(inner.variants[0] && inner.variants[0].plan) };
 		}
@@ -1501,6 +1519,113 @@ async function downloadSegmentList(segments, total, report, cancelFlag) {
 function ensureTsName(filename) {
 	const stem = String(filename || '').replace(/\.[a-z0-9]{2,5}$/i, '').trim();
 	return (stem || 'video') + '.ts';
+}
+
+/* ---------------- page-context stream downloads ----------------
+   "The page plays it, the extension gets a 403" is the hotlink-gate
+   signature: the CDN checks the request's identity (usually the Referer,
+   sometimes more) and whitelists the page's own media requests. The
+   worker's fetches (extension identity, no page Referer) and the
+   browser-driven download are exactly what it refuses. The cure is to
+   make the PAGE do the fetching — its requests are indistinguishable
+   from the player's — and ship the bytes to the worker over the usual
+   chunk job (whose save funnel — folder, conflict, save-as, audio,
+   history, sound — is unchanged). The manifest TEXT and the segment
+   list are plain JSON, so they cross the messaging boundary fine. */
+
+/** True when a page can be messaged at all (the precondition for the
+    page-context path). */
+function pageReachable(tabId) {
+	return typeof chrome !== 'undefined' && chrome.tabs
+		&& typeof chrome.tabs.sendMessage === 'function'
+		&& tabId != null && tabId >= 0;
+}
+
+/** Ask the content script to fetch a manifest's TEXT in the page's own
+    context. Resolves to its answer object: { ok: true, text } or
+    { ok: false, error } — never rejects (a dead tab, a hung frame and
+    a refusal are all just answers the caller can fall back from). */
+function fetchManifestTextViaPage(tabId, frameId, url, timeoutMs) {
+	if (!timeoutMs) timeoutMs = 30000; // a manifest is small; a hung frame is not a wait
+	return new Promise((resolve) => {
+		let done = false;
+		const finish = (r) => { if (!done) { done = true; clearTimeout(timer); resolve(r); } };
+		const timer = setTimeout(
+			() => finish({ ok: false, error: 'timeout waiting for the page' }),
+			timeoutMs);
+		try {
+			chrome.tabs.sendMessage(tabId, { type: 'streamFetchText', url }, { frameId })
+				.then((resp) => finish(resp || { ok: false, error: 'no response from the page' }))
+				.catch((e) => finish({ ok: false, error: (e && e.message) || String(e) }));
+		} catch (e) {
+			finish({ ok: false, error: (e && e.message) || String(e) });
+		}
+	});
+}
+
+/** Ask the content script to fetch the plan's segments in the page's
+    context and ship the bytes over the usual chunk job. Resolves to the
+    job's result object ({ ok, ... } from the save funnel) — never
+    rejects (a refused fetch, a lost page and a cancel are all answers). */
+function shipSegmentsViaPage(tabId, frameId, plan) {
+	return new Promise((resolve) => {
+		let done = false;
+		const finish = (r) => { if (!done) { done = true; resolve(r); } };
+		try {
+			chrome.tabs.sendMessage(tabId, { type: 'streamSegments', ...plan }, { frameId })
+				.then((resp) => finish(resp || { ok: false, error: 'no response from the page' }))
+				.catch((e) => finish({ ok: false, error: (e && e.message) || String(e) }));
+		} catch (e) {
+			finish({ ok: false, error: (e && e.message) || String(e) });
+		}
+	});
+}
+
+/** Resolve the stream to a segment plan the CONTENT SCRIPT can fetch:
+    manifest text (page context) -> parse -> variant -> plan. Returns
+    the ship plan ({ segments, total, mime, filename, videoId,
+    audioOnly, alsoAudio }); throws when the page path cannot produce
+    it (the caller then falls back to the worker fetch, unless the user
+    canceled). */
+async function downloadStreamViaPage(tabId, frameId, msg, cancelFlag) {
+	const manifestUrl = String(msg.manifestUrl || '');
+	const fetchText = async (u) => {
+		const r = await fetchManifestTextViaPage(tabId, frameId, u);
+		if (!r || !r.ok || typeof r.text !== 'string') {
+			throw new Error((r && r.error) || 'The page could not fetch the manifest');
+		}
+		return r.text;
+	};
+	const manifest = parseManifestText(await fetchText(manifestUrl), manifestUrl);
+	if (cancelFlag && cancelFlag.cancelled) throw new Error(T('errCanceled', 'Download was canceled.'));
+	const variant = pickVariant(manifest, String(msg.variant || 'auto'));
+	if (!variant) throw new Error(T('errNoVariants', 'The manifest offers no downloadable video variants.'));
+	const plan = await resolveVariantPlan(manifest, variant, fetchText);
+	const segments = plan.segments || [];
+	if (!segments.length) throw new Error(T('errNoSegments', 'The stream playlist has no segments.'));
+	const total = segments.every((s) => s.size > 0)
+		? segments.reduce((n, s) => n + s.size, 0)
+		: 0;
+	const firstSeg = String((segments[0] && segments[0].url) || '');
+	let filename = String(msg.filename || 'video');
+	// A .ts segment stream saves as .ts (the same rule the worker path
+	// applies from the fetched mime; here it is decided from the URL,
+	// which the plan already resolved).
+	if (/\.(ts)(\?|#|$)/i.test(firstSeg) && !/\.ts$/i.test(filename)) {
+		filename = ensureTsName(filename);
+	}
+	console.log(`[video-dl bg] page-context stream plan: "${manifestUrl}" -> ${segments.length} segment(s) (tab ${tabId} / frame ${frameId}) -> "${filename}"`);
+	return {
+		segments,
+		total,
+		// The blob's type: .ts segments are MPEG-TS, everything else
+		// here (fMP4 / progressive) is MP4-shaped.
+		mime: /\.(ts)(\?|#|$)/i.test(firstSeg) ? 'video/mp2t' : 'video/mp4',
+		filename,
+		videoId: msg.videoId != null ? msg.videoId : null,
+		audioOnly: !!msg.audioOnly,
+		alsoAudio: !!msg.alsoAudio,
+	};
 }
 
 /* ---------------- pause / resume ----------------
@@ -1943,13 +2068,27 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 	if (msg.type === 'listStreamVariants') {
 		// The popup's quality picker: parse the manifest (HLS/DASH) into
 		// the selectable variants. A failure answers ok:false with a
-		// reason — the picker then keeps "Best available".
+		// reason — the picker then keeps "Best available". The page's
+		// own context reads the manifest first (its identity passes a
+		// hotlink gate that 403s the worker's fetch); the worker fetch
+		// is the fallback, as before.
 		(async () => {
 			try {
 				const url = String(msg.url || '');
 				if (!/^https?:/i.test(url)) {
 					sendResponse({ ok: false, error: 'Only http(s) URLs are supported.' });
 					return;
+				}
+				const tabId = msg.tabId != null ? msg.tabId : null;
+				const frameId = (typeof msg.frameId === 'number') ? msg.frameId : 0;
+				if (pageReachable(tabId)) {
+					const r = await fetchManifestTextViaPage(tabId, frameId, url, 15000);
+					if (r && r.ok && typeof r.text === 'string') {
+						const manifest = parseManifestText(r.text, url);
+						sendResponse({ ok: true, type: manifest.type, variants: manifest.variants });
+						return;
+					}
+					console.warn(`[video-dl bg] listStreamVariants: page fetch failed (${(r && r.error) || '?'}) — worker fetch`);
 				}
 				if (!(await hasHostPermission())) {
 					sendResponse({ ok: false, error: 'no-host-permission' });
@@ -1994,13 +2133,45 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 			if (videoId != null) bgFetchByVideo.set(videoId, cancelFlag);
 			const filename = String(msg.filename || 'video');
 			try {
+				const manifestUrl = String(msg.manifestUrl || '');
+				// PAGE-CONTEXT PATH FIRST (see the section above): the
+				// page's own requests carry its identity, so a hotlink
+				// gate (HTTP 403 to the extension's requests) still
+				// serves them. Any failure that is not a user cancel
+				// falls through to the worker fetch below — strictly
+				// more capable than the worker path alone.
+				const tabId = msg.tabId != null ? msg.tabId : null;
+				if (pageReachable(tabId)) {
+					try {
+						const plan = await downloadStreamViaPage(tabId, frameId, msg, cancelFlag);
+						const result = await shipSegmentsViaPage(tabId, frameId, plan);
+						if (result && result.ok) {
+							pushDownloadState(frameId, videoId, { state: 'done', filename: plan.filename });
+							sendResponse({
+								ok: true,
+								filename: plan.filename,
+								audioError: (result && result.audioError) || undefined,
+							});
+							return;
+						}
+						// A cancel is FINAL (the job's cancel result rides
+						// back as the error) — no fallback for a stop the
+						// user asked for.
+						if (result && isCancelMessage((result && result.error) || '')) {
+							throw new Error(result.error);
+						}
+						console.warn(`[video-dl bg] page-context stream failed (${(result && result.error) || 'unknown'}) — falling back to the worker fetch`);
+					} catch (e) {
+						if (cancelFlag && cancelFlag.cancelled) throw e;
+						console.warn(`[video-dl bg] page-context stream unavailable (${errMsg(e)}) — falling back to the worker fetch`);
+					}
+				}
 				if (!(await ensureHostPermission())) {
 					const noPerm = T('errNoPermission', 'No permission to fetch the video from the extension.');
 					notifyDownload(filename, false, noPerm, videoId);
 					sendResponse({ ok: false, error: noPerm });
 					return;
 				}
-				const manifestUrl = String(msg.manifestUrl || '');
 				// Everything up to and including the segment fetch is
 				// TRANSIENT-retried once (a manifest/segment request that
 				// hiccups is worth one retry). The SAVE is NOT retried:
@@ -2012,7 +2183,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 					if (!variant) {
 						throw new Error(T('errNoVariants', 'The manifest offers no downloadable video variants.'));
 					}
-					const plan = await resolveVariantPlan(manifest, variant, cancelFlag);
+					const plan = await resolveVariantPlan(manifest, variant, (u) => fetchManifestText(u, cancelFlag));
 					const segments = plan.segments || [];
 					if (!segments.length) {
 						throw new Error(T('errNoSegments', 'The stream playlist has no segments.'));
@@ -2045,7 +2216,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 			} catch (e) {
 				// A stream failure is FINAL (the manifest path has no
 				// fallbacks) — notify so a closed popup does not hide it.
-				notifyDownload(filename, false, errMsg(e), videoId);
+				// UNLESS the popup asked for the capture fallback
+				// (expectFallback): then this failure is intermediate and
+				// the follow-up settles the notice (its success notice, or
+				// the content script's backstop if that fails too).
+				// (A cancel stays quiet either way — notifyDownload
+				// filters those.)
+				if (!msg.expectFallback) {
+					notifyDownload(filename, false, errMsg(e), videoId);
+				}
 				pushDownloadState(frameId, videoId, { state: 'error', error: errMsg(e) });
 				sendResponse({ ok: false, error: errMsg(e) });
 			} finally {

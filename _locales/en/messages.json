@@ -122,6 +122,7 @@
 	"streamLoading": { "message": "Loading…" },
 	"streamError": { "message": "Could not read the stream's qualities" },
 	"streamAuto": { "message": "auto" },
+	"streamCaptureFallback": { "message": "The server refused the direct download — capturing the full stream from the player instead (it plays to the end; you can cancel any time)." },
 
 	"optTitle": { "message": "Settings — Page Video Downloader" },
 	"optH1": { "message": "Settings" },

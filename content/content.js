@@ -1407,7 +1407,18 @@
 						}
 						port.postMessage({ type: 'done' });
 					} catch (err) {
-						if (!settled) { settled = true; reject(err); }
+						if (!settled) {
+							settled = true;
+							// A ship failure (a refused segment fetch, a
+							// dropped body) means the job can never
+							// finish — tell the background to drop it
+							// (its cancel handler frees the job and
+							// disconnects) instead of leaking it, then
+							// surface the error to the caller.
+							try { port.postMessage({ type: 'cancel' }); } catch { }
+							try { port.disconnect(); } catch { }
+							reject(err);
+						}
 					}
 				})();
 			}));
@@ -1452,6 +1463,78 @@
 			chunks.push(new Uint8Array(buffer, i, Math.min(CHUNK_SIZE, buffer.byteLength - i)));
 		}
 		await streamDownload(chunks, buffer.byteLength, mime, filename, videoId, audioOnly, entry, alsoAudio);
+	}
+
+	/** Fetch a manifest's TEXT in the page context (the page's own
+	    identity: its Referer, cookies and session ride the request — a
+	    CDN that hotlink-checks them accepts this where the worker's
+	    extension-context fetch is refused with a 403). The worker parses
+	    the text (a string survives the messaging boundary; binary would
+	    not). */
+	async function fetchManifestText(url) {
+		let res;
+		try {
+			res = await fetch(url, { credentials: 'include', cache: 'no-store' });
+		} catch {
+			res = await fetch(url, { cache: 'no-store' });
+		}
+		if (!res.ok) throw new Error(`Fetch failed: HTTP ${res.status}`);
+		const text = await res.text();
+		if (!String(text || '').trim()) throw new Error('The stream manifest is empty.');
+		return text;
+	}
+
+	/** The plan's segments, in order, as an async iterable of byte
+	    chunks: each segment is fetched IN THE PAGE CONTEXT (the same
+	    identity as the player's own segment requests — the hotlink gate
+	    the worker's fetch fails passes here), its body read streaming in
+	    slices. A BYTERANGE init (an #EXT-X-MAP slice of a shared init
+	    file) fetches only that slice, like the worker's path. */
+	async function* segmentSlices(segments) {
+		for (const seg of segments) {
+			if (!seg || typeof seg.url !== 'string') continue;
+			const rangeHeaders = seg.initRange
+				? { Range: `bytes=${seg.initRange.start}-${seg.initRange.end}` }
+				: undefined;
+			let res;
+			try {
+				res = await fetch(seg.url, { credentials: 'include', cache: 'no-store', headers: rangeHeaders });
+			} catch {
+				res = await fetch(seg.url, { cache: 'no-store', headers: rangeHeaders });
+			}
+			if (!res.ok) throw new Error(`Segment fetch failed: HTTP ${res.status}`);
+			if (res.body && typeof res.body.getReader === 'function') {
+				const reader = res.body.getReader();
+				for (;;) {
+					const { value, done } = await reader.read();
+					if (done) break;
+					if (value && value.byteLength) yield value;
+				}
+			} else {
+				const buf = await res.arrayBuffer();
+				if (buf.byteLength) yield new Uint8Array(buf);
+			}
+		}
+	}
+
+	/** Ship a worker-resolved segment plan: the segments are fetched in
+	    the page context (option A — the identity a hotlink-gated CDN
+	    accepts) and the bytes stream to the background over the usual
+	    chunk job. The job's save funnel (folder, conflict, save-as, audio
+	    decode, history, sound) is the background's, unchanged. */
+	function shipSegments(plan, entry) {
+		const segments = Array.isArray(plan && plan.segments) ? plan.segments : [];
+		if (!segments.length) {
+			return Promise.reject(new Error('The stream playlist has no segments.'));
+		}
+		console.log(`[video-dl content] page-context stream: ${segments.length} segment(s) -> "${plan.filename}"`);
+		return shipViaPort(
+			segmentSlices(segments),
+			Number(plan.total) || 0,
+			String(plan.mime || 'application/octet-stream'),
+			String(plan.filename || 'video'),
+			plan.videoId != null ? plan.videoId : null,
+			!!plan.audioOnly, entry, !!plan.alsoAudio);
 	}
 
 	/** Progress callback for the in-page fetch path: the content script
@@ -2026,6 +2109,37 @@
 			downloadVideo(msg.id, msg)
 				.then((extra) => sendResponse({ ok: true, ...(extra || {}) }))
 				.catch((e) => sendResponse({ ok: false, error: e.message || String(e) }));
+			return true; // async response
+		}
+
+		if (msg.type === 'streamFetchText') {
+			// The worker's manifest path, run in THIS page's context: the
+			// request carries the page's Referer / cookies / session, so
+			// a server that hotlink-checks them (HTTP 403 to the worker's
+			// extension-context fetch) still serves the manifest text.
+			if (siteBlocked) {
+				sendResponse({ ok: false, error: 'The extension is disabled on this site.' });
+				return;
+			}
+			fetchManifestText(String(msg.url || ''))
+				.then((text) => sendResponse({ ok: true, text }))
+				.catch((e) => sendResponse({ ok: false, error: (e && e.message) || String(e) }));
+			return true; // async response
+		}
+
+		if (msg.type === 'streamSegments') {
+			// The worker resolved the manifest to a segment plan; the
+			// bytes are fetched HERE (the page's identity — a hotlink
+			// gate the worker's fetch fails passes) and shipped over the
+			// usual chunk job (the worker's save funnel is unchanged).
+			if (siteBlocked) {
+				sendResponse({ ok: false, error: 'The extension is disabled on this site.' });
+				return;
+			}
+			const entry = (msg.videoId != null) ? videoState.get(msg.videoId) : undefined;
+			shipSegments(msg, entry)
+				.then((result) => sendResponse({ ok: true, ...(result || {}) }))
+				.catch((e) => sendResponse({ ok: false, error: (e && e.message) || String(e) }));
 			return true; // async response
 		}
 

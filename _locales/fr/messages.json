@@ -122,6 +122,7 @@
 	"streamLoading": { "message": "Chargement…" },
 	"streamError": { "message": "Impossible de lire les qualités du flux" },
 	"streamAuto": { "message": "auto" },
+	"streamCaptureFallback": { "message": "Le serveur a refusé le téléchargement direct — capture du flux complet depuis le lecteur à la place (la lecture ira jusqu'à la fin ; vous pouvez annuler à tout moment)." },
 
 	"optTitle": { "message": "Paramètres — Page Video Downloader" },
 	"optH1": { "message": "Paramètres" },

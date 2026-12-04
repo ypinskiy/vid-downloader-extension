@@ -661,13 +661,21 @@ function qualityLabel(v) {
 /** Fill the row's quality picker from the background's manifest parse.
     The temporary "Loading…" option is dropped either way; on failure the
     picker keeps "Best available" (the background still picks one) and the
-    status line says why. Guarded: the test stubs' elements are plain
-    objects, so every DOM operation degrades to a no-op. */
-function fillQualityPick(sel, manifestUrl, loadingOpt) {
+    status line says why. The tab/frame ride along so the worker can read
+    the manifest in the PAGE's context first (its identity passes a
+    hotlink gate that 403s the worker's own fetch). Guarded: the test
+    stubs' elements are plain objects, so every DOM operation degrades to
+    a no-op. */
+function fillQualityPick(sel, manifestUrl, loadingOpt, frameId) {
 	(async () => {
 		let resp = null;
 		try {
-			resp = await chrome.runtime.sendMessage({ type: 'listStreamVariants', url: manifestUrl });
+			resp = await chrome.runtime.sendMessage({
+				type: 'listStreamVariants',
+				url: manifestUrl,
+				tabId: activeTab ? activeTab.id : null,
+				frameId: (typeof frameId === 'number') ? frameId : 0,
+			});
 		} catch (e) {
 			logErr('listStreamVariants failed:', (e && e.message) || e);
 		}
@@ -911,7 +919,7 @@ function makeRow(video) {
 		loadingOpt.value = '__loading__';
 		loadingOpt.textContent = L('streamLoading', 'Loading…');
 		qualityPick.appendChild(loadingOpt);
-		fillQualityPick(qualityPick, manifestUrl, loadingOpt);
+		fillQualityPick(qualityPick, manifestUrl, loadingOpt, video.frameId);
 	}
 
 	// Per-row "save thumbnail" (always) and "save subtitles" (only when the
@@ -2007,6 +2015,17 @@ async function downloadRow(btn, row, video) {
 			// picked "auto" it picks the highest bandwidth), fetches the
 			// segments and saves through the normal blob funnel — folder,
 			// conflict, save-as, audio, notifications, history all apply.
+			// The tab/frame ride along so the worker fetches the manifest
+			// and segments in the PAGE's context first (a hotlink-gated
+			// CDN that 403s the extension's requests still serves the
+			// page's), with the worker fetch as the fallback.
+			// expectFallback: this row can still be captured from its
+			// player (an MSE video without DRM), so a manifest failure is
+			// INTERMEDIATE — the worker must not fire its failure notice
+			// now (the follow-up capture settles the notice either way:
+			// its own success notice, or the content script's backstop if
+			// that fails too).
+			const captureFallbackEligible = !!(video && video.kind === 'blob' && !video.drm);
 			resp = await chrome.runtime.sendMessage({
 				type: 'downloadStream',
 				manifestUrl,
@@ -2017,6 +2036,7 @@ async function downloadRow(btn, row, video) {
 				audioOnly: audio,
 				alsoAudio,
 				tabId: activeTab ? activeTab.id : null,
+				expectFallback: captureFallbackEligible,
 			});
 		} else {
 			resp = await chrome.tabs.sendMessage(
@@ -2032,6 +2052,37 @@ async function downloadRow(btn, row, video) {
 		logErr('download failed:', err.message || err);
 		// A newer attempt owns the row: its state wins over this stale one.
 		if (!ownsRow()) return;
+		// The manifest path failed (a server that refuses the extension's
+		// requests — usually a 403 hotlink gate — or a manifest nobody
+		// can re-fetch). If this row is a MediaSource player, its bytes
+		// are already captured as they play — the one path a refusal
+		// cannot block: capture the full stream from the player instead.
+		// A deliberate cancel is not a failure to work around, and DRM
+		// rows are out (their media is sealed in the CDM, so there is
+		// nothing to capture).
+		const isCancel = /cancel/i.test(String((err && err.message) || err || ''));
+		if (manifestUrl && !isCancel && video && video.kind === 'blob' && !video.drm
+				&& activeTab && activeTab.id != null) {
+			setStatus(L('streamCaptureFallback',
+				'The server refused the direct download — capturing the full stream from the player instead (it plays to the end; you can cancel any time).'));
+			log('manifest path failed — falling back to the player capture (fullCapture)');
+			applyStatusToButton(btn, { state: 'downloading', filename });
+			startProgressBar(row);
+			try {
+				const resp = await chrome.tabs.sendMessage(
+					activeTab.id,
+					{ type: 'downloadVideo', id: video.id, filename, audioOnly: audio, alsoAudio, fullCapture: true, srcOverride },
+					{ frameId: video.frameId }
+				);
+				if (!resp || !resp.ok) throw new Error((resp && resp.error) || L('popDownloadFailed', 'Download failed'));
+				log('capture fallback response:', resp);
+				if (ownsRow()) settleDownloadRow(btn, row, resp, filename);
+				return;
+			} catch (err2) {
+				logErr('capture fallback failed:', err2.message || err2);
+				// fall through: the original error is the row's final state
+			}
+		}
 		applyStatusToButton(btn, { state: 'error', error: (err && err.message) || String(err) });
 		finishProgressBar(row, 'error');
 	}

@@ -122,6 +122,7 @@
 	"streamLoading": { "message": "Cargando…" },
 	"streamError": { "message": "No se pudieron leer las calidades del flujo" },
 	"streamAuto": { "message": "auto" },
+	"streamCaptureFallback": { "message": "El servidor rechazó la descarga directa — capturando el flujo completo desde el reproductor (se reproducirá hasta el final; puedes cancelar en cualquier momento)." },
 
 	"optTitle": { "message": "Ajustes — Page Video Downloader" },
 	"optH1": { "message": "Ajustes" },
