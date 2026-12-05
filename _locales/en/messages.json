@@ -26,6 +26,8 @@
 	"errNoPermission": { "message": "No permission to fetch the video from the extension." },
 	"errEmptyBody": { "message": "The video returned an empty body." },
 	"errCanceled": { "message": "Download was canceled." },
+	"errTransferStalled": { "message": "The download stalled — no data arrived for several minutes." },
+	"errWorkerRestarted": { "message": "The extension restarted while this download was in progress." },
 	"errFetchFailed": { "message": "Fetch failed: HTTP $1" },
 	"errManifestEmpty": { "message": "The stream manifest is empty." },
 	"errNoSegments": { "message": "The stream playlist has no segments." },

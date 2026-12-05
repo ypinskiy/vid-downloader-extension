@@ -395,23 +395,39 @@ audio format, with the site-folder subfolder prefixed on top.
   download is announced when you also turn on the "notify on finish"
   toggle; the worker checks it at save time and stays silent without it.
   The extension asks for it once when a download starts (a user gesture).
-- **Optional:** access to `http(s)://*/*` — used for the background-fetch
-  path (step 4 above), for the manifest download path (step 5: the worker
-  must be able to read the `.m3u8`/`.mpd` and its segments), for generating
-  thumbnails of cross-origin videos (the page's canvas is tainted for
-  them), and for reporting the file size of directly linked videos (the
-  size headers are not readable cross-origin from the page). Requested
-  once — when the popup opens a page with such a video, or on a Download
-  click. Declining it just means those videos show the 🎬 placeholder, no
-  size badge, and the name-guaranteed paths (steps 4–5) are unavailable if
-  the other paths fail.
+- `http(s)://*/*` host access — **required**, granted at install (it is a
+  manifest `host_permissions` entry, not a runtime prompt). Used for the
+  background-fetch path (step 4 above), for the manifest download path
+  (step 5: the worker must be able to read the `.m3u8`/`.mpd` and its
+  segments), for generating thumbnails of cross-origin videos (the page's
+  canvas is tainted for them), and for reporting the file size of directly
+  linked videos (the size headers are not readable cross-origin from the
+  page). It also lets the content scripts run on every http(s) page — that
+  is how `<video>` elements are found in the first place.
 
 ## Development
 
-The background and the pure logic are covered by a small dependency-free
-test suite in `tools/` (each file is a standalone Node script that loads
-`background.js`/`shared/*.js` into a `vm` sandbox with stubbed
-`chrome.*` APIs — no browser, no test framework):
+Two test suites live in the repo.
+
+### Unit tests (`tools/`)
+
+Dependency-free Node scripts — no browser, no test framework, no npm install.
+Each loads one pure shared module into a bare Node realm and exercises it with
+stubbed globals:
+
+- `test-naming.mjs` — the filename rules (`shared/naming.js`): sanitization,
+  Windows-forbidden/reserved names, MIME→extension mapping, the four built-in
+  naming rules, and the configurable pattern tokens.
+- `test-fmp4.mjs` — the ISO-BMFF duration patcher (`shared/fmp4.js`): v0/v1
+  atoms written in place, the guards (ftyp-first check, no moov, zero
+  timescale), and 32-bit clamping.
+- `test-i18n.mjs` — the i18n engine (`shared/i18n.js`): locale resolution,
+  dictionary loading/caching/fallback, `$1..$n` substitution, DOM application,
+  and a consistency check that all four `_locales` dictionaries carry identical
+  keys with non-empty messages.
+
+Run them all (or any one directly with `node tools/<name>.mjs`; exit code 0 =
+all passed):
 
 ```powershell
 Get-ChildItem tools\test-*.mjs | ForEach-Object {
@@ -421,8 +437,22 @@ Get-ChildItem tools\test-*.mjs | ForEach-Object {
 }
 ```
 
-The suites cover the download strategies and ordering, progress, the WAV/MP3
-encoders, the thumbnail splice, the popup audio toggles, settings, the
-download history, the HLS/DASH manifest pipeline, and the i18n engine
-(including the `_locales` dictionaries themselves). Run any one directly
-with `node tools/<name>.mjs`.
+### End-to-end tests (`e2e/`)
+
+Playwright drives the REAL extension in a real headless Chromium against a
+local media server — no mocks: real service worker, real content scripts, real
+files on disk. Covers the download strategies, audio encoding (WAV/MP3), HLS/DASH
+streams, MSE capture, gated streams, pause/resume/cancel, history, i18n,
+settings, and filename rules.
+
+Requirements: Node 18+, `ffmpeg` on PATH (the media fixtures are generated once
+and cached in `e2e/.assets`), port 8787 free.
+
+```powershell
+cd e2e
+npm install            # first time only (@playwright/test)
+npx playwright test    # whole suite (~3 min, single worker)
+```
+
+GitHub Actions runs both suites on every push and pull request
+(`.github/workflows/e2e.yml`).

@@ -92,7 +92,7 @@ body {
 }
 
 /* Side panel (sidepanel/sidepanel.html embeds this page in an iframe and
-   popup.js adds the side-panel class to <html>): the panel is a docked,
+   popup-core.js adds the side-panel class to <html>): the panel is a docked,
    resizable column — take its full width and height instead of the
    popup's fixed 440x580 box. */
 html.side-panel body {
@@ -265,7 +265,7 @@ button {
 
 /* Per-video "audio only" override and "full capture" override (stream
    rows). Both default to their global setting and reset with it on
-   every re-render (see makeRow in popup.js). */
+   every re-render (see makeRow in popup-render.js). */
 .audio-toggle,
 .fullcap-toggle,
 .also-toggle {
@@ -553,7 +553,7 @@ button {
 }
 
 /* Speed / ETA readout above the bar ("2.4 MB/s · 12s left"). Hidden
-   until the first ticks give it something to say (see popup.js). */
+   until the first ticks give it something to say (see popup-downloads.js). */
 .progress-meta {
 	flex-basis: 100%;
 	font-size: 11px;

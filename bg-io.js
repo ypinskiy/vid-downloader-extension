@@ -1,0 +1,1978 @@
+/* Service worker part 3 of 3 — message API, byte assembly, offscreen, audio.
+
+   importScripts'd LAST by background.js. The runtime.onMessage handler chain,
+   chunk-job assembly + watchdogs, the onConnect port plumbing, thumbnail/size probes,
+   the offscreen-document bridge (blob assembly, audio decode, ding), WAV/MP3 encoding
+   and ID3 tagging.
+
+   Classic-script part: shares ONE global scope with the other parts of
+   this surface, in load order. Top-level const/let are lexical (TDZ until
+   their declaration runs); function declarations hoist WITHIN this file only.
+   Keep the load order intact when editing. */
+
+/* ---------------- messages ---------------- */
+
+const HOST_ORIGINS = ['http://*/*', 'https://*/*'];
+
+/** True if the host permission is granted. (No prompt here: if it were
+    ever missing, the popup asks, since it holds the user gesture.) */
+async function hasHostPermission() {
+	try {
+		return await chrome.permissions.contains({ origins: HOST_ORIGINS });
+	} catch {
+		return false;
+	}
+}
+
+/** True if we may fetch cross-origin URLs from the worker. The host
+    permission is required (granted at install); the request below is a
+    defensive fallback in case it is ever missing. */
+async function ensureHostPermission() {
+	try {
+		if (await hasHostPermission()) return true;
+		return await chrome.permissions.request({ origins: HOST_ORIGINS });
+	} catch {
+		return false;
+	}
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+	if (!msg || typeof msg.type !== 'string') return;
+
+	if (msg.type === 'videosChanged' && sender.tab) {
+		// Blocked sites: the extension is off there (the content script
+		// should not be sending at all) — ignore the count so the icon
+		// never lights up.
+		if (!isBlockedHost(sender.tab.url)) {
+			recordFrameCount(sender.tab.id, sender.frameId || 0, msg.count);
+		}
+		return;
+	}
+
+	if (msg.type === 'videoThumbnailReady' && sender.tab) {
+		// Relay a finished thumbnail from the content script to the open
+		// popup (if any). Tag it with the sender's frame id: video ids are
+		// per-frame and can repeat across frames, so the popup needs both
+		// to match the row. Failing means no popup is open — the content
+		// script already stored the thumbnail, so the next open gets it.
+		chrome.runtime.sendMessage({
+			type: 'videoThumbnailReady',
+			frameId: (typeof sender.frameId === 'number') ? sender.frameId : 0,
+			id: msg.id,
+			thumbnail: msg.thumbnail,
+		}).catch(() => { });
+		return;
+	}
+
+	if (msg.type === 'videoProgressReport' && sender.tab) {
+		// The content script is reading a file in the page context (the
+		// in-page fetch path) and reports its progress here; relay it to
+		// the popup tagged with the sender's frame id (same pattern as
+		// videoThumbnailReady — the popup matches rows by frame + video id).
+		pushProgress(senderFrameId(sender), msg.videoId, msg.received, msg.total);
+		return;
+	}
+
+	if (msg.type === 'videoDownloadState' && sender.tab) {
+		// A download started / finished / failed; relay the final state to
+		// the open popup so a popup that did not initiate the download
+		// (e.g. reopened mid-download) still lands its button and progress
+		// bar on the correct end state.
+		chrome.runtime.sendMessage({
+			type: 'videoDownloadState',
+			frameId: senderFrameId(sender),
+			id: msg.id,
+			status: msg.status,
+		}).catch(() => { });
+		return;
+	}
+
+	if (msg.type === 'videoLiveAdded' && sender.tab) {
+		// Live mode: a content script saw a NEW <video> element on the
+		// page and pushed its snapshot. Relay it to the open popup (the
+		// same frame-tagging pattern as the thumbnails — video ids repeat
+		// across frames) and let it append a row without re-rendering.
+		// Failing means no popup is open — nothing to do (a later open
+		// lists the video normally).
+		chrome.runtime.sendMessage({
+			type: 'videoLiveAdded',
+			frameId: senderFrameId(sender),
+			video: msg.video,
+		}).catch(() => { });
+		return;
+	}
+
+	if (msg.type === 'downloadFailedNotify' && sender.tab) {
+		// Backstop from the content script: the download failed on a path
+		// the background never completed itself (a blob:/data: fetch that
+		// never reached a save, a dropped chunk stream, ...). The background
+		// dedups against its own failure notice for the same video, so the
+		// user sees at most ONE notification for one failed download.
+		notifyDownload(
+			String(msg.filename || 'video'),
+			false,
+			String(msg.error || 'Download failed'),
+			msg.videoId != null ? msg.videoId : null,
+		);
+		return;
+	}
+
+	if (msg.type === 'downloadDirect') {
+		// The request as the content script sent it (runDirectDownload
+		// logs the folder-resolved name right before it starts).
+		console.log(`[video-dl bg] direct download requested: url="${msg.url}" filename="${msg.filename}" videoId=${msg.videoId != null ? msg.videoId : 'null'}`);
+		// The folder setting is applied in runDirectDownload (and in
+		// saveBlob() for the other paths): the filename is relative to the
+		// browser's download directory and subfolders are created on the
+		// fly. A failed direct download is INTERMEDIATE: the content
+		// script falls back to the page fetch and then the background
+		// fetch, any of which may still succeed. The FINAL failure (all
+		// paths exhausted) is notified by the downloadViaBackground /
+		// saveBlob paths and the content script's backstop — notifying
+		// here would raise a false alarm whenever a fallback recovers.
+		(async () => {
+			sendResponse(await runDirectDownload(
+				String(msg.url || ''), String(msg.filename || ''),
+				{
+					videoId: msg.videoId != null ? msg.videoId : null,
+					frameId: senderFrameId(sender),
+					tabId: (sender && sender.tab && sender.tab.id != null) ? sender.tab.id : null,
+					kind: 'video',
+				}));
+		})();
+		return true; // async response
+	}
+
+	if (msg.type === 'saveCapture') {
+		// A SEALED MediaSource capture from the content script: the url is
+		// a blob: object URL the page created over its storage-bucket
+		// capture file. The browser process resolves page-origin blob:
+		// URLs, so the SAME chrome.downloads funnel as a direct download
+		// saves it — download subfolder, filename pin + conflict action,
+		// save-as, history, progress, notification and completion sound
+		// all apply unchanged. The tab must stay alive until the save
+		// settles (the object URL is tied to its registry).
+		console.log(`[video-dl bg] capture save requested: url="${msg.url}" filename="${msg.filename}" videoId=${msg.videoId != null ? msg.videoId : 'null'} size=${msg.size != null ? msg.size : 'unknown'}`);
+		(async () => {
+			sendResponse(await runDirectDownload(
+				String(msg.url || ''), String(msg.filename || ''),
+				{
+					videoId: msg.videoId != null ? msg.videoId : null,
+					frameId: senderFrameId(sender),
+					tabId: (sender && sender.tab && sender.tab.id != null) ? sender.tab.id : null,
+					kind: 'video',
+				}));
+		})();
+		return true; // async response
+	}
+
+	if (msg.type === 'getDownloadHistory') {
+		// The popup's history view: the recorded entries with their LIVE
+		// state (a download that is still running / was canceled shows as
+		// such; a file the user deleted from the download folder shows as
+		// "removed").
+		(async () => {
+			try {
+				const [list, states] = await Promise.all([getHistory(), liveDownloadStates()]);
+				const history = list.map((e) => {
+					const d = states.get(e.id);
+					const state = (d && d.state) || 'unknown';
+					return {
+						...e,
+						state,
+						filename: (d && d.filename) || e.filename,
+						size: (d && typeof d.fileSize === 'number') ? d.fileSize : null,
+					};
+				});
+				sendResponse({ ok: true, history });
+			} catch (e) {
+				sendResponse({ ok: false, error: errMsg(e) });
+			}
+		})();
+		return true; // async response
+	}
+
+	if (msg.type === 'redownload') {
+		// Repeat a history entry: an http(s) source goes through the
+		// browser download again; a captured blob: stream is re-driven
+		// through the content script (if its tab + frame still exist).
+		(async () => {
+			try {
+				const list = await getHistory();
+				const item = list.find((e) => e.id === msg.historyId);
+				if (!item) {
+					sendResponse({ ok: false, error: T('histNoRedownload', 'This download can no longer be repeated.') });
+					return;
+				}
+				if (item.url) {
+					const res = await runDirectDownload(item.url, item.filename, {
+						videoId: item.videoId != null ? item.videoId : null,
+						frameId: item.frameId != null ? item.frameId : 0,
+						tabId: item.tabId != null ? item.tabId : null,
+						kind: item.kind || 'video',
+					});
+					if (!res || !res.ok) res = { ok: false, error: T('errRedownload', 'Could not re-download: $1', (res && res.error) || 'unknown error') };
+					sendResponse(res);
+					return;
+				}
+				if (item.tabId == null || item.videoId == null) {
+					sendResponse({ ok: false, error: T('histNoRedownload', 'This download can no longer be repeated.') });
+					return;
+				}
+				try {
+					const resp = await chrome.tabs.sendMessage(
+						item.tabId,
+						{
+							type: 'downloadVideo',
+							id: item.videoId,
+							filename: item.filename,
+							audioOnly: item.kind === 'audio',
+						},
+						{ frameId: item.frameId != null ? item.frameId : 0 },
+					);
+					sendResponse(resp && resp.ok
+						? { ok: true }
+						: { ok: false, error: (resp && resp.error) || T('histNoRedownload', 'This download can no longer be repeated.') });
+				} catch (e) {
+					sendResponse({ ok: false, error: T('histNoRedownload', 'This download can no longer be repeated.') });
+				}
+			} catch (e) {
+				sendResponse({ ok: false, error: errMsg(e) });
+			}
+		})();
+		return true; // async response
+	}
+
+	if (msg.type === 'openFile') {
+		// Show the history entry in the browser's download folder.
+		(async () => {
+			try {
+				const list = await getHistory();
+				const item = list.find((e) => e.id === msg.historyId);
+				if (!item || item.id == null) {
+					sendResponse({ ok: false, error: T('histOpenError', 'Could not open the file (it may no longer exist).') });
+					return;
+				}
+				if (!chrome.downloads || typeof chrome.downloads.show !== 'function') {
+					sendResponse({ ok: false, error: T('histOpenError', 'Could not open the file (it may no longer exist).') });
+					return;
+				}
+				const p = chrome.downloads.show(item.id);
+				if (p && typeof p.catch === 'function') await p;
+				sendResponse({ ok: true });
+			} catch (e) {
+				sendResponse({ ok: false, error: T('histOpenError', 'Could not open the file (it may no longer exist).') });
+			}
+		})();
+		return true; // async response
+	}
+
+	if (msg.type === 'clearHistory') {
+		(async () => {
+			try {
+				await setHistory([]);
+				sendResponse({ ok: true });
+			} catch (e) {
+				sendResponse({ ok: false, error: errMsg(e) });
+			}
+		})();
+		return true; // async response
+	}
+
+
+	if (msg.type === 'cancelDownload') {
+		// Stop whatever is in flight for this video: a chunk stream, a
+		// browser-driven download, or a background fetch.
+		const videoId = msg.videoId;
+		if (videoId != null) {
+			const jobId = jobByVideo.get(videoId);
+			if (jobId) {
+				const port = portsByJob.get(jobId);
+				if (port) {
+					// A result first, so the content script reports
+					// "canceled" instead of "lost connection"; the content
+					// script disconnects on the result, which cleans the job.
+					try { port.postMessage({ type: 'result', ok: false, error: T('errCanceled', 'Download was canceled.') }); } catch { }
+				}
+			}
+			const dlId = browserDlByVideo.get(videoId);
+			if (dlId != null) {
+				try { chrome.downloads.cancel(dlId).catch(() => { }); } catch { }
+			}
+			const flag = bgFetchByVideo.get(videoId);
+			if (flag) {
+				// cancel() (not just the flag flip) so a transfer that is
+				// PAUSED in its read loop is released too — a cancel while
+				// paused must not hang.
+				if (typeof flag.cancel === 'function') {
+					flag.cancel();
+				} else {
+					flag.cancelled = true;
+					if (flag.abort) flag.abort(); // stop a pending fetch/read at once
+				}
+			}
+		}
+		sendResponse({ ok: true });
+		return;
+	}
+
+	if (msg.type === 'pauseDownload' || msg.type === 'resumeDownload') {
+		// Suspend / resume this video's in-flight transfer (see
+		// setPaused): a browser download is paused in the browser, a
+		// chunk job holds its incoming bytes, a fetch loop blocks on its
+		// pause gate. The transfer keeps every byte it has.
+		const paused = msg.type === 'pauseDownload';
+		(async () => {
+			try {
+				sendResponse(await setPaused(msg.videoId != null ? msg.videoId : null, paused));
+			} catch (e) {
+				sendResponse({ ok: false, error: errMsg(e) });
+			}
+		})();
+		return true; // async response
+	}
+
+	if (msg.type === 'getPauseState') {
+		// The live pause state of this video's in-flight transfer (the
+		// popup starts its pause/resume button in the right place).
+		(async () => {
+			try {
+				sendResponse(await getPauseState(msg.videoId != null ? msg.videoId : null));
+			} catch {
+				sendResponse({ active: false, paused: false });
+			}
+		})();
+		return true; // async response
+	}
+
+	if (msg.type === 'listStreamVariants') {
+		// The popup's quality picker: parse the manifest (HLS/DASH) into
+		// the selectable variants. A failure answers ok:false with a
+		// reason — the picker then keeps "Best available". The page's
+		// own context reads the manifest first (its identity passes a
+		// hotlink gate that 403s the worker's fetch); the worker fetch
+		// is the fallback, as before.
+		(async () => {
+			try {
+				const url = String(msg.url || '');
+				if (!/^https?:/i.test(url)) {
+					sendResponse({ ok: false, error: 'Only http(s) URLs are supported.' });
+					return;
+				}
+				const tabId = msg.tabId != null ? msg.tabId : null;
+				const frameId = (typeof msg.frameId === 'number') ? msg.frameId : 0;
+				if (pageReachable(tabId)) {
+					const r = await fetchManifestTextViaPage(tabId, frameId, url, 15000);
+					if (r && r.ok && typeof r.text === 'string') {
+						const manifest = parseManifestText(r.text, url);
+						sendResponse({ ok: true, type: manifest.type, variants: manifest.variants });
+						return;
+					}
+					console.warn(`[video-dl bg] listStreamVariants: page fetch failed (${(r && r.error) || '?'}) — worker fetch`);
+				}
+				if (!(await hasHostPermission())) {
+					sendResponse({ ok: false, error: 'no-host-permission' });
+					return;
+				}
+				const manifest = await fetchAndParseManifest(url, null);
+				sendResponse({
+					ok: true,
+					type: manifest.type,
+					variants: manifest.variants,
+				});
+			} catch (e) {
+				sendResponse({ ok: false, error: errMsg(e) });
+			}
+		})();
+		return true; // async response
+	}
+
+	if (msg.type === 'downloadStream') {
+		// The request as the popup sent it (the segment fetch and the save
+		// log the manifest, the segment count and the final name).
+		console.log(`[video-dl bg] stream download requested: url="${msg.url}" variant=${JSON.stringify(msg.variant)} filename="${msg.filename}" audioOnly=${!!msg.audioOnly} alsoAudio=${!!msg.alsoAudio}`);
+		// A manifest video (.m3u8 / .mpd): the worker fetches the chosen
+		// variant's segments (or the highest bandwidth for 'auto') and
+		// saves them through the normal blob funnel — folder, conflict,
+		// save-as, audio, notifications, history all apply. Cancellation
+		// goes through the same bgFetchByVideo flag as background fetches.
+		const videoId = msg.videoId != null ? msg.videoId : null;
+		const frameId = (typeof msg.frameId === 'number') ? msg.frameId : senderFrameId(sender);
+		const audioOnly = !!msg.audioOnly;
+		const alsoAudio = !!msg.alsoAudio;
+		const ctx = {
+			videoId,
+			frameId,
+			tabId: msg.tabId != null ? msg.tabId : null,
+			kind: audioOnly ? 'audio' : 'video',
+		};
+		const report = makeProgressReporter(frameId, videoId);
+		const cancelFlag = makeCancelFlag(); // cancel AND pause (see the flag)
+		// A page-path transfer gets a death signal: if its frame never
+		// answers (frozen tab), the await below settles anyway and this
+		// handler falls through to the worker fetch — it must not pin the
+		// keep-alive forever. See the watchers section above.
+		const watchKey = videoId != null ? String(videoId) : null;
+		const watcher = watchKey ? watchPagePath(watchKey) : null;
+		(async () => {
+			beginTransfer();
+			if (videoId != null) bgFetchByVideo.set(videoId, cancelFlag);
+			const filename = String(msg.filename || 'video');
+			try {
+				const manifestUrl = String(msg.manifestUrl || '');
+				// PAGE-CONTEXT PATH FIRST (see the section above): the
+				// page's own requests carry its identity, so a hotlink
+				// gate (HTTP 403 to the extension's requests) still
+				// serves them. Any failure that is not a user cancel
+				// falls through to the worker fetch below — strictly
+				// more capable than the worker path alone.
+				const tabId = msg.tabId != null ? msg.tabId : null;
+				if (pageReachable(tabId)) {
+					try {
+						const plan = await downloadStreamViaPage(tabId, frameId, msg, cancelFlag);
+						const result = await shipSegmentsViaPage(tabId, frameId, plan, watcher ? watcher.death : null);
+						if (result && result.ok) {
+							pushDownloadState(frameId, videoId, { state: 'done', filename: plan.filename });
+							sendResponse({
+								ok: true,
+								filename: plan.filename,
+								audioError: (result && result.audioError) || undefined,
+							});
+							return;
+						}
+						// A cancel is FINAL (the job's cancel result rides
+						// back as the error) — no fallback for a stop the
+						// user asked for.
+						if (result && isCancelMessage((result && result.error) || '')) {
+							throw new Error(result.error);
+						}
+						console.warn(`[video-dl bg] page-context stream failed (${(result && result.error) || 'unknown'}) — falling back to the worker fetch`);
+					} catch (e) {
+						if (cancelFlag && cancelFlag.cancelled) throw e;
+						console.warn(`[video-dl bg] page-context stream unavailable (${errMsg(e)}) — falling back to the worker fetch`);
+					}
+				}
+				if (!(await ensureHostPermission())) {
+					const noPerm = T('errNoPermission', 'No permission to fetch the video from the extension.');
+					notifyDownload(filename, false, noPerm, videoId);
+					sendResponse({ ok: false, error: noPerm });
+					return;
+				}
+				// Everything up to and including the segment fetch is
+				// TRANSIENT-retried once (a manifest/segment request that
+				// hiccups is worth one retry). The SAVE is NOT retried:
+				// by then the bytes are in hand and a save failure is
+				// final.
+				const fetchStream = async () => {
+					const manifest = await fetchAndParseManifest(manifestUrl, cancelFlag);
+					const variant = pickVariant(manifest, String(msg.variant || 'auto'));
+					if (!variant) {
+						throw new Error(T('errNoVariants', 'The manifest offers no downloadable video variants.'));
+					}
+					const plan = await resolveVariantPlan(manifest, variant, (u) => fetchManifestText(u, cancelFlag));
+					const segments = plan.segments || [];
+					if (!segments.length) {
+						throw new Error(T('errNoSegments', 'The stream playlist has no segments.'));
+					}
+					const total = segments.every((s) => s.size > 0)
+						? segments.reduce((n, s) => n + s.size, 0)
+						: 0;
+					console.log(`[video-dl bg] stream download: "${manifestUrl}" -> ${segments.length} segment(s) -> "${filename}"`);
+					const out = await downloadSegmentList(segments, total, report, cancelFlag);
+					// The first segment's url rides out for the TS-name
+					// rule below (a .ts url or video/mp2t mime saves .ts).
+					return { ...out, firstSeg: String((segments[0] && segments[0].url) || '') };
+				};
+				const { blob, mime, firstSeg } = await withTransientRetry(fetchStream, 'the stream download');
+				// TS segments (HLS) save as a .ts file regardless of the
+				// row's extension (the popup keeps its naming for the rest).
+				let fname = filename;
+				if (mime === 'video/mp2t' || /\.ts(\?|#|$)/i.test(firstSeg)) {
+					if (!/\.ts$/i.test(fname)) fname = ensureTsName(fname);
+				}
+				const tags = { title: msg.title || null, artist: msg.host || null };
+				const result = await saveMediaBlob(blob, fname, audioOnly, videoId, tags, alsoAudio, ctx);
+				// Settle the popup's row even if it was closed in the
+				// meantime (a reopened popup reads the pushed state).
+				pushDownloadState(frameId, videoId,
+					result && result.ok
+						? { state: 'done', filename: fname }
+						: { state: 'error', error: (result && result.error) || T('popDownloadFailed', 'Download failed') });
+				sendResponse(result);
+			} catch (e) {
+				// A stream failure is FINAL (the manifest path has no
+				// fallbacks) — notify so a closed popup does not hide it.
+				// UNLESS the popup asked for the capture fallback
+				// (expectFallback): then this failure is intermediate and
+				// the follow-up settles the notice (its success notice, or
+				// the content script's backstop if that fails too).
+				// (A cancel stays quiet either way — notifyDownload
+				// filters those.)
+				if (!msg.expectFallback) {
+					notifyDownload(filename, false, errMsg(e), videoId);
+				}
+				pushDownloadState(frameId, videoId, { state: 'error', error: errMsg(e) });
+				sendResponse({ ok: false, error: errMsg(e) });
+			} finally {
+				if (videoId != null) deleteIfCurrent(bgFetchByVideo, videoId, cancelFlag);
+				releasePagePathWatcher(watchKey, watcher);
+				endTransfer();
+			}
+		})();
+		return true; // async response
+	}
+
+	if (msg.type === 'downloadStart') {
+		// The job's full parameters as the content script sent them (it
+		// logs the same set on the send side); the filename here is the
+		// one the finished capture saves as.
+		console.log(`[video-dl bg] download job ${msg.jobId}: total=${msg.total} byte(s), mime="${msg.mime || 'application/octet-stream'}", filename="${msg.filename || 'video'}", videoId=${msg.videoId != null ? msg.videoId : 'null'}, audioOnly=${!!msg.audioOnly}, alsoAudio=${!!msg.alsoAudio}, title=${JSON.stringify(msg.title || null)}, host=${JSON.stringify(msg.host || null)}, frameId=${senderFrameId(sender)}`);
+		jobs.set(msg.jobId, {
+			parts: [],
+			// Paused (user hit the popup's pause button): incoming chunks
+			// wait in `hold` instead of `parts`, so the transfer SUSPENDS
+			// without losing bytes. The background is the authority — the
+			// content script ships chunks in a tight loop and cannot
+			// backpressure, so the hold must live here.
+			paused: false,
+			hold: [],
+			mime: msg.mime || 'application/octet-stream',
+			filename: msg.filename || 'video',
+			total: Number(msg.total) || 0,
+			received: 0,
+			videoId: msg.videoId || null, // for progress attribution in the popup
+			frameId: senderFrameId(sender),
+			lastProgressPush: 0,
+			audioOnly: !!msg.audioOnly, // "save as audio only": decode on finish
+			alsoAudio: !!msg.alsoAudio, // "also save audio": video + a separate audio file
+			title: msg.title || null,  // ID3 title (TIT2) for MP3 saves
+			host: msg.host || null,    // ID3 artist (TPE1): the page's host
+			// History attribution (the finished capture records it).
+			ctx: {
+				videoId: msg.videoId || null,
+				frameId: senderFrameId(sender),
+				tabId: (sender && sender.tab && sender.tab.id != null) ? sender.tab.id : null,
+				kind: msg.audioOnly ? 'audio' : 'video',
+			},
+		});
+		if (msg.videoId != null) jobByVideo.set(msg.videoId, msg.jobId);
+		// Link a page-path watcher to this job: the no-job deadline must
+		// not kill a transfer that DID start (its stall watchdog takes over
+		// from here — see armStallTimer in the port's adopt).
+		if (msg.videoId != null) {
+			const w = pagePathWatchers.get(String(msg.videoId));
+			if (w && !w.dead) w.jobId = msg.jobId;
+		}
+		// Registry: if THIS worker dies before the job settles, the next
+		// boot finds the record and settles the row (see reconcileInflightJobs).
+		markJobInflight(msg.jobId, {
+			videoId: msg.videoId != null ? msg.videoId : null,
+			frameId: senderFrameId(sender),
+			filename: msg.filename || 'video',
+			total: Number(msg.total) || 0,
+			startedAt: Date.now(),
+		});
+		beginTransfer();
+		// The content script must now open its stream port. If it never
+		// does (the page navigated/reloaded in that window), the job —
+		// and the activeTransfer it holds — would leak forever (see
+		// jobConnectTimers). A real port cancels this timer on connect.
+		const connectTimer = setTimeout(() => {
+			jobConnectTimers.delete(msg.jobId);
+			if (portsByJob.has(msg.jobId)) return; // connected in the meantime
+			console.warn(`[video-dl bg] job ${msg.jobId} never connected its stream port — dropping it (page gone?)`);
+			const j = jobs.get(msg.jobId);
+			// A page-path transfer whose port never opened is dead: settle
+			// its watcher so the downloadStream handler falls through to
+			// the worker fetch instead of awaiting a frozen frame forever.
+			if (j && j.videoId != null) {
+				const w = pagePathWatchers.get(String(j.videoId));
+				if (w && !w.dead && w.jobId === msg.jobId) killPagePathWatcher(String(j.videoId), 'its chunk job never connected');
+			}
+			dropJobById(msg.jobId);
+		}, JOB_CONNECT_TIMEOUT_MS);
+		jobConnectTimers.set(msg.jobId, connectTimer);
+		sendResponse({ ok: true });
+	}
+
+	if (msg.type === 'downloadViaBackground') {
+		// The request as the content script sent it (backgroundFetchDownload
+		// logs the fetch start; saveBlob the name that lands on disk).
+		console.log(`[video-dl bg] background fetch requested: url="${msg.url}" filename="${msg.filename}" audioOnly=${!!msg.audioOnly} alsoAudio=${!!msg.alsoAudio} videoId=${msg.videoId != null ? msg.videoId : 'null'}`);
+		// Name-guaranteed fetch: the worker fetches the URL in the extension
+		// context (bypasses CORS, keeps the profile's cookies) and saves it
+		// through an object URL, so our filename always wins and
+		// Content-Disposition cannot override it.
+		const videoId = msg.videoId || null;
+		const frameId = senderFrameId(sender);
+		const audioOnly = !!msg.audioOnly;
+		const alsoAudio = !!msg.alsoAudio;
+		// History attribution (the save records it): the sender's tab and
+		// frame, and the row's kind (an audio-only save records 'audio').
+		const ctx = {
+			videoId,
+			frameId,
+			tabId: (sender && sender.tab && sender.tab.id != null) ? sender.tab.id : null,
+			kind: audioOnly ? 'audio' : 'video',
+		};
+		// Throttled like the chunk path: a bursty CDN can yield many small
+		// reads, and the popup does not need more than ~10 ticks/s.
+		const report = (() => {
+			let last = 0;
+			return (received, total) => {
+				const now = Date.now();
+				if (now - last < PROGRESS_PUSH_INTERVAL_MS && !(total > 0 && received >= total)) return;
+				last = now;
+				pushProgress(frameId, videoId, received, total);
+			};
+		})();
+		// A cancel request flips `cancelled` (checked between reads) and
+		// aborts the fetch (stops a pending read immediately); a pause
+		// request blocks the read loop (makeCancelFlag).
+		const cancelFlag = makeCancelFlag();
+		(async () => {
+			beginTransfer();
+			if (videoId != null) bgFetchByVideo.set(videoId, cancelFlag);
+			const filename = String(msg.filename || 'video');
+			try {
+				if (!(await ensureHostPermission())) {
+					const noPerm = T('errNoPermission', 'No permission to fetch the video from the extension.');
+					notifyDownload(filename, false, noPerm, videoId);
+					sendResponse({ ok: false, error: noPerm });
+					return;
+				}
+				// ID3 tags for an audio-only MP3 save: the content script
+				// knows the video's title and the page's host.
+				const tags = { title: msg.title || null, artist: msg.host || null };
+				sendResponse(await backgroundFetchDownload(
+					String(msg.url || ''), filename, report, audioOnly, alsoAudio, videoId, cancelFlag, tags, ctx));
+			} catch (e) {
+				// A throw here is a PRE-save failure (the fetch itself was
+				// refused — e.g. HTTP 403 — or the body was empty) and the
+				// FINAL one: the content script only reaches this path after
+				// its own attempts failed. Surface it so a closed popup
+				// does not hide the error (the content script's backstop
+				// dedups against this notice).
+				notifyDownload(filename, false, errMsg(e), videoId);
+				sendResponse({ ok: false, error: errMsg(e) });
+			} finally {
+				if (videoId != null) deleteIfCurrent(bgFetchByVideo, videoId, cancelFlag);
+				endTransfer();
+			}
+		})();
+		return true; // async response
+	}
+
+	if (msg.type === 'saveFile') {
+		// A file the popup already has in hand — a subtitle track's text,
+		// a thumbnail's data URL, or a remote poster URL — saved through
+		// the same chrome.downloads funnel as a video, so the download
+		// folder, conflict handling and "save as" all apply. A remote
+		// URL needs the host permission (granted at install): if it is
+		// ever missing, the popup holds the user gesture, asks on
+		// 'no-host-permission', and retries.
+		(async () => {
+			try {
+				const filename = String(msg.filename || 'file');
+				let blob = null;
+				if (typeof msg.text === 'string') {
+					// Subtitles (and other text): the bytes are the message.
+					blob = new Blob([msg.text], { type: (typeof msg.mime === 'string' && msg.mime) || 'text/plain' });
+				} else if (typeof msg.dataUrl === 'string' && /^data:/i.test(msg.dataUrl)) {
+					// A thumbnail: the popup's decoded first frame.
+					const res = await fetch(msg.dataUrl);
+					if (!res.ok) throw new Error(T('errFetchFailed', `Fetch failed: HTTP ${res.status}`, res.status));
+					blob = await res.blob();
+				} else if (typeof msg.url === 'string' && /^https?:/i.test(msg.url)) {
+					// A remote poster / file: extension-context fetch (the
+					// profile's cookies, no CORS wall) under the host permission.
+					if (!(await hasHostPermission())) {
+						sendResponse({ ok: false, error: 'no-host-permission' });
+						return;
+					}
+					const res = await fetch(msg.url, { credentials: 'include', cache: 'no-store' });
+					if (!res.ok) throw new Error(T('errFetchFailed', `Fetch failed: HTTP ${res.status}`, res.status));
+					// Capped read: these saves are thumbnails / subtitles / posters —
+					// small by nature. An uncapped res.blob() on a URL that turns out
+					// to be a huge file (a misconfigured poster, a hostile page) would
+					// pull the whole thing into the worker's heap; readBodyPrefix stops
+					// at the cap and cancels the stream instead. A body-less response
+					// falls back to blob() (there is nothing to cap then).
+					blob = res.body
+						? new Blob([await readBodyPrefix(res.body, SAVE_FILE_MAX_BYTES)], { type: (typeof msg.mime === 'string' && msg.mime) || '' })
+						: await res.blob();
+				}
+				if (!blob) {
+					sendResponse({ ok: false, error: 'Nothing to save (no text, dataUrl, or url).' });
+					return;
+				}
+				// No videoId: these saves are not part of a tracked download —
+				// the history records them as 'file' (thumbnail / subtitles).
+				sendResponse(await saveBlob(blob, filename, null, { kind: 'file' }));
+			} catch (e) {
+				sendResponse({ ok: false, error: errMsg(e) });
+			}
+		})();
+		return true; // async response
+	}
+
+	if (msg.type === 'videoThumbnail') {
+		// Fetch a small byte prefix of a cross-origin video so the popup can
+		// decode a first frame. The page's canvas is tainted for such videos
+		// (they load without CORS), but an extension-context fetch is not,
+		// and the popup draws from its own blob — which never taints.
+		(async () => {
+			try {
+				const url = String(msg.url || '');
+				if (!/^https?:/i.test(url)) {
+					sendResponse({ ok: false, error: 'Only http(s) URLs are supported.' });
+					return;
+				}
+				if (!(await hasHostPermission())) {
+					sendResponse({ ok: false, error: 'no-host-permission' });
+					return;
+				}
+				sendResponse(await fetchThumbnailPrefix(url, msg.maxBytes, msg.tailBytes));
+			} catch (e) {
+				sendResponse({ ok: false, error: errMsg(e) });
+			}
+		})();
+		return true; // async response
+	}
+
+	if (msg.type === 'videoSize') {
+		// Report the total size of a directly linked video without
+		// downloading it. The page context cannot read the size headers
+		// cross-origin (Content-Length / Content-Range are not
+		// CORS-safelisted), but an extension-context fetch can.
+		(async () => {
+			try {
+				const url = String(msg.url || '');
+				if (!/^https?:/i.test(url)) {
+					sendResponse({ ok: false, error: 'Only http(s) URLs are supported.' });
+					return;
+				}
+				if (!(await hasHostPermission())) {
+					sendResponse({ ok: false, error: 'no-host-permission' });
+					return;
+				}
+				const size = await probeFileSize(url);
+				sendResponse(size
+					? { ok: true, size }
+					: { ok: false, error: 'The server did not report a file size.' });
+			} catch (e) {
+				sendResponse({ ok: false, error: errMsg(e) });
+			}
+		})();
+		return true; // async response
+	}
+});
+
+/* ---------------- streamed bytes (blob: / MSE / fetched) ---------------- */
+
+/** Throttled progress push for a chunk job: at most one per 100 ms, so a
+    burst of 1 MiB chunks from a fast page cannot flood the popup. */
+const PROGRESS_PUSH_INTERVAL_MS = 100;
+function pushJobProgress(job) {
+	if (!job.videoId) return;
+	const now = Date.now();
+	if (now - (job.lastProgressPush || 0) < PROGRESS_PUSH_INTERVAL_MS) return;
+	job.lastProgressPush = now;
+	pushProgress(job.frameId, job.videoId, job.received, job.total);
+}
+
+/** Move the chunks that arrived while the job was PAUSED (held in
+    `job.hold`, not counted in `received`) into `job.parts` — called on
+    resume and before the job finishes. Order is preserved: hold chunks
+    are always appended after the parts that were accepted before them. */
+function drainHold(job) {
+	if (!job || !job.hold || !job.hold.length) return;
+	for (const b of job.hold) {
+		job.parts.push(b);
+		job.received += b.byteLength;
+	}
+	job.hold.length = 0;
+}
+
+/* ---------------- chunk-job watchdogs ----------------
+   Two timers keep a leaked or stalled chunk job from pinning the worker:
+   - the CONNECT timer (jobConnectTimers, set in the downloadStart handler)
+     drops a job whose stream port never opens at all;
+   - the STALL timer below drops one whose chunks STOP arriving on an open
+     port — a frozen page keeps the port but ships nothing. Both are cleared
+     when the job settles (done / cancel / disconnect). */
+
+function clearStallTimer(jobId) {
+	const t = jobStallTimers.get(jobId);
+	if (t) clearTimeout(t);
+	jobStallTimers.delete(jobId);
+}
+
+/** (Re-)arm a job's stall timer: it fires only if NO chunk is accepted for
+    JOB_STALL_TIMEOUT_MS — every accepted chunk pushes the deadline out. */
+function armStallTimer(jobId) {
+	clearStallTimer(jobId);
+	jobStallTimers.set(jobId, setTimeout(() => {
+		jobStallTimers.delete(jobId);
+		stallDropJob(jobId);
+	}, JOB_STALL_TIMEOUT_MS));
+}
+
+/** Free a chunk job and everything tracking it: the port reference, both
+    cleanup timers, the videoId mapping (identity-guarded — a retry's newer
+    job keeps its own entry) and the keep-alive count. */
+function dropJobById(jobId) {
+	portsByJob.delete(jobId);
+	clearStallTimer(jobId);
+	const pendingConnect = jobConnectTimers.get(jobId);
+	if (pendingConnect) {
+		clearTimeout(pendingConnect);
+		jobConnectTimers.delete(jobId);
+	}
+	const j = jobs.get(jobId);
+	if (j && j.videoId != null) deleteIfCurrent(jobByVideo, j.videoId, jobId);
+	if (jobs.delete(jobId)) {
+		endTransfer();
+		console.log(`[video-dl bg] job ${jobId} dropped (${j ? j.received : 0} bytes received)`);
+	}
+	// The job settled: its registry record must not survive to confuse the
+	// next boot's reconciliation (fire-and-forget; a storage failure just
+	// leaves a stale record that reconciles as an orphan — harmless).
+	unmarkJobInflight(jobId);
+}
+
+/** A chunk job's stream went silent (a frozen page keeps its port open but
+    ships nothing): free the job, tell the content script so its row settles
+    instead of hanging on a result that would never arrive, and settle any
+    page-path watcher waiting on it (the downloadStream handler then falls
+    through to the worker fetch). */
+function stallDropJob(jobId) {
+	const j = jobs.get(jobId);
+	if (!j) return; // settled in the meantime
+	console.warn(`[video-dl bg] job ${jobId} stalled — no chunks for ${JOB_STALL_TIMEOUT_MS} ms, dropping it`);
+	if (j.videoId != null) killPagePathWatcher(String(j.videoId), 'its chunk job stalled');
+	const port = portsByJob.get(jobId);
+	if (port) {
+		try {
+			port.postMessage({ type: 'result', ok: false, error: T('errTransferStalled', 'The download stalled — no data arrived for several minutes.') });
+		} catch { }
+	}
+	dropJobById(jobId);
+	if (port) { try { port.disconnect(); } catch { } }
+}
+
+/** Call `cb(state)` once when the browser-driven download `id` reaches a
+    terminal state (complete / canceled / interrupted). Used by the timeout
+    path: waitDownloadState gave up waiting, but the browser is still
+    working on it — the cancel tracking and the completion notice must
+    follow the REAL settlement, not the abandoned wait. */
+function watchTerminalState(id, cb) {
+	if (id == null || typeof chrome === 'undefined' || !chrome.downloads
+		|| !chrome.downloads.onChanged || typeof chrome.downloads.onChanged.addListener !== 'function') return;
+	const listener = (delta) => {
+		if (!delta || delta.id !== id || !delta.state || !delta.state.current) return;
+		const s = delta.state.current;
+		if (s === 'complete' || s === 'canceled' || s === 'interrupted') {
+			try { chrome.downloads.onChanged.removeListener(listener); } catch { }
+			try { cb(s); } catch { }
+		}
+	};
+	chrome.downloads.onChanged.addListener(listener);
+}
+
+chrome.runtime.onConnect.addListener((port) => {
+	if (port.name !== 'videoStream') {
+		try { port.disconnect(); } catch { }
+		return;
+	}
+	// The job id travels as the port's FIRST message (connectInfo only
+	// accepts `name` / `includeTlsChannelId` — extra properties are
+	// rejected, and properties set on the port object stay local to the
+	// sender's realm). `hello` always precedes the first chunk.
+	let job = null;
+	let jobId = null;
+
+	const adopt = () => {
+		job = jobs.get(jobId) || null;
+		if (!job) {
+			console.warn(`[video-dl bg] stream port for unknown job ${jobId} — dropping`);
+			try { port.disconnect(); } catch { }
+			return;
+		}
+		portsByJob.set(jobId, port);
+		// The port is in: cancel the never-connected cleanup timer and
+		// start the stall watchdog (re-armed on every accepted chunk).
+		const connectTimer = jobConnectTimers.get(jobId);
+		if (connectTimer) {
+			clearTimeout(connectTimer);
+			jobConnectTimers.delete(jobId);
+		}
+		armStallTimer(jobId);
+		console.log(`[video-dl bg] stream port connected for job ${jobId} (${job.received} bytes received so far)`);
+	};
+
+	const dropJob = () => { dropJobById(jobId); };
+
+	port.onMessage.addListener((msg) => {
+		if (!msg) return;
+		if (msg.type === 'hello') {
+			jobId = msg.jobId;
+			adopt();
+			return;
+		}
+		if (!job) return; // `hello` always precedes the first chunk
+		if (msg.type === 'chunk') {
+			// Some browsers mangle typed arrays in postMessage (they arrive
+			// as plain objects); the sender ships a base64 copy for that.
+			const bytes = isBytes(msg.data)
+				? msg.data
+				: (typeof msg.dataB64 === 'string' ? base64ToBytes(msg.dataB64) : null);
+			if (bytes && bytes.byteLength) {
+				// The transfer is alive: push the stall deadline out.
+				armStallTimer(jobId);
+				if (job.paused) {
+					// Paused: hold the bytes (the transfer is suspended,
+					// not lost) until resume — see drainHold.
+					job.hold.push(bytes);
+				} else {
+					job.parts.push(bytes);
+					job.received += bytes.byteLength;
+					pushJobProgress(job);
+				}
+			} else {
+				console.warn('[video-dl bg] dropped a chunk with no usable bytes (payload mangled by the browser?)');
+			}
+		} else if (msg.type === 'done') {
+			// Chunks that arrived while paused are part of the file too —
+			// fold them in before the save.
+			drainHold(job);
+			// Final progress push so the popup's bar reaches the final
+			// value (mid-stream pushes are throttled and may lag).
+			pushProgress(job.frameId, job.videoId, job.received, job.total);
+			finishJob(job).then(
+				(result) => {
+					// The content script settles on `type: 'result'` — the
+					// save's own payload ({ ok, audioError? } or
+					// { ok: false, error }) rides inside it.
+					try { port.postMessage({ type: 'result', ...(result || { ok: true }) }); } catch { }
+				},
+				(e) => {
+					// A save / encode failure (e.g. the audio track could
+					// not be decoded): report the error so the content
+					// script settles the row as "Retry" instead of hanging
+					// on a result that would never arrive, and surface it
+					// (the content script's backstop dedups against this
+					// notice for the same video).
+					notifyDownload(job.filename, false, errMsg(e), job.videoId);
+					try { port.postMessage({ type: 'result', ok: false, error: errMsg(e) }); } catch { }
+				},
+			).finally(dropJob);
+		} else if (msg.type === 'cancel') {
+			dropJob();
+			try { port.disconnect(); } catch { }
+		}
+	});
+
+	// The page went away (navigation, reload) mid-transfer: free the job.
+	// (Before `hello` there is no job to free — the connect timer owns
+	// that cleanup.)
+	port.onDisconnect.addListener(() => { if (job) dropJob(); });
+});
+
+const THUMB_PREFIX_BYTES = 2 * 1024 ** 2;   // default: fetch the first 2 MiB
+// Hard cap on the fetched head. The response carries the raw bytes AND a
+// base64 copy (2.33x total), and runtime messages are limited to 64 MiB,
+// so keep this well below ~27 MiB.
+const THUMB_MAX_BYTES = 16 * 1024 ** 2;
+
+/* Cap on the saveFile remote fetch: these saves are thumbnails / subtitles /
+   posters — small by nature. A generous ceiling (256 MiB) that still stops a
+   misconfigured or hostile URL from pulling an unbounded body into the worker's
+   heap. readBodyPrefix cancels the stream once the cap is reached. */
+const SAVE_FILE_MAX_BYTES = 256 * 1024 ** 2;
+
+/** Read `url` far enough for the popup to decode a first frame.
+    `maxBytes`: head size to fetch (Range request; if the server rejects
+    or ignores it, cap the full stream). 0 = the whole file, capped at
+    THUMB_MAX_BYTES.
+    `tailBytes`: when set and the head is an MP4, also fetch the last
+    `tailBytes` of the file and splice the moov atom (MP4 index) out of
+    it onto the head — files that keep the moov atom at the end cannot
+    be opened from the head alone. */
+async function fetchThumbnailPrefix(url, maxBytes, tailBytes) {
+	if (maxBytes == null) maxBytes = THUMB_PREFIX_BYTES;
+	if (typeof maxBytes !== 'number' || maxBytes < 0 || maxBytes > THUMB_MAX_BYTES) maxBytes = THUMB_MAX_BYTES;
+	const whole = maxBytes === 0;
+	const cap = whole ? THUMB_MAX_BYTES : maxBytes;
+	const attempt = (headers) =>
+		fetch(url, { headers, credentials: 'include', cache: 'no-store' });
+	let res;
+	try {
+		res = whole
+			? await attempt(undefined)
+			: await attempt({ Range: `bytes=0-${cap - 1}` });
+		if (!res.ok) res = await attempt(undefined); // server rejected the range
+	} catch {
+		res = await attempt(undefined);
+	}
+	if (!res.ok) throw new Error(T('errFetchFailed', `Fetch failed: HTTP ${res.status}`, res.status));
+	if (!res.body) throw new Error(T('errEmptyBody', 'The video returned an empty body.'));
+
+	const head = await readBodyPrefix(res.body, cap);
+	if (!head.byteLength) throw new Error(T('errEmptyBody', 'The video returned an empty body.'));
+	const mime = (res.headers.get('content-type') || '').split(';')[0].trim() || null;
+
+	if (tailBytes && looksLikeMp4(head)) {
+		const moov = await fetchMoov(url, tailBytes, totalFileSize(res.headers));
+		const spliced = moov ? spliceMp4Head(head, moov) : null;
+		if (spliced) return { ok: true, data: spliced, dataB64: bytesToBase64(spliced), mime };
+	}
+	return { ok: true, data: head, dataB64: bytesToBase64(head), mime };
+}
+
+/** Some browsers mangle typed arrays in runtime message responses (they
+    arrive as plain objects). A base64 string always survives the trip, so
+    it is shipped alongside the raw bytes and used as a fallback. */
+function bytesToBase64(bytes) {
+	let bin = '';
+	const CHUNK = 0x8000; // keep fromCharCode.apply under the arg-count limit
+	for (let i = 0; i < bytes.length; i += CHUNK) {
+		bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+	}
+	return btoa(bin);
+}
+
+function base64ToBytes(b64) {
+	const bin = atob(b64);
+	const out = new Uint8Array(bin.length);
+	for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+	return out;
+}
+
+const isBytes = (x) => x !== null && typeof x === 'object' &&
+	typeof x.byteLength === 'number' && typeof x.slice === 'function';
+
+async function readBodyPrefix(body, cap) {
+	const chunks = [];
+	let received = 0;
+	const reader = body.getReader();
+	while (received < cap) {
+		const { value, done } = await reader.read();
+		if (done) break;
+		if (!value || !value.byteLength) continue;
+		// A single read can burst far beyond the remaining budget (CDNs
+		// like to dump big buffers at once); keep only what still fits.
+		const take = Math.min(value.byteLength, cap - received);
+		chunks.push(value.subarray(0, take));
+		received += take;
+	}
+	reader.cancel().catch(() => { });
+	const data = new Uint8Array(received);
+	let off = 0;
+	for (const c of chunks) { data.set(c, off); off += c.byteLength; }
+	return data;
+}
+
+/** Total file size from the response: 206 replies carry it in
+    Content-Range ("bytes 0-1023/12345"), 200 replies in Content-Length. */
+function totalFileSize(headers) {
+	const cr = headers.get('content-range');
+	if (cr) {
+		const m = cr.match(/\/(\d+)\s*$/);
+		if (m) return Number(m[1]);
+	}
+	const cl = headers.get('content-length');
+	if (cl && /^\d+$/.test(cl)) return Number(cl);
+	return null;
+}
+
+/** Total size of `url` without downloading the file, or null when the
+    server does not say. HEAD is cheapest (no body at all); then a
+    single-byte range GET, because some servers reject HEAD (405/403) and
+    only report the total on a partial reply (Content-Range). A chunked
+    stream with neither header has no discoverable size. */
+async function probeFileSize(url) {
+	const attempt = (init) =>
+		fetch(url, { ...init, credentials: 'include', cache: 'no-store' });
+
+	// 1) HEAD.
+	try {
+		const res = await attempt({ method: 'HEAD' });
+		if (res.ok) {
+			const size = totalFileSize(res.headers);
+			if (size) return size;
+			// ok but no size header (chunked stream): the range probe
+			// below may still reveal the total.
+		}
+	} catch { /* unreachable or blocked: last try is the range probe */ }
+
+	// 2) Single-byte range GET. The total usually arrives in
+	//    Content-Range ("bytes 0-0/12345"); if the server ignores the
+	//    range, Content-Length is the whole file. Abort the body as soon
+	//    as the headers are read — no bytes are transferred.
+	try {
+		const res = await attempt({ headers: { Range: 'bytes=0-0' } });
+		if (res.ok) {
+			if (res.body) res.body.cancel().catch(() => { });
+			return totalFileSize(res.headers);
+		}
+	} catch { /* blocked or unreachable */ }
+	return null;
+}
+
+const looksLikeMp4 = (bytes) =>
+	bytes.byteLength >= 12 &&
+	bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70; // 'ftyp'
+
+/** Fetch the last `tailBytes` of `url` and return the moov atom if it is
+    the file's final box (true for moov-at-end MP4s). */
+async function fetchMoov(url, tailBytes, total) {
+	try {
+		let res = null;
+		if (total && total > 0) {
+			const from = Math.max(0, total - tailBytes);
+			res = await fetch(url, {
+				headers: { Range: `bytes=${from}-${total - 1}` },
+				credentials: 'include',
+				cache: 'no-store',
+			});
+		}
+		if (!res || !res.ok) {
+			// No usable total size: ask for a back-range and let the server clamp to EOF.
+			res = await fetch(url, {
+				headers: { Range: 'bytes=1073741823-' },
+				credentials: 'include',
+				cache: 'no-store',
+			});
+		}
+		if (!res.ok || !res.body) return null;
+		const data = await readBodyPrefix(res.body, tailBytes);
+		return extractTrailingMp4Box(data, 'moov');
+	} catch {
+		return null;
+	}
+}
+
+/** The box ends exactly at the end of `bytes` (EOF), but its size is only
+    known from its header, which sits at (EOF - size): scan backwards for
+    the 4cc and verify the declared size reaches EOF. Handles u32 size and
+    largesize (size field === 1). */
+function extractTrailingMp4Box(bytes, type) {
+	if (bytes.byteLength < 8 || type.length !== 4) return null;
+	const t = [type.charCodeAt(0), type.charCodeAt(1), type.charCodeAt(2), type.charCodeAt(3)];
+	const end = bytes.byteLength;
+	for (let i = end - 4; i >= 4; i--) {
+		if (bytes[i] !== t[0] || bytes[i + 1] !== t[1] || bytes[i + 2] !== t[2] || bytes[i + 3] !== t[3]) continue;
+		const headerStart = i - 4;
+		const dv = new DataView(bytes.buffer, bytes.byteOffset + headerStart, 16);
+		const size32 = dv.getUint32(0, false);
+		if (size32 === 1) {
+			const big = dv.getBigUint64(8, false); // largesize follows the 4cc
+			if (big > 0xffffffffn) continue;
+			if (Number(big) === end - headerStart) return bytes.slice(headerStart);
+		} else if (size32 === end - headerStart) {
+			return bytes.slice(headerStart);
+		}
+	}
+	return null;
+}
+
+/** Resize the (truncated) mdat box of `head` to the bytes we actually
+    have, then append the `moov` box. stco/co64 offsets keep working
+    because the head bytes sit at their original file offsets. */
+function spliceMp4Head(head, moov) {
+	const dv = new DataView(head.buffer, head.byteOffset, head.byteLength);
+	let mdatOff = -1;
+	let off = 0;
+	while (off + 8 <= head.byteLength) {
+		const type = String.fromCharCode(head[off + 4], head[off + 5], head[off + 6], head[off + 7]);
+		if (type === 'mdat') { mdatOff = off; break; }
+		const size = dv.getUint32(off, false);
+		if (size < 8) return null; // malformed
+		off += size;
+	}
+	if (mdatOff < 0) return null;
+
+	const newMdatSize = head.byteLength - mdatOff; // mdat runs (truncated) to the end of the head
+	if (newMdatSize < 8) return null;
+	const large = dv.getUint32(mdatOff + 8, false) === 1 && mdatOff + 16 <= head.byteLength;
+	if (large) dv.setBigUint64(mdatOff + 16, BigInt(newMdatSize), false);
+	else dv.setUint32(mdatOff, newMdatSize, false);
+
+	const out = new Uint8Array(head.byteLength + moov.byteLength);
+	out.set(head, 0);
+	out.set(moov, head.byteLength);
+	return out;
+}
+
+/** Fetch `url` in the worker and save it as `filename`. Saving via an
+    object URL guarantees the filename: the browser downloads *our* blob,
+    so the server's Content-Disposition header cannot override it. The
+    body is read through its stream (instead of res.blob()) so `report`
+    can be fed with (received, total) as the bytes arrive — that is what
+    drives the popup's progress bar on this path. With `audioOnly`, the
+    audio track is decoded and a .wav is saved instead; with `alsoAudio`,
+    the video AND a separate audio file are saved (see saveMediaBlob).
+    A TRANSIENT failure (the fetch itself, or a read that drops) is
+    retried exactly once — the content script does NOT wrap this call,
+    so this is the strategy's one retry. */
+async function backgroundFetchDownload(url, filename, report, audioOnly, alsoAudio, videoId, cancelFlag, tags, ctx) {
+	const once = () => backgroundFetchOnce(url, filename, report, audioOnly, alsoAudio, videoId, cancelFlag, tags, ctx);
+	return withTransientRetry(once, 'the background fetch');
+}
+
+async function backgroundFetchOnce(url, filename, report, audioOnly, alsoAudio, videoId, cancelFlag, tags, ctx) {
+	console.log(`[video-dl bg] background fetch started: "${url}" -> "${filename}"${audioOnly ? ' (audio only)' : ''}${alsoAudio ? ' (video + audio)' : ''}`);
+	const canceled = () => new Error(T('errCanceled', 'Download was canceled.'));
+	const signal = (cancelFlag && cancelFlag.signal) || undefined;
+	let res;
+	try {
+		try {
+			res = await fetch(url, { credentials: 'include', cache: 'no-store', signal });
+		} catch (e) {
+			// An abort is a user cancel, not a network failure (and must
+			// not be "retried" by the fallback fetch below).
+			if (cancelFlag && cancelFlag.cancelled) throw canceled();
+			res = await fetch(url, { cache: 'no-store', signal });
+		}
+	} catch (e) {
+		if (cancelFlag && cancelFlag.cancelled) throw canceled();
+		throw e;
+	}
+	if (cancelFlag && cancelFlag.cancelled) throw canceled();
+	if (!res.ok) throw new Error(T('errFetchFailed', `Fetch failed: HTTP ${res.status}`, res.status));
+
+	const canStream = !!(res.body && typeof res.body.getReader === 'function');
+	if (!canStream) {
+		const blob = await res.blob();
+		if (cancelFlag && cancelFlag.cancelled) throw canceled();
+		if (!blob.size) throw new Error(T('errEmptyBody', 'The video returned an empty body.'));
+		return saveMediaBlob(blob, filename, audioOnly, videoId, tags, alsoAudio, ctx);
+	}
+
+	const total = Number(res.headers.get('content-length')) || 0;
+	const parts = [];
+	let received = 0;
+	const reader = res.body.getReader();
+	for (;;) {
+		// A cancel request arrived: stop pulling bytes and report it as a
+		// canceled download (the content script does not retry other paths).
+		if (cancelFlag && cancelFlag.cancelled) {
+			reader.cancel().catch(() => { });
+			throw canceled();
+		}
+		// Paused: hold here (the pending read stays open and buffers)
+		// until resume — cancel releases the wait as a cancel.
+		if (cancelFlag && typeof cancelFlag.waitIfPaused === 'function') {
+			await cancelFlag.waitIfPaused();
+		}
+		let step;
+		try {
+			step = await reader.read();
+		} catch (e) {
+			// An abort (cancel) rejects a pending read; surface it as a
+			// cancel, not a network error.
+			if (cancelFlag && cancelFlag.cancelled) throw canceled();
+			throw e;
+		}
+		const { value, done } = step;
+		if (done) break;
+		if (!value || !value.byteLength) continue;
+		parts.push(value);
+		received += value.byteLength;
+		if (report) report(received, total);
+	}
+	const mime = (res.headers.get('content-type') || '').split(';')[0].trim() || 'application/octet-stream';
+	const blob = new Blob(parts, { type: mime });
+	parts.length = 0; // the blob owns the bytes now — free the part references
+	if (!blob.size) throw new Error(T('errEmptyBody', 'The video returned an empty body.'));
+	return saveMediaBlob(blob, filename, audioOnly, videoId, tags, alsoAudio, ctx);
+}
+
+/* ---------------- offscreen document ----------------
+   A Chrome MV3 service worker has NO URL.createObjectURL and NO Web
+   Audio API — both are document-scoped in Chromium (the worker throws
+   on both; a page has both). The offscreen document (offscreen/) does
+   the two things the worker cannot: create object URLs for blob saves,
+   and decode audio tracks. Everything else (fetch, encode, save,
+   history) stays in the worker. When the offscreen API is absent
+   (non-Chrome test sandboxes) every call falls back to the worker's
+   own capabilities, so the code keeps running there. */
+
+let offscreenReadyPromise = null;
+/** Liveness of the offscreen document, as confirmed by a successful ping or
+    message round trip. false = unconfirmed (first use after a worker start)
+    or known-dead: the next offscreenMessage probes — and, when dead, has
+    ensureOffscreen re-create the document — before its real message goes.
+    true = a round trip succeeded, so bulk shipments skip the per-message
+    probe entirely. */
+let offscreenAlive = false;
+
+function offscreenSupported() {
+	return typeof chrome !== 'undefined'
+		&& !!(chrome.offscreen && typeof chrome.offscreen.createDocument === 'function')
+		&& typeof chrome.runtime !== 'undefined'
+		&& typeof chrome.runtime.sendMessage === 'function';
+}
+
+/** Make sure the offscreen document is open (idempotent — it survives
+    worker restarts, and creating a second one throws, which we treat
+    as "already open"). Resolves true when available, null otherwise. */
+function ensureOffscreen() {
+	if (!offscreenSupported()) return Promise.resolve(null);
+	if (!offscreenReadyPromise) {
+		offscreenReadyPromise = (async () => {
+			try {
+				await chrome.offscreen.createDocument({
+					url: 'offscreen/offscreen.html',
+					reasons: [chrome.offscreen.Reason.WORKERS, chrome.offscreen.Reason.AUDIO_PLAYBACK],
+					justification: 'Create blob URLs for downloads and decode audio tracks',
+				});
+			} catch (e) {
+				// "Only a single offscreen document can be created" — the
+				// worker restarted and the document is still open. Fine.
+			}
+			return true;
+		})();
+		offscreenReadyPromise.catch(() => { offscreenReadyPromise = null; });
+	}
+	return offscreenReadyPromise.then(() => true).catch(() => null);
+}
+
+/** One runtime message to the extension, with a timeout. Rejects on a
+    timeout, a lastError (e.g. "Receiving end does not exist" when the
+    document is gone) or a synchronous throw. */
+function osSend(m, ms) {
+	return new Promise((resolve, reject) => {
+		const to = setTimeout(() => reject(new Error('The offscreen helper timed out.')), ms);
+		try {
+			chrome.runtime.sendMessage(m, (r) => {
+				clearTimeout(to);
+				const err = (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError);
+				if (err) reject(new Error(err.message));
+				else resolve(r);
+			});
+		} catch (e) {
+			clearTimeout(to);
+			reject(e);
+		}
+	});
+}
+
+/** True when an error means "the receiving end is GONE" (Chrome discarded
+    or closed the offscreen document), as opposed to "busy or slow" (a
+    timeout — the document may answer later messages fine). */
+const OFFSCREEN_DEAD_RE = /receiving end does not exist|could not establish connection|message port closed/i;
+
+/** The document died: forget the confirmation so the next ensureOffscreen
+    re-creates it. State that lived INSIDE the old document (a partially
+    shipped blob, decoded channels) is gone with it — an operation in
+    flight fails cleanly and its caller falls back; later operations get
+    the fresh document. */
+function markOffscreenDead() {
+	offscreenAlive = false;
+	offscreenReadyPromise = null;
+}
+
+/** Probe until the document's listener answers (it may still be loading
+    when createDocument resolves). Sets offscreenAlive on success. */
+async function pingOffscreen() {
+	const deadline = Date.now() + 8000;
+	while (Date.now() < deadline) {
+		try {
+			await osSend({ type: 'offscreenPing' }, 2000);
+			offscreenAlive = true;
+			return true;
+		} catch {
+			await new Promise((r) => setTimeout(r, 250));
+		}
+	}
+	return false;
+}
+
+/** Send a message to the offscreen document and wait for its response.
+    Returns the response, or null when the document is unavailable (the
+    caller falls back to the worker's own APIs). The probe runs only while
+    liveness is unconfirmed — first use after a worker start, or after a
+    death — so a bulk shipment pays for ONE ping, not one per message. A
+    dead-document error re-creates the document and retries ONCE; a timeout
+    (a busy document) is reported as before and does NOT trigger recovery. */
+async function offscreenMessage(msg, timeoutMs) {
+	if (!(await ensureOffscreen())) return null;
+
+	// Wait for the receiving end to be up when unconfirmed (listener
+	// registration after createDocument, or re-creation after a death).
+	if (!offscreenAlive && !(await pingOffscreen())) return null;
+
+	try {
+		const r = await osSend(msg, timeoutMs || 30000);
+		offscreenAlive = true; // any successful round trip confirms liveness
+		return r;
+	} catch (e) {
+		if (!OFFSCREEN_DEAD_RE.test(String((e && e.message) || e))) {
+			console.warn('[video-dl bg] offscreen message failed:', (e && e.message) || e);
+			return null;
+		}
+		// The document is gone: re-create it and retry ONCE.
+		console.warn('[video-dl bg] offscreen document died — re-creating it');
+		markOffscreenDead();
+		try {
+			if (!(await ensureOffscreen())) return null;
+			if (!(await pingOffscreen())) return null;
+			const r = await osSend(msg, timeoutMs || 30000);
+			offscreenAlive = true;
+			return r;
+		} catch (e2) {
+			console.warn('[video-dl bg] offscreen retry failed:', (e2 && e2.message) || e2);
+			return null;
+		}
+	}
+}
+
+/** Ship a blob's bytes to the offscreen document and assemble the Blob
+    there. BINARY TYPES DO NOT SURVIVE extension messaging (a Blob and an
+    ArrayBuffer both arrive as plain objects — verified), so the bytes go
+    as base64 chunks; a base64 string always makes the trip. 1 MiB per
+    chunk (~1.33 MiB base64) stays far under the 64 MiB runtime-message
+    cap. Returns the blob id; on any failure the partial assembly is
+    aborted and the error is rethrown. */
+const OFFSCREEN_CHUNK_BYTES = 1024 * 1024;
+async function shipBlobToOffscreen(blob) {
+	const begin = await offscreenMessage(
+		{ type: 'osBeginBlob', mime: blob.type || '', size: blob.size }, 10000);
+	if (!begin || !begin.ok || !begin.blobId) {
+		throw new Error('The offscreen helper is not available.');
+	}
+	const blobId = begin.blobId;
+	try {
+		for (let off = 0; off < blob.size; off += OFFSCREEN_CHUNK_BYTES) {
+			const part = new Uint8Array(
+				await blob.slice(off, off + OFFSCREEN_CHUNK_BYTES).arrayBuffer());
+			const r = await offscreenMessage(
+				{ type: 'osBlobChunk', blobId, b64: bytesToBase64(part) }, 30000);
+			if (!r || !r.ok) {
+				throw new Error((r && r.error) || 'The blob transfer to the offscreen helper failed.');
+			}
+		}
+		const fin = await offscreenMessage({ type: 'osFinishBlob', blobId }, 60000);
+		if (!fin || !fin.ok) {
+			throw new Error((fin && fin.error) || 'The offscreen helper could not assemble the blob.');
+		}
+		return blobId;
+	} catch (e) {
+		offscreenMessage({ type: 'osAbort', blobId }, 5000).catch(() => { });
+		throw e;
+	}
+}
+
+/** Save a blob through chrome.downloads under the given filename and wait
+    for the (local) download to finish. The configured subfolder (settings
+    page) is prefixed here — chrome.downloads filenames are relative to
+    the browser's download directory. Conflict handling and the "save as"
+    dialog come from the settings page too. With `videoId`, the in-flight
+    download is tracked so a cancel request can stop it. `ctx` (optional)
+    is the history attribution ({ videoId, frameId, tabId, kind }); the
+    save is recorded in the download history once it has an id. */
+async function saveBlob(blob, filename, videoId, ctx) {
+	const c = ctx || {};
+	let dlId = null; // the browser download id (identity-guarded cleanup below)
+	// Object URLs are document-scoped: a real MV3 worker does not have
+	// URL.createObjectURL. The bytes are shipped to the offscreen
+	// document (base64 chunks — binary types do not survive extension
+	// messaging) and the object URL is created there. The worker-own
+	// call is the fallback for non-Chrome environments that have it.
+	let objectUrl = null;
+	let offscreenBlobId = null;
+	if (offscreenSupported()) {
+		try {
+			offscreenBlobId = await shipBlobToOffscreen(blob);
+			const r = await offscreenMessage({ type: 'osObjectUrl', blobId: offscreenBlobId }, 30000);
+			if (r && r.ok && r.url) objectUrl = r.url;
+			else throw new Error((r && r.error) || 'The offscreen helper could not create the object URL.');
+		} catch (e) {
+			console.warn('[video-dl bg] offscreen object URL failed:', (e && e.message) || e);
+			if (offscreenBlobId != null) {
+				// Drop the assembled blob (no URL was created).
+				offscreenMessage({ type: 'osRevoke', blobId: offscreenBlobId }, 5000).catch(() => { });
+			}
+			objectUrl = null;
+			offscreenBlobId = null;
+		}
+	}
+	if (!objectUrl && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+		objectUrl = URL.createObjectURL(blob);
+	}
+	if (!objectUrl) {
+		throw new Error('Object URLs are not available in this browser (blob saves need the offscreen helper).');
+	}
+	console.log(`[video-dl bg] saving blob as "${filename}" (${blob.size} bytes, objectUrl ${offscreenBlobId != null ? 'via offscreen document' : 'in worker'})`);
+	try {
+		const s = await getSettings();
+		const fname = await withDownloadFolder(String(filename || ''));
+		// Pin the name like the direct path does — the object URL has no
+		// server name to fight, but the pin keeps this path identical to
+		// the direct one on every browser.
+		pinFilename(objectUrl, fname, s.conflictAction || 'uniquify');
+		const id = await chrome.downloads.download({
+			url: objectUrl,
+			filename: fname,
+			conflictAction: s.conflictAction || 'uniquify',
+			saveAs: !!s.saveAs,
+		});
+		dlId = id;
+		// Track it so a cancel request can stop the in-flight save.
+		if (videoId != null) browserDlByVideo.set(videoId, id);
+		// History line the moment the save has an id (its state is merged
+		// from chrome.downloads at read time). Fire-and-forget: a history
+		// write must never break the save.
+		recordHistory({
+			id,
+			url: null,
+			filename: String(filename || 'file'),
+			videoId: videoId != null ? videoId : (c.videoId != null ? c.videoId : null),
+			tabId: c.tabId != null ? c.tabId : null,
+			frameId: c.frameId != null ? c.frameId : 0,
+			kind: c.kind || 'video',
+		}).catch(() => { });
+		const state = await waitDownloadState(id);
+		console.log(`[video-dl bg] save of "${filename}" settled: state=${state}`);
+		if (state === 'interrupted') {
+			const item = (await chrome.downloads.search({ id }).catch(() => [])).find((d) => d.id === id);
+			throw new Error((item && item.error) || 'The download was interrupted (the server may have blocked it)');
+		}
+		if (state === 'canceled') throw new Error(T('errCanceled', 'Download was canceled.'));
+		if (state !== 'timeout') {
+			// The downloads id rides the notice (its action buttons).
+			notifyDownload(filename, true, null, videoId, id);
+			// Completion sound: independent of the notification gate, and
+			// skipped for plain file saves (thumbnails / subtitles are not
+			// downloads the user waits for). Debounced per video, so an
+			// "also audio" double save dings once.
+			if ((c.kind || 'video') !== 'file') {
+				const vid = videoId != null ? videoId : (c.videoId != null ? c.videoId : null);
+				playCompletionSound(vid).catch(() => { });
+			}
+		} else {
+			// The wait gave up but the browser is STILL writing the file:
+			// do not claim a completion that has not happened — follow the
+			// REAL settlement and fire the notice / sound when the save
+			// actually finishes. A late cancel stays quiet (notifyDownload
+			// filters deliberate stops).
+			watchTerminalState(id, (final) => {
+				console.log(`[video-dl bg] timed-out save of "${filename}" settled later: state=${final}`);
+				if (final === 'complete') {
+					notifyDownload(filename, true, null, videoId, id);
+					if ((c.kind || 'video') !== 'file') {
+						const vid = videoId != null ? videoId : (c.videoId != null ? c.videoId : null);
+						playCompletionSound(vid).catch(() => { });
+					}
+				} else if (final === 'interrupted') {
+					chrome.downloads.search({ id }).then((list) => {
+						const d = (list || []).find((x) => x.id === id);
+						notifyDownload(filename, false, (d && d.error) || 'The download was interrupted.', videoId);
+					}).catch(() => {
+						notifyDownload(filename, false, 'The download was interrupted.', videoId);
+					});
+				}
+			});
+		}
+		return { ok: true, state };
+	} catch (e) {
+		// A failed save is FINAL (the bytes were already in hand) — the
+		// content script's backstop dedups against this notice.
+		notifyDownload(filename, false, errMsg(e), videoId);
+		return { ok: false, error: errMsg(e) };
+	} finally {
+		if (videoId != null) deleteIfCurrent(browserDlByVideo, videoId, dlId);
+		if (offscreenBlobId != null) {
+			// Revoke where it was created (fire-and-forget).
+			offscreenMessage({ type: 'osRevoke', blobId: offscreenBlobId }, 5000)
+				.catch(() => { });
+		} else if (objectUrl) {
+			try { URL.revokeObjectURL(objectUrl); } catch { }
+		}
+	}
+}
+
+/* ---------------- audio-only conversion (WAV / MP3) ----------------
+   "Save videos as audio only" decodes the video's audio track with the
+   Web Audio API — decodeAudioData() picks the audio out of MP4/WebM
+   containers — and encodes it as WAV (16-bit PCM, the zero-dependency
+   default) or MP3 (vendored lamejs, chosen in the settings page). */
+
+/** Swap the extension for the audio-only format (`ext` is 'wav' or
+    'mp3'); the stem is kept. */
+function ensureAudioName(filename, ext) {
+	const stem = String(filename || '').replace(/\.[a-z0-9]{2,5}$/i, '').trim();
+	return (stem || 'audio') + '.' + ext;
+}
+
+/** Audio-only used to mean WAV only; keep the old name working. */
+function ensureWavName(filename) {
+	return ensureAudioName(filename, 'wav');
+}
+
+/** Pull the decoded channels back from the offscreen document (base64
+    parts — binary types do not cross the messaging boundary, and a long
+    track's float32 data does not fit in one 64 MiB message), and
+    duck-type them as the AudioBuffer the encoders consume
+    (numberOfChannels / sampleRate / length / getChannelData) — no Web
+    Audio object is needed in the worker. */
+async function decodedAudioFrom(blobId, meta) {
+	const channels = [];
+	const partCount = Math.max(1, Number(meta.partCount) || 1);
+	for (let c = 0; c < meta.channels; c++) {
+		const parts = [];
+		let total = 0;
+		for (let p = 0; p < partCount; p++) {
+			const r = await offscreenMessage(
+				{ type: 'osDecodePart', blobId, channel: c, part: p }, 60000);
+			if (!r || !r.ok) {
+				throw new Error((r && r.error) || 'The offscreen helper lost the decoded audio.');
+			}
+			const u8 = base64ToBytes(r.b64 || '');
+			parts.push(u8);
+			total += u8.length;
+		}
+		const merged = new Uint8Array(total);
+		let o = 0;
+		for (const u8 of parts) { merged.set(u8, o); o += u8.length; }
+		channels.push(new Float32Array(merged.buffer, 0, meta.length));
+	}
+	return {
+		numberOfChannels: channels.length,
+		sampleRate: meta.sampleRate,
+		length: meta.length,
+		duration: (meta.length / meta.sampleRate) || 0,
+		getChannelData: (i) => channels[i],
+	};
+}
+
+/** Decode the audio track of a media blob into an AudioBuffer-shaped
+    object. Web Audio is document-scoped in Chromium — a real MV3
+    service worker has NO AudioContext at all — so the offscreen
+    document does the decodeAudioData and hands back the decoded
+    channels. When the offscreen API is absent (non-Chrome test
+    sandboxes) the worker's own context is the fallback, if it has one. */
+async function decodeAudioTrack(blob) {
+	// 1) Offscreen document (the real-browser path): ship the bytes
+	//    (base64 chunks) and let the document do the decodeAudioData.
+	//    The document is authoritative — in real Chrome the worker has
+	//    no decoder, so a failed shipment or a failed decode is the
+	//    final error (no silent fall-through).
+	if (offscreenSupported()) {
+		const blobId = await shipBlobToOffscreen(blob);
+		try {
+			const meta = await offscreenMessage({ type: 'osDecode', blobId }, 180000);
+			if (meta && meta.ok) {
+				const audio = await decodedAudioFrom(blobId, meta);
+				console.log(`[video-dl bg] audio track decoded (offscreen): ${audio.duration.toFixed(1)} s, ${audio.numberOfChannels} channel(s), ${audio.sampleRate} Hz`);
+				return audio;
+			}
+			throw new Error('Could not extract audio from this video (no decodable audio track?): '
+				+ ((meta && meta.error) || 'the offscreen audio helper is not available'));
+		} finally {
+			// Free the document's copy (the assembled blob and, after a
+			// decode, its channels — a long video's can be gigabytes).
+			offscreenMessage({ type: 'osRevoke', blobId }, 5000).catch(() => { });
+		}
+	}
+
+	// 2) The worker's own context (non-Chrome environments only).
+	const arrayBuffer = await blob.arrayBuffer();
+	let ctx = null;
+	if (typeof AudioContext === 'function') {
+		try { ctx = new AudioContext(); } catch { ctx = null; }
+	}
+	if (!ctx && typeof OfflineAudioContext === 'function') {
+		try { ctx = new OfflineAudioContext(2, 1, 44100); } catch { ctx = null; }
+	}
+	if (!ctx || typeof ctx.decodeAudioData !== 'function') {
+		throw new Error('Audio extraction is not supported in this browser.');
+	}
+	try {
+		const audio = await ctx.decodeAudioData(arrayBuffer);
+		const durSec = (typeof audio.duration === 'number') ? audio.duration : (audio.length / audio.sampleRate);
+		console.log(`[video-dl bg] audio track decoded: ${durSec.toFixed(1)} s, ${audio.numberOfChannels} channel(s), ${audio.sampleRate} Hz`);
+		return audio;
+	} catch (e) {
+		console.warn('[video-dl bg] audio decode failed:', (e && e.message) || e);
+		throw new Error('Could not extract audio from this video (no decodable audio track?): '
+			+ ((e && e.message) || e));
+	} finally {
+		if (ctx && typeof ctx.close === 'function') {
+			try { ctx.close().catch(() => { }); } catch { }
+		}
+	}
+}
+
+/** Decode the audio track of a media blob and return a .wav Blob. */
+async function audioOnlyToWavBlob(blob) {
+	return encodeWav(await decodeAudioTrack(blob));
+}
+
+/** Encode a decoded AudioBuffer as a 16-bit PCM WAV file (the standard
+    RIFF layout: fmt + data chunks, channels interleaved, little-endian). */
+function encodeWav(audio) {
+	const numCh = audio.numberOfChannels;
+	const frames = audio.length;
+	const sampleRate = audio.sampleRate;
+	const bytesPerSample = 2;
+	const blockAlign = numCh * bytesPerSample;
+	const dataSize = frames * blockAlign;
+	const out = new ArrayBuffer(44 + dataSize);
+	const dv = new DataView(out);
+
+	const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(off + i, s.charCodeAt(i)); };
+	writeStr(0, 'RIFF');
+	dv.setUint32(4, 36 + dataSize, true);
+	writeStr(8, 'WAVE');
+	writeStr(12, 'fmt ');
+	dv.setUint32(16, 16, true);          // fmt chunk size
+	dv.setUint16(20, 1, true);           // audio format 1 = PCM
+	dv.setUint16(22, numCh, true);
+	dv.setUint32(24, sampleRate, true);
+	dv.setUint32(28, sampleRate * blockAlign, true);
+	dv.setUint16(32, blockAlign, true);
+	dv.setUint16(34, 16, true);          // bits per sample
+	writeStr(36, 'data');
+	dv.setUint32(40, dataSize, true);
+
+	const channels = [];
+	for (let i = 0; i < numCh; i++) channels.push(audio.getChannelData(i));
+	let off = 44;
+	for (let i = 0; i < frames; i++) {
+		for (let ch = 0; ch < numCh; ch++) {
+			const s = Math.max(-1, Math.min(1, channels[ch][i]));
+			dv.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+			off += 2;
+		}
+	}
+	console.log(`[video-dl bg] WAV encoded: ${out.byteLength} bytes`);
+	return new Blob([out], { type: 'audio/wav' });
+}
+
+/** Encode a decoded AudioBuffer as MP3 with the vendored lamejs encoder
+    (loaded via importScripts at the top of this script — if the vendor
+    file is missing, only MP3 output is unavailable). lamejs's Mp3Encoder
+    takes (channels, sampleRate, kbps) — kbps, NOT bps — and consumes
+    1152 Int16 samples per channel per encodeBuffer() call; its first
+    block may be empty (it buffers a frame before emitting), so blocks are
+    collected until flush() returns the tail. */
+function encodeMp3(audio, bitrateKbps) {
+	const Cls = (typeof globalThis !== 'undefined' && globalThis.lamejs && globalThis.lamejs.Mp3Encoder)
+		|| (typeof lamejs !== 'undefined' && lamejs.Mp3Encoder)
+		|| null;
+	if (!Cls) throw new Error('The MP3 encoder is not available in this browser build.');
+	const numCh = Math.max(1, Math.min(2, audio.numberOfChannels));
+	const frames = audio.length;
+	const sampleRate = audio.sampleRate;
+
+	// lamejs wants 16-bit PCM; decodeAudioData hands out floats in [-1, 1].
+	const toInt16 = (ch) => {
+		const out = new Int16Array(ch.length);
+		for (let i = 0; i < ch.length; i++) {
+			const s = Math.max(-1, Math.min(1, ch[i]));
+			out[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
+		}
+		return out;
+	};
+	const ch0 = toInt16(audio.getChannelData(0));
+	const ch1 = numCh > 1 ? toInt16(audio.getChannelData(1)) : ch0; // mono: same channel twice
+
+	const enc = new Cls(numCh, sampleRate, bitrateKbps);
+	const BLOCK = 1152; // samples per encodeBuffer call (one MP3 frame)
+	const blocks = [];
+	const push = (b) => { if (b && b.length) blocks.push(b); };
+	for (let off = 0; off < frames; off += BLOCK) {
+		push(enc.encodeBuffer(ch0.subarray(off, off + BLOCK), ch1.subarray(off, off + BLOCK)));
+	}
+	push(enc.flush());
+
+	const total = blocks.reduce((n, b) => n + b.length, 0);
+	if (!total) {
+		console.warn('[video-dl bg] MP3 encoding produced no data');
+		throw new Error('MP3 encoding produced no data.');
+	}
+	const out = new Uint8Array(total);
+	let o = 0;
+	for (const b of blocks) {
+		out.set(new Uint8Array(b.buffer, b.byteOffset, b.length), o);
+		o += b.length;
+	}
+	console.log(`[video-dl bg] MP3 encoded: ${total} bytes @ ${bitrateKbps} kbps`);
+	return new Blob([out], { type: 'audio/mpeg' });
+}
+
+/* ---------------- ID3 tags (MP3 only) ----------------
+   The vendored lame build is encoder-only, so the tag is a small
+   ID3v2.3 writer of our own: a tag header plus TIT2 (title) and
+   TPE1 (artist) text frames, UTF-8 text (encoding byte 3). The title
+   is the video's name and the artist the host of the page it came
+   from — both ride along in the download messages from the content
+   script. WAV has no standard title metadata, so tags are MP3-only. */
+
+/** UTF-8 encode without TextEncoder (the service worker has one, the
+    test sandbox does not). */
+function utf8Bytes(str) {
+	const out = [];
+	for (const ch of String(str)) {
+		const cp = ch.codePointAt(0);
+		if (cp < 0x80) out.push(cp);
+		else if (cp < 0x800) out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+		else if (cp < 0x10000) out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+		else out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+	}
+	return new Uint8Array(out);
+}
+
+/** Build the tag, or null when there is nothing to write. */
+function buildId3v2(title, artist) {
+	const clean = (s) => String(s || '').trim().slice(0, 120);
+	const t = clean(title);
+	const a = clean(artist);
+	if (!t && !a) return null;
+
+	const frame = (fourcc, value) => {
+		const body = utf8Bytes(value);
+		const out = new Uint8Array(10 + 1 + body.length);
+		for (let i = 0; i < 4; i++) out[i] = fourcc.charCodeAt(i);
+		const dv = new DataView(out.buffer);
+		dv.setUint32(4, body.length + 1, false); // frame size (incl. the encoding byte)
+		// bytes 8..9: frame flags — zero (v2.3)
+		out[10] = 3; // text encoding: UTF-8
+		out.set(body, 11);
+		return out;
+	};
+
+	const frames = [frame('TIT2', t), frame('TPE1', a)].filter(Boolean);
+	const size = frames.reduce((n, f) => n + f.length, 0);
+	const tag = new Uint8Array(10 + size);
+	tag[0] = 0x49; tag[1] = 0x44; tag[2] = 0x33; // 'ID3'
+	tag[3] = 3; tag[4] = 0;                       // version 2.3
+	tag[5] = 0;                                   // flags
+	// tag size as a syncsafe integer (7 bits per byte)
+	tag[6] = (size >>> 21) & 0x7f;
+	tag[7] = (size >>> 14) & 0x7f;
+	tag[8] = (size >>> 7) & 0x7f;
+	tag[9] = size & 0x7f;
+	let off = 10;
+	for (const f of frames) { tag.set(f, off); off += f.length; }
+	return tag;
+}
+
+/** Prepend the ID3 tag to an encoded MP3 (no-op without tags). */
+async function withId3Tags(mp3Blob, tags) {
+	const tag = buildId3v2(tags && tags.title, tags && tags.artist);
+	if (!tag) return mp3Blob;
+	const raw = new Uint8Array(await mp3Blob.arrayBuffer());
+	const out = new Uint8Array(tag.length + raw.length);
+	out.set(tag, 0);
+	out.set(raw, tag.length);
+	return new Blob([out], { type: 'audio/mpeg' });
+}
+
+/** Decode the audio track of `blob` and encode it to the configured
+    format (WAV by default, MP3 when the settings page says so), with
+    ID3 tags on an MP3 when they were provided. Returns the encoded
+    audio Blob; the caller picks the extension (see audioExtFor). */
+async function encodeAudioBlob(blob, tags) {
+	const s = await getSettings();
+	const audio = await decodeAudioTrack(blob);
+	if (s.audioFormat === 'mp3') {
+		const bitrate = Number(s.mp3Bitrate) || 192;
+		return withId3Tags(encodeMp3(audio, bitrate), tags);
+	}
+	return encodeWav(audio);
+}
+
+/** The extension `encodeAudioBlob` will produce, from the settings. */
+async function audioExtFor() {
+	const s = await getSettings();
+	return s.audioFormat === 'mp3' ? 'mp3' : 'wav';
+}
+
+/** Save the video first (primary), then decode + save a separate audio
+    file from the same bytes ("also save audio" mode). If the audio
+    decode fails, the video still counts as saved: the result carries
+    `audioError` so the popup can surface it. */
+async function saveVideoAndAudio(blob, filename, videoId, tags, ctx) {
+	const c = ctx || {};
+	const videoResult = await saveBlob(blob, filename, videoId, { ...c, kind: c.kind || 'video' });
+	if (!videoResult || !videoResult.ok) {
+		return { ok: false, error: (videoResult && videoResult.error) || 'The video save failed.' };
+	}
+	try {
+		const audio = await encodeAudioBlob(blob, tags);
+		await saveBlob(audio, ensureAudioName(filename, await audioExtFor()), videoId, { ...c, kind: 'audio' });
+	} catch (e) {
+		return { ok: true, source: 'saved', audioError: errMsg(e) };
+	}
+	return { ok: true, source: 'saved' };
+}
+
+/** Save a media blob. With `audioOnly` the audio track is decoded first
+    and encoded to the configured format (WAV by default, MP3 when the
+    settings page says so) — the filename's extension follows, and MP3
+    gets ID3 tags (title / page host) when they were provided. With
+    `alsoAudio`, the video AND a separate audio file are saved (the
+    video stays primary: see saveVideoAndAudio). The configured subfolder
+    is applied by saveBlob either way, and `videoId` lets a cancel request
+    stop the in-flight save. */
+async function saveMediaBlob(blob, filename, audioOnly, videoId, tags, alsoAudio = false, ctx) {
+	const c = ctx || {};
+	console.log(`[video-dl bg] saving media "${filename}" — mode: ${alsoAudio ? 'video + audio' : audioOnly ? 'audio only' : 'video'}`);
+	if (alsoAudio) return saveVideoAndAudio(blob, filename, videoId, tags, c);
+	if (!audioOnly) return saveBlob(blob, filename, videoId, c);
+	const audio = await encodeAudioBlob(blob, tags);
+	return saveBlob(audio, ensureAudioName(filename, await audioExtFor()), videoId, { ...c, kind: 'audio' });
+}
+
+async function finishJob(job) {
+	const blob = new Blob(job.parts, { type: job.mime });
+	console.log(`[video-dl bg] stream job finished: ${job.parts.length} chunk(s), ${job.received} bytes -> saving "${job.filename}"`);
+	job.parts.length = 0; // the blob owns the bytes now
+	const result = await saveMediaBlob(blob, job.filename, job.audioOnly, job.videoId,
+		{ title: job.title, artist: job.host }, job.alsoAudio, job.ctx);
+	console.log(`[video-dl bg] stream job saved: ok=${!!(result && result.ok)}${result && result.error ? ` error=${result.error}` : ''}${result && result.audioError ? ` audioError=${result.audioError}` : ''}`);
+	return result;
+}
+
+function waitDownloadState(id, timeoutMs = 5 * 60 * 1000) {
+	return new Promise((resolve) => {
+		let settled = false;
+		const finish = (state) => {
+			if (settled) return;
+			settled = true;
+			try { chrome.downloads.onChanged.removeListener(listener); } catch { }
+			clearTimeout(timer);
+			resolve(state);
+		};
+		const listener = (delta) => {
+			if (delta.id === id && delta.state && delta.state.current) {
+				const s = delta.state.current;
+				if (s === 'complete' || s === 'canceled' || s === 'interrupted') finish(s);
+			}
+		};
+		const timer = setTimeout(() => finish('timeout'), timeoutMs);
+		// Register the listener FIRST, then check the live state: a
+		// download that settles before the listener is up (a fast 403 /
+		// 404, or an instant blob save) would otherwise never be seen and
+		// this would hang until the timeout. The post-registration check
+		// closes that window; from now on the listener catches every
+		// transition. The re-check is belt-and-braces for a state commit
+		// that lands between the listener and the search.
+		chrome.downloads.onChanged.addListener(listener);
+		const TERMINAL = ['complete', 'canceled', 'interrupted'];
+		const check = () => {
+			try {
+				chrome.downloads.search({ id }).then((list) => {
+					const item = (list || []).find((d) => d.id === id);
+					if (item && TERMINAL.indexOf(item.state) !== -1) finish(item.state);
+				}).catch(() => { });
+			} catch { /* search unavailable: the listener or timeout settles it */ }
+		};
+		check();
+		setTimeout(check, 150);
+	});
+}

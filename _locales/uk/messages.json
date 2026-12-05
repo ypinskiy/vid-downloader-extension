@@ -26,6 +26,8 @@
 	"errNoPermission": { "message": "Немає дозволу отримати відео з розширення." },
 	"errEmptyBody": { "message": "Відео повернуло порожнє тіло." },
 	"errCanceled": { "message": "Завантаження скасовано." },
+	"errTransferStalled": { "message": "Завантаження зупинилося — протягом кількох хвилин не надходило жодних даних." },
+	"errWorkerRestarted": { "message": "Розширення перезавантажилося під час цього завантаження." },
 	"errFetchFailed": { "message": "Не вдалося отримати: HTTP $1" },
 	"errManifestEmpty": { "message": "Маніфест потоку порожній." },
 	"errNoSegments": { "message": "У плейлісті потоку немає сегментів." },

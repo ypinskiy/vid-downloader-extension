@@ -70,7 +70,9 @@
 			"js": [
 				"shared/naming.js",
 				"shared/fmp4.js",
-				"content/content.js"
+				"content/content-state.js",
+				"content/content-scan.js",
+				"content/content-download.js"
 			],
 			"run_at": "document_idle",
 			"all_frames": true

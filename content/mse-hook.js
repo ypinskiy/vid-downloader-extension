@@ -72,6 +72,23 @@
 	// which breaks a Map keyed on that read-back reference.
 	const urlBySourceBuffer = new Map();
 
+	/* Safety net for leaky pages: both maps are cleaned by the page's own
+	   URL.revokeObjectURL (hooked below), but an SPA that swaps players
+	   without revoking would retain every MediaSource / SourceBuffer — and
+	   with them the appended samples — for the life of the document. Cap
+	   each map generously (a real page has a handful of concurrent players;
+	   64 is never reached in normal use) and evict the oldest insertion, so
+	   memory stays bounded even on a pathological page. Eviction only drops
+	   bookkeeping, never bytes: captured data lives in the content script's
+	   disk-backed store, keyed by the blob URL string. */
+	const HOOK_MAP_CAP = 64;
+	function capHookMap(map) {
+		while (map.size > HOOK_MAP_CAP) {
+			const oldest = map.keys().next().value;
+			map.delete(oldest);
+		}
+	}
+
 	/* DRM (EME) detection: the moment the page asks the browser for a
 	   media key system, something on the page is DRM-protected. The data
 	   captured from such a player is encrypted and will not play, so the
@@ -95,6 +112,7 @@
 		const url = originalCreate(object, ...rest);
 		if (typeof MediaSource !== 'undefined' && object instanceof MediaSource) {
 			urlByMediaSource.set(object, url);
+			capHookMap(urlByMediaSource);
 			post({ type: 'mse-registered', blobUrl: url });
 		}
 		return url;
@@ -128,6 +146,7 @@
 			const url = urlByMediaSource.get(this);
 			if (url && sb) {
 				urlBySourceBuffer.set(sb, url);
+				capHookMap(urlBySourceBuffer);
 				post({ type: 'mse-type', blobUrl: url, mimeType });
 			}
 			return sb;

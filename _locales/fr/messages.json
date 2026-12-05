@@ -26,6 +26,8 @@
 	"errNoPermission": { "message": "Pas de permission pour récupérer la vidéo depuis l'extension." },
 	"errEmptyBody": { "message": "La vidéo a renvoyé un corps vide." },
 	"errCanceled": { "message": "Le téléchargement a été annulé." },
+	"errTransferStalled": { "message": "Le téléchargement s'est arrêté — aucune donnée n'est arrivée pendant plusieurs minutes." },
+	"errWorkerRestarted": { "message": "L'extension a redémarré alors que ce téléchargement était en cours." },
 	"errFetchFailed": { "message": "Échec de la requête : HTTP $1" },
 	"errManifestEmpty": { "message": "Le manifeste du flux est vide." },
 	"errNoSegments": { "message": "La liste de diffusion du flux ne contient aucun segment." },

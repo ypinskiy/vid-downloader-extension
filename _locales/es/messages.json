@@ -26,6 +26,8 @@
 	"errNoPermission": { "message": "Sin permiso para obtener el vídeo desde la extensión." },
 	"errEmptyBody": { "message": "El vídeo devolvió un cuerpo vacío." },
 	"errCanceled": { "message": "La descarga fue cancelada." },
+	"errTransferStalled": { "message": "La descarga se detuvo — no llegaron datos durante varios minutos." },
+	"errWorkerRestarted": { "message": "La extensión se reinició mientras esta descarga estaba en curso." },
 	"errFetchFailed": { "message": "Falló la solicitud: HTTP $1" },
 	"errManifestEmpty": { "message": "El manifiesto del flujo está vacío." },
 	"errNoSegments": { "message": "La lista de reproducción del flujo no tiene segmentos." },
