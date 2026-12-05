@@ -52,6 +52,7 @@ let audioOnly = false;
 let filenamePattern = ''; // '' = the built-in naming rules
 let siteFolders = false;  // save into a per-site subfolder (hostname)
 let audioFormat = 'wav';  // 'wav' | 'mp3'
+let subtitleFormat = 'vtt'; // 'vtt' | 'srt' — the options-page choice for subtitle saves
 let maxConcurrent = 1;    // Download-all pool size (1..4)
 let hideDuplicates = false; // collapse repeated sources (same file, several frames)
 let fullCapture = false; // drive MSE players through the whole stream (per-row toggle)
@@ -379,6 +380,7 @@ async function loadSettings() {
 		filenamePattern = String(s.filenamePattern || '');
 		siteFolders = !!s.siteFolders;
 		audioFormat = s.audioFormat === 'mp3' ? 'mp3' : 'wav';
+		subtitleFormat = s.subtitleFormat === 'srt' ? 'srt' : 'vtt';
 		maxConcurrent = Math.max(1, Math.min(4, Number(s.maxConcurrent) || 1));
 		hideDuplicates = !!s.hideDuplicates; // hideHidden is applied by the content script
 		fullCapture = !!s.fullCapture; // default for the per-row stream toggle

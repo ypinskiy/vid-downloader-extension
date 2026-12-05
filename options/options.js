@@ -21,6 +21,7 @@ const conflictInput = $('#conflict');
 const saveAsInput = $('#saveAs');
 const audioOnlyInput = $('#audioOnly');
 const audioFormatInput = $('#audioFormat');
+const subtitleFormatInput = $('#subtitleFormat'); // absent in older test stubs: guarded
 const mp3BitrateInput = $('#mp3Bitrate');
 const maxConcurrentInput = $('#maxConcurrent');
 const uiModeInput = $('#uiMode');
@@ -49,6 +50,7 @@ const DEFAULTS = {
 	conflictAction: 'uniquify',
 	saveAs: false,
 	audioFormat: 'wav',
+	subtitleFormat: 'vtt', // 'vtt' | 'srt'
 	mp3Bitrate: 192,
 	maxConcurrent: 1,
 	uiMode: 'popup', // 'popup' | 'sidePanel'
@@ -115,6 +117,7 @@ function normalizeSettings(raw) {
 		saveAs: !!raw.saveAs,
 		audioOnly: !!raw.audioOnly,
 		audioFormat: raw.audioFormat === 'mp3' ? 'mp3' : 'wav',
+		subtitleFormat: raw.subtitleFormat === 'srt' ? 'srt' : 'vtt',
 		mp3Bitrate: MP3_BITRATES.includes(Number(raw.mp3Bitrate)) ? Number(raw.mp3Bitrate) : 192,
 		maxConcurrent: Math.max(1, Math.min(4, Number(raw.maxConcurrent) || 1)),
 		uiMode: raw.uiMode === 'sidePanel' ? 'sidePanel' : 'popup',
@@ -150,6 +153,7 @@ function applySettings(s) {
 	saveAsInput.checked = !!s.saveAs;
 	audioOnlyInput.checked = !!s.audioOnly;
 	audioFormatInput.value = s.audioFormat === 'mp3' ? 'mp3' : 'wav';
+	if (subtitleFormatInput) subtitleFormatInput.value = s.subtitleFormat === 'srt' ? 'srt' : 'vtt';
 	mp3BitrateInput.value = String(MP3_BITRATES.includes(Number(s.mp3Bitrate)) ? s.mp3Bitrate : 192);
 	maxConcurrentInput.value = String(Math.max(1, Math.min(4, Number(s.maxConcurrent) || 1)));
 	if (uiModeInput) uiModeInput.value = s.uiMode === 'sidePanel' ? 'sidePanel' : 'popup';
@@ -194,6 +198,7 @@ async function save() {
 		saveAs: saveAsInput.checked,
 		audioOnly: audioOnlyInput.checked,
 		audioFormat: audioFormatInput.value,
+		subtitleFormat: subtitleFormatInput ? subtitleFormatInput.value : 'vtt',
 		mp3Bitrate: mp3BitrateInput.value,
 		maxConcurrent: maxConcurrentInput.value,
 		uiMode: uiModeInput ? uiModeInput.value : 'popup',
@@ -223,7 +228,7 @@ function scheduleSave() {
 for (const el of [folderInput, patternInput]) el.addEventListener('input', scheduleSave);
 if (blockedInput) blockedInput.addEventListener('input', scheduleSave); // one host per line
 const changeEls = [
-	siteFoldersInput, saveAsInput, audioOnlyInput, conflictInput, audioFormatInput,
+	siteFoldersInput, saveAsInput, audioOnlyInput, conflictInput, audioFormatInput, subtitleFormatInput,
 	mp3BitrateInput, maxConcurrentInput, uiModeInput, hideHiddenInput, hideDuplicatesInput,
 	liveModeInput, fullCaptureInput, soundInput,
 ].filter(Boolean);

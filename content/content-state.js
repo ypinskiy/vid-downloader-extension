@@ -300,6 +300,7 @@ const videoInNode = (n) =>
 	);
 
 const onMutations = (mutations) => {
+	noteShadowWalkActivity(); // any batch = page activity: the re-walk backoff resets
 	for (const m of mutations) {
 		if (m.type === 'attributes') {
 			// Only a <video>'s own src change matters here (the observer
@@ -379,10 +380,41 @@ function allVideos() {
 /** Shadow roots attached after the last walk are invisible to the
     document observer (see above), so a light periodic re-walk is the
     thing that finds them. It also prunes observers on shadow roots
-    whose host has left the tree (a dead root would observe forever). */
+    whose host has left the tree (a dead root would observe forever).
+
+    The re-walk backs off while the page is idle: every walk that found
+    nothing new AND saw no mutation activity doubles the interval
+    (2 s -> 4 s -> 8 s -> 16 s, capped), and any mutation activity snaps
+    it back to the base — an active page may attach shadow roots at any
+    time. On a blocked site the walk is CANCELLED entirely (setSiteBlocked
+    re-arms it on unblock), so a blocked page pays nothing for it. */
 const SHADOW_SCAN_MS = 2000;
-setInterval(() => {
-	if (siteBlocked) return;
+const SHADOW_SCAN_MAX_MS = 16000;
+let shadowWalkTimer = 0;
+let shadowWalkDelay = SHADOW_SCAN_MS;
+let shadowWalkMutations = 0; // mutation batches seen since the last walk
+
+function cancelShadowWalk() {
+	if (shadowWalkTimer) {
+		clearTimeout(shadowWalkTimer);
+		shadowWalkTimer = 0;
+	}
+}
+
+function scheduleShadowWalk() {
+	if (shadowWalkTimer) return;
+	shadowWalkTimer = setTimeout(shadowWalkTick, shadowWalkDelay);
+}
+
+/** Page activity (a mutation batch): the re-walk goes back to its base
+    interval — the backoff only grows on consecutive idle walks. */
+function noteShadowWalkActivity() {
+	shadowWalkMutations++;
+}
+
+function shadowWalkTick() {
+	shadowWalkTimer = 0;
+	if (siteBlocked) return; // cancelled while blocked; setSiteBlocked(false) re-arms
 	let adopted = false;
 	const collect = (root) => {
 		if (!root || typeof root.querySelectorAll !== 'function') return;
@@ -410,14 +442,39 @@ setInterval(() => {
 		refreshVideoState();
 		notifyChange();
 	}
-}, SHADOW_SCAN_MS);
+	// Idle backoff: grow only when the walk found nothing new and the page
+	// stayed quiet; any activity (mutation or adoption) resets to the base.
+	const idle = !adopted && shadowWalkMutations === 0;
+	shadowWalkMutations = 0;
+	shadowWalkDelay = idle ? Math.min(shadowWalkDelay * 2, SHADOW_SCAN_MAX_MS) : SHADOW_SCAN_MS;
+	scheduleShadowWalk();
+}
+scheduleShadowWalk(); // arm at load (the tick's siteBlocked read is deferred — safe)
 
 /** Rebuild/refresh every entry from the live DOM. Called at page load,
     when the video set changes, and before every list response. */
 function refreshVideoState() {
 	let index = 0;
 	const seen = new Set();
-	for (const video of allVideos()) {
+	const vids = allVideos();
+	/* Batch every video's geometry read into one loop BEFORE the scan:
+	   the mutations that triggered this pass dirty the layout, so the
+	   first getBoundingClientRect() forces one full layout — doing all
+	   the reads up front means exactly ONE forced layout per pass, and
+	   the rects stay consistent across every video's title scoring.
+	   Nothing in the scan loop writes to the live DOM (the thumbnail
+	   capture draws on a detached canvas), so the layout stays clean
+	   for the rest of the pass. */
+	const rects = new Map();
+	for (const video of vids) {
+		try { rects.set(video, video.getBoundingClientRect()); }
+		catch { rects.set(video, null); }
+	}
+	// Per-pass memo of the title-candidate tree queries (see
+	// collectTitleCandidates): one querySelectorAll per tree per pass,
+	// not one per video.
+	const queryCache = new Map();
+	for (const video of vids) {
 		index++;
 		const entry = entryFor(video);
 		seen.add(entry.id);
@@ -431,14 +488,14 @@ function refreshVideoState() {
 			const rec = mseStore.get(src);
 			if (rec) { size = rec.bytes || null; mime = rec.mimeType; mimeTypes = rec.mimeTypes || []; }
 		}
-		const cands = collectTitleCandidates(video);
+		const cands = collectTitleCandidates(video, rects.get(video) || null, queryCache);
 		const poster = (video.getAttribute('data-poster') || '').trim() || video.poster || null;
 
 		// Displayed size: a zero box means display:none, a hidden iframe,
 		// or a 0×0 player (ads, preloaded backgrounds) — exactly what the
 		// "hide hidden videos" filter targets. videoWidth/Height are the
 		// decoded size (available once the first frame has metadata).
-		const box = video.getBoundingClientRect();
+		const box = rects.get(video) || video.getBoundingClientRect();
 		entry.width = video.videoWidth || null;
 		entry.height = video.videoHeight || null;
 		entry.isHidden = box.width < 1 || box.height < 1;

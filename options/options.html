@@ -140,6 +140,20 @@
 		</section>
 
 		<section>
+			<h2 data-i18n="optSubs">Subtitles</h2>
+			<label for="subtitleFormat" data-i18n="optSubsFormat">Subtitle format</label>
+			<select id="subtitleFormat">
+				<option value="vtt" data-i18n="optSubsVtt">WebVTT (.vtt) — the browser-native format</option>
+				<option value="srt" data-i18n="optSubsSrt">SubRip (.srt) — the most compatible format</option>
+			</select>
+			<p class="hint" data-i18n="optSubsHint">
+				Used by the popup's "Save subtitles" button. The subtitles are
+				read from the player's own tracks; the SRT file is converted from
+				the same cues (timings included).
+			</p>
+		</section>
+
+		<section>
 			<h2 data-i18n="optBatch">Batch download</h2>
 			<label for="maxConcurrent" data-i18n="optBatchLabel">Maximum concurrent downloads</label>
 			<select id="maxConcurrent">

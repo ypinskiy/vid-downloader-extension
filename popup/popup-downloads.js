@@ -164,9 +164,16 @@ async function saveThumbnail(row, video, btn) {
 	}
 }
 
-/** Save this row's subtitle tracks (from the page's textTracks) as .vtt
-    files — one per track, named <stem>.<lang|index>.vtt when there is more
-    than one track. */
+/* Subtitle format conversion — shared/subtitles.js (pure, unit-tested):
+   the options page's subtitleFormat choice decides whether a subtitle save
+   writes WebVTT (the text as the content script produced it) or SubRip
+   (.srt, converted here from the same text). */
+const SUBS = (typeof globalThis !== 'undefined' ? globalThis : self).PageVideoDlSubtitles;
+
+/** Save this row's subtitle tracks (from the page's textTracks) — one
+    file per track, named <stem>.<lang|index>.<ext> when there is more
+    than one track. The format is the options-page choice: WebVTT (the
+    browser-native .vtt) or SubRip (.srt, converted from the same text). */
 async function saveSubtitles(row, video, btn) {
 	setSaving(btn);
 	try {
@@ -181,11 +188,16 @@ async function saveSubtitles(row, video, btn) {
 
 		const stem = ((displayedFilename(row, video) || '').replace(/\.[a-z0-9]{2,5}$/i, '') || 'subtitles');
 		const prefix = (siteFolders && tabHostname) ? `${tabHostname}/` : '';
+		// The options page picks the saved format: WebVTT (the browser's
+		// native .vtt) or SubRip (.srt, converted from the same text).
+		const wantSrt = subtitleFormat === 'srt';
+		const ext = wantSrt ? 'srt' : 'vtt';
 		for (let i = 0; i < subs.length; i++) {
 			const s = subs[i];
 			const tag = subs.length > 1 ? (s.lang || String(i + 1)) : '';
-			const filename = tag ? `${prefix}${stem}.${tag}.vtt` : `${prefix}${stem}.vtt`;
-			await saveFileViaBackground({ text: s.text, mime: 'text/vtt', filename });
+			const filename = tag ? `${prefix}${stem}.${tag}.${ext}` : `${prefix}${stem}.${ext}`;
+			const text = (SUBS && subtitleFormat === 'srt') ? SUBS.vttToSrt(s.text) : s.text;
+			await saveFileViaBackground({ text, mime: wantSrt ? 'text/plain' : 'text/vtt', filename });
 		}
 		flashSaved(btn);
 	} catch (e) {

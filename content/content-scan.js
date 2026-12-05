@@ -89,10 +89,13 @@ function treeDistance(a, b) {
 }
 
 /** 'above' / 'below' the video by vertical center; document order when
-    a box is not laid out (hidden element). */
-function sideOf(video, el) {
+    a box is not laid out (hidden element). `vRect` is the video's box,
+    pre-read and batched by the caller (refreshVideoState reads every
+    video's geometry in one pass — one layout flush, not one per video);
+    it is read here only when not supplied. */
+function sideOf(video, el, vRect) {
 	const r = el.getBoundingClientRect();
-	const v = video.getBoundingClientRect();
+	const v = vRect || video.getBoundingClientRect();
 	if (r.width > 0 && r.height > 0 && v.width > 0 && v.height > 0) {
 		return (r.top + r.height / 2) < (v.top + v.height / 2) ? 'above' : 'below';
 	}
@@ -183,8 +186,27 @@ function lightAnchorOf(video) {
 	return anchor;
 }
 
-function collectTitleCandidates(video) {
+function collectTitleCandidates(video, vRectIn, queryCache) {
 	const W = TITLE_WEIGHTS;
+	// The video's box: pre-read and batched by the caller (refreshVideoState
+	// reads every video's geometry in one pass — one layout flush, not one
+	// per video / per candidate); read here only when not supplied.
+	const vRect = vRectIn || video.getBoundingClientRect();
+	/* The three tree queries below (links / headings / title-like elements)
+	   return the SAME element list for every video that lives in one tree —
+	   on an infinite-scroll feed that is O(videos × page size) of repeated
+	   querySelectorAll work. The caller passes a per-pass cache (a Map keyed
+	   by tree root) so each tree is queried once per refresh instead of once
+	   per video; the lists stay valid for the whole synchronous pass because
+	   nothing in it writes to the live DOM. */
+	const treeQuery = (tree, selector) => {
+		if (!queryCache) return tree.querySelectorAll(selector);
+		let bySel = queryCache.get(tree);
+		if (!bySel) { bySel = new Map(); queryCache.set(tree, bySel); }
+		let els = bySel.get(selector);
+		if (els === undefined) { els = tree.querySelectorAll(selector); bySel.set(selector, els); }
+		return els;
+	};
 	const cands = [];
 	const push = (text, weight) => {
 		const t = cleanTitle(text);
@@ -201,7 +223,7 @@ function collectTitleCandidates(video) {
 		if (cap) {
 			const dist = treeDistance(video, cap);
 			if (Number.isFinite(dist)) {
-				const above = sideOf(video, cap) === 'above';
+				const above = sideOf(video, cap, vRect) === 'above';
 				push(cap.textContent, W.related + (above ? W.above : W.below) + W.treeCloseness(dist));
 			}
 		}
@@ -219,13 +241,12 @@ function collectTitleCandidates(video) {
 		if (label) {
 			const dist = treeDistance(video, label);
 			if (Number.isFinite(dist)) {
-				const above = sideOf(video, label) === 'above';
+				const above = sideOf(video, label, vRect) === 'above';
 				push(label.textContent, W.related + (above ? W.above : W.below) + W.treeCloseness(dist));
 			}
 		}
 	}
 
-	const vRect = video.getBoundingClientRect();
 	const rectBonus = (el) => {
 		const r = el.getBoundingClientRect();
 		return (r.width > 0 && r.height > 0 && vRect.width > 0 && vRect.height > 0)
@@ -250,23 +271,23 @@ function collectTitleCandidates(video) {
 		//    the name the page gives the file -> extra high; other link
 		//    texts are weak candidates the popup's similarity bonuses
 		//    can promote.
-		for (const a of tree.querySelectorAll('a[href]')) {
+		for (const a of treeQuery(tree, 'a[href]')) {
 			const dist = treeDistance(origin, a);
 			if (!Number.isFinite(dist) || dist > MAX_HEADING_DIST) continue;
 			const w = (linkTargetsSameFile(a.href, src) ? W.related : W.link)
-				+ (sideOf(video, a) === 'above' ? W.above : W.below)
+				+ (sideOf(video, a, vRect) === 'above' ? W.above : W.below)
 				+ W.treeCloseness(dist)
 				+ rectBonus(a);
 			push(a.textContent, w);
 		}
 
 		// 3. Nearby headings, wherever they sit relative to the player.
-		for (const h of tree.querySelectorAll('h1, h2, h3, h4, h5, h6')) {
+		for (const h of treeQuery(tree, 'h1, h2, h3, h4, h5, h6')) {
 			const level = Number(h.tagName[1]);
 			const dist = treeDistance(origin, h);
 			if (!Number.isFinite(dist) || dist > MAX_HEADING_DIST) continue;
 
-			const above = sideOf(video, h) === 'above';
+			const above = sideOf(video, h, vRect) === 'above';
 			let w = (W.level[level] || 40)
 				+ (above ? W.above : W.below)
 				+ W.treeCloseness(dist)
@@ -290,13 +311,13 @@ function collectTitleCandidates(video) {
 		//    container association bonus when it sits above the video
 		//    inside the video's own container; position / closeness
 		//    decide the rest.
-		for (const el of tree.querySelectorAll(
+		for (const el of treeQuery(tree,
 			'[id*="title" i], [class*="title" i], [id*="heading" i], [class*="heading" i], [id*="headline" i], [class*="headline" i]'
 		)) {
 			if (!titleLike(el)) continue; // word-level re-check: "subtitle" no
 			const dist = treeDistance(origin, el);
 			if (!Number.isFinite(dist) || dist > MAX_HEADING_DIST) continue;
-			const above = sideOf(video, el) === 'above';
+			const above = sideOf(video, el, vRect) === 'above';
 			let w = W.level[1]
 				+ (above ? W.above : W.below)
 				+ W.treeCloseness(dist)
@@ -582,6 +603,7 @@ function setSiteBlocked(blocked) {
 		// — including the disk capture files (no captured data may
 		// outlive a blocked page).
 		disconnectObservers();
+		cancelShadowWalk(); // the periodic re-walk is cancelled outright on a blocked site
 		try { window.removeEventListener('message', onMseMessage); } catch { }
 		teardownAllCaptures().catch(() => { });
 		for (const entry of videoState.values()) cancelThumbWait(entry);
@@ -591,12 +613,15 @@ function setSiteBlocked(blocked) {
 		try { chrome.runtime.sendMessage({ type: 'videosChanged', count: 0 }).catch(() => { }); } catch { }
 	} else {
 		// Re-arm (the site was unblocked while this page was open): the
-		// document observer comes back, and the next refresh re-adopts
+		// document observer comes back, the shadow re-walk is scheduled
+		// again at its base interval, and the next refresh re-adopts
 		// every shadow root that still exists.
 		try {
 			window.addEventListener('message', onMseMessage);
 			observeDocument();
 		} catch { }
+		shadowWalkDelay = SHADOW_SCAN_MS;
+		scheduleShadowWalk();
 		refreshVideoState();
 		notifyChange();
 	}
