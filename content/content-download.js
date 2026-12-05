@@ -12,6 +12,18 @@
 
 'use strict';
 
+/* Translated error strings: shared/i18n.js is loaded before this script (the
+   manifest's content_scripts js array), so the L(key, fallback) global exists
+   here too. The dictionaries are fetched from _locales/ — that requires the
+   web_accessible_resources declaration in manifest.json; when it cannot be
+   read (a blocked WAR, a test sandbox) every lookup falls back to its English
+   string and nothing breaks. init() runs WITHOUT a root: there is no markup of
+   ours on the host page to translate — only the strings below need it. */
+const I18N = globalThis.PageVideoDlI18n || null;
+if (I18N && typeof I18N.init === 'function') {
+	I18N.init().catch(() => { /* English fallbacks cover it */ });
+}
+
 /* ---------- downloading ---------- */
 
 /** True when a failed transfer was CANCELED by the user. Unlike an
@@ -20,6 +32,18 @@
     video. All cancel paths (stream result, chrome.downloads.cancel,
     the background fetch flag) surface with this message. */
 const isCanceledError = (e) => /cancel/i.test(String((e && e.message) || e || ''));
+
+/* PROTOCOL CODE — deliberately NOT translated: isCanceledError (above) and
+   isCancelMessage (bg-downloads.js) detect a user cancel by matching /cancel/i
+   against the error text, and that text crosses realms as plain strings (the
+   background's chunk-job result arrives here as one). A translated "canceled"
+   message would silently break cancel detection in every locale whose word for
+   it does not contain "cancel" (fr, uk): a deliberate stop would fall through
+   to the fallback strategies and fire failure notifications. Same category as
+   'no-mark' / 'no-host-permission': machine-consumed strings stay English; the
+   UI layer translates what it shows (the popup's own cancel settle displays
+   L('errCanceled')). */
+const ERR_CANCELED = 'Download was canceled.';
 
 /** True when a failed fetch looks like a TRANSIENT network problem
     (a dropped connection, a timeout) — worth ONE immediate retry
@@ -117,7 +141,7 @@ async function driveFullCapture(entry, isCanceled, onTick) {
 	let lastEnd = -1;
 	try {
 		while (Date.now() < deadline) {
-			if (isCanceled && isCanceled()) throw new Error('Download was canceled.');
+			if (isCanceled && isCanceled()) throw new Error(ERR_CANCELED);
 			if (bufferedCovers(video, duration)) break;
 			const end = bufferedEnd(video);
 			const from = end == null ? 0 : Math.min(end, duration - 0.5);
@@ -167,7 +191,7 @@ async function fetchVideo(url, report) {
 	const canStream = !!(res.body && typeof res.body.getReader === 'function');
 	if (!canStream) {
 		const blob = await res.blob();
-		if (!blob.size) throw new Error('The video returned an empty body.');
+		if (!blob.size) throw new Error(L('errEmptyBody', 'The video returned an empty body.'));
 		return blob;
 	}
 
@@ -184,18 +208,16 @@ async function fetchVideo(url, report) {
 		if (report) report(received, total);
 	}
 	const blob = new Blob(parts, { type: (res.headers && res.headers.get('content-type')) || '' });
-	if (!blob.size) throw new Error('The video returned an empty body.');
+	if (!blob.size) throw new Error(L('errEmptyBody', 'The video returned an empty body.'));
 	return blob;
 }
 
-function bytesToBase64(bytes) {
-	let bin = '';
-	const CHUNK = 0x8000; // keep fromCharCode.apply under the arg-count limit
-	for (let i = 0; i < bytes.length; i += CHUNK) {
-		bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
-	}
-	return btoa(bin);
-}
+/* The base64 pair lives in shared/binary.js and the progress throttle gate in
+   shared/progress.js (both loaded by the manifest's content_scripts js array):
+   one implementation for every realm that moves bytes or pushes progress. */
+const BINARY = globalThis.PageVideoDlBinary;
+const PROGRESS = globalThis.PageVideoDlProgress;
+const bytesToBase64 = BINARY.bytesToBase64;
 
 /** Open the chunk-stream job (downloadStart + the long-lived port)
     and ship the bytes of `nextChunk` (an async iterable of Uint8Array)
@@ -238,7 +260,7 @@ function shipViaPort(nextChunk, total, mime, filename, videoId, audioOnly, entry
 			port.onDisconnect.addListener(() => {
 				if (!settled) {
 					settled = true;
-					reject(new Error('Lost connection to the extension (did it reload?)'));
+					reject(new Error(L('errExtensionLost', 'Lost connection to the extension (did it reload?)')));
 				}
 			});
 
@@ -324,9 +346,9 @@ async function fetchManifestText(url) {
 	} catch {
 		res = await fetch(url, { cache: 'no-store' });
 	}
-	if (!res.ok) throw new Error(`Fetch failed: HTTP ${res.status}`);
+	if (!res.ok) throw new Error(L('errFetchFailed', `Fetch failed: HTTP ${res.status}`, res.status));
 	const text = await res.text();
-	if (!String(text || '').trim()) throw new Error('The stream manifest is empty.');
+	if (!String(text || '').trim()) throw new Error(L('errManifestEmpty', 'The stream manifest is empty.'));
 	return text;
 }
 
@@ -356,7 +378,7 @@ async function* segmentSlices(segments) {
 		} catch {
 			res = await fetch(seg.url, { cache: 'no-store', headers: rangeHeaders });
 		}
-		if (!res.ok) throw new Error(`Segment fetch failed: HTTP ${res.status}`);
+		if (!res.ok) throw new Error(L('errSegFetchFailed', `Segment fetch failed: HTTP ${res.status}`, res.status));
 		if (!didInit) {
 			didInit = true;
 			const buf = await res.arrayBuffer();
@@ -392,7 +414,7 @@ async function* segmentSlices(segments) {
 function shipSegments(plan, entry) {
 	const segments = Array.isArray(plan && plan.segments) ? plan.segments : [];
 	if (!segments.length) {
-		return Promise.reject(new Error('The stream playlist has no segments.'));
+		return Promise.reject(new Error(L('errNoSegments', 'The stream playlist has no segments.')));
 	}
 	console.log(`[video-dl content] page-context stream: ${segments.length} segment(s) -> "${plan.filename}"`);
 	return shipViaPort(
@@ -409,20 +431,19 @@ function shipSegments(plan, entry) {
     background, which relays them to the open popup tagged with our
     frame id (the popup matches rows by frame id + video id, and a
     content script cannot address the popup directly). Throttled to
-    ~10 ticks/s; the final tick always goes out. */
+    ~10 ticks/s via the shared gate in shared/progress.js; the final
+    tick always goes out. */
 function makeProgressReporter(entry) {
-	let lastSent = 0;
-	return (received, total) => {
-		const now = Date.now();
-		const final = total > 0 && received >= total;
-		if (!final && now - lastSent < 100) return;
-		lastSent = now;
-		chrome.runtime.sendMessage({
-			type: 'videoProgressReport',
-			videoId: entry.id,
-			received, total,
-		}).catch(() => { }); // no popup open: progress is a UI concern only
-	};
+	const push = PROGRESS.makeThrottledPush(
+		PROGRESS.DEFAULT_INTERVAL_MS,
+		(received, total) => {
+			chrome.runtime.sendMessage({
+				type: 'videoProgressReport',
+				videoId: entry.id,
+				received, total,
+			}).catch(() => { }); // no popup open: progress is a UI concern only
+		});
+	return push;
 }
 
 /** Tell the popup (via the background relay, which tags it with our
@@ -620,10 +641,10 @@ async function downloadVideo(id, opts) {
 	// it is the first thing to check when a saved file is misnamed.
 	console.log(`[video-dl content] download requested: id=${id} filename="${(opts && opts.filename) || 'video'}" audioOnly=${!!(opts && opts.audioOnly)} alsoAudio=${!!(opts && opts.alsoAudio)} fullCapture=${!!(opts && opts.fullCapture)}${opts && opts.srcOverride ? ` srcOverride=${opts.srcOverride}` : ''}`);
 	const entry = videoState.get(id);
-	if (!entry) throw new Error('That video element is no longer on the page.');
+	if (!entry) throw new Error(L('errVideoGone', 'That video element is no longer on the page.'));
 	if (entry.status.state === 'downloading') {
 		if (!entry.cancelRequested) {
-			throw new Error('A download for this video is already running.');
+			throw new Error(L('errAlreadyRunning', 'A download for this video is already running.'));
 		}
 		// A cancel is in flight: the in-flight attempt (e.g. a
 		// full-capture drive) is still stopping — it settles within a
@@ -634,7 +655,7 @@ async function downloadVideo(id, opts) {
 			await new Promise((r) => setTimeout(r, 100));
 		}
 		if (entry.status.state === 'downloading') {
-			throw new Error('A download for this video is already running.');
+			throw new Error(L('errAlreadyRunning', 'A download for this video is already running.'));
 		}
 	}
 	// Fresh start: a cancel from a previous attempt does not count.
@@ -687,7 +708,7 @@ async function performDownload(entry, opts) {
 	const src = (opts && opts.srcOverride)
 		? String(opts.srcOverride)
 		: resolveSrc(video);
-	if (!src) throw new Error('This video has no source yet. If it is streaming, play it briefly and try again.');
+	if (!src) throw new Error(L('errNoSourceYet', 'This video has no source yet. If it is streaming, play it briefly and try again.'));
 	const filename = opts.filename || 'video';
 	const audioOnly = !!(opts && opts.audioOnly);
 	const alsoAudio = !!(opts && opts.alsoAudio);
@@ -726,7 +747,7 @@ async function performDownload(entry, opts) {
 		const mime = (fresh.mimeType || 'video/mp4').split(';')[0].trim();
 		const sealed = await sealCapture(fresh);
 		if (!sealed.size) {
-			throw new Error('The capture is empty — play the video briefly so the stream has data, then try again.');
+			throw new Error(L('errCaptureEmpty', 'The capture is empty — play the video briefly so the stream has data, then try again.'));
 		}
 		// The capture file is KEPT no matter what: a "download again"
 		// re-saves it without re-driving the player (a cancel or a
@@ -840,7 +861,7 @@ async function performDownload(entry, opts) {
 		return withAudioError({ ok: true, source: src.startsWith('blob:') ? 'blob' : 'fetch' }, result);
 	}
 
-	throw new Error('This video has no source the extension can fetch.');
+	throw new Error(L('errNoFetchableSource', 'This video has no source the extension can fetch.'));
 }
 
 /* ---------- message API used by the popup ---------- */
@@ -931,7 +952,7 @@ async function contextFilename(entry, audioOnly) {
 	} else {
 		name = NAMING.buildFilename(video, ctx);
 	}
-	if (audioOnly) name = NAMING.ensureAudioName(name, pageSettings.audioFormat);
+	if (audioOnly) name = NAMING.swapExtension(name, pageSettings.audioFormat);
 	if (pageSettings.siteFolders && ctx.tabHostname) name = `${ctx.tabHostname}/${name}`;
 	return name;
 }
@@ -970,7 +991,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
 	if (msg.type === 'downloadVideo') {
 		if (siteBlocked) {
-			sendResponse({ ok: false, error: 'The extension is disabled on this site.' });
+			sendResponse({ ok: false, error: L('errBlockedSite', 'The extension is disabled on this site.') });
 			return;
 		}
 		downloadVideo(msg.id, msg)
@@ -985,7 +1006,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 		// a server that hotlink-checks them (HTTP 403 to the worker's
 		// extension-context fetch) still serves the manifest text.
 		if (siteBlocked) {
-			sendResponse({ ok: false, error: 'The extension is disabled on this site.' });
+			sendResponse({ ok: false, error: L('errBlockedSite', 'The extension is disabled on this site.') });
 			return;
 		}
 		fetchManifestText(String(msg.url || ''))
@@ -1000,7 +1021,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 		// gate the worker's fetch fails passes) and shipped over the
 		// usual chunk job (the worker's save funnel is unchanged).
 		if (siteBlocked) {
-			sendResponse({ ok: false, error: 'The extension is disabled on this site.' });
+			sendResponse({ ok: false, error: L('errBlockedSite', 'The extension is disabled on this site.') });
 			return;
 		}
 		const entry = (msg.videoId != null) ? videoState.get(msg.videoId) : undefined;
@@ -1017,7 +1038,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 		// context menu mark; the others answer "no-mark" and the
 		// background reports the first success.
 		if (siteBlocked) {
-			sendResponse({ ok: false, error: 'The extension is disabled on this site.' });
+			sendResponse({ ok: false, error: L('errBlockedSite', 'The extension is disabled on this site.') });
 			return;
 		}
 		if (!contextMark || Date.now() - contextMark.t > CONTEXT_MARK_TTL) {
@@ -1051,12 +1072,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 		// The .vtt is produced in this page (only here can the element's
 		// cues be read). The popup saves the returned text.
 		if (siteBlocked) {
-			sendResponse({ ok: false, error: 'The extension is disabled on this site.' });
+			sendResponse({ ok: false, error: L('errBlockedSite', 'The extension is disabled on this site.') });
 			return;
 		}
 		const entry = videoState.get(msg.id);
 		if (!entry) {
-			sendResponse({ ok: false, error: 'That video element is no longer on the page.' });
+			sendResponse({ ok: false, error: L('errVideoGone', 'That video element is no longer on the page.') });
 			return;
 		}
 		getSubtitlesForVideo(entry)

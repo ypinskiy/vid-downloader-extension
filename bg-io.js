@@ -279,6 +279,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 		return true; // async response
 	}
 
+	if (msg.type === 'deleteHistoryItem') {
+		// The history view's per-row Remove: forget ONE entry. The file on
+		// disk is untouched — this only drops the record (and an in-flight
+		// download keeps running; its state simply stops being shown).
+		(async () => {
+			try {
+				await removeHistoryEntry(msg.historyId);
+				sendResponse({ ok: true });
+			} catch (e) {
+				sendResponse({ ok: false, error: errMsg(e) });
+			}
+		})();
+		return true; // async response
+	}
+
 
 	if (msg.type === 'cancelDownload') {
 		// Stop whatever is in flight for this video: a chunk stream, a
@@ -292,7 +307,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 					// A result first, so the content script reports
 					// "canceled" instead of "lost connection"; the content
 					// script disconnects on the result, which cleans the job.
-					try { port.postMessage({ type: 'result', ok: false, error: T('errCanceled', 'Download was canceled.') }); } catch { }
+					try { port.postMessage({ type: 'result', ok: false, error: ERR_CANCELED }); } catch { }
 				}
 			}
 			const dlId = browserDlByVideo.get(videoId);
@@ -356,7 +371,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 			try {
 				const url = String(msg.url || '');
 				if (!/^https?:/i.test(url)) {
-					sendResponse({ ok: false, error: 'Only http(s) URLs are supported.' });
+					sendResponse({ ok: false, error: T('errHttpOnly', 'Only http(s) URLs are supported.') });
 					return;
 				}
 				const tabId = msg.tabId != null ? msg.tabId : null;
@@ -464,19 +479,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 				// by then the bytes are in hand and a save failure is
 				// final.
 				const fetchStream = async () => {
-					const manifest = await fetchAndParseManifest(manifestUrl, cancelFlag);
-					const variant = pickVariant(manifest, String(msg.variant || 'auto'));
-					if (!variant) {
-						throw new Error(T('errNoVariants', 'The manifest offers no downloadable video variants.'));
-					}
-					const plan = await resolveVariantPlan(manifest, variant, (u) => fetchManifestText(u, cancelFlag));
-					const segments = plan.segments || [];
-					if (!segments.length) {
-						throw new Error(T('errNoSegments', 'The stream playlist has no segments.'));
-					}
-					const total = segments.every((s) => s.size > 0)
-						? segments.reduce((n, s) => n + s.size, 0)
-						: 0;
+					// The pipeline core both stream paths share (parse ->
+					// variant -> plan); this path's text fetcher is the
+					// worker's own fetch, cancel-aware.
+					const { segments, total } = await buildStreamPlan({
+						manifestUrl,
+						variantWanted: msg.variant,
+						fetchText: (u) => fetchManifestText(u, cancelFlag),
+					});
 					console.log(`[video-dl bg] stream download: "${manifestUrl}" -> ${segments.length} segment(s) -> "${filename}"`);
 					const out = await downloadSegmentList(segments, total, report, cancelFlag);
 					// The first segment's url rides out for the TS-name
@@ -488,7 +498,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 				// row's extension (the popup keeps its naming for the rest).
 				let fname = filename;
 				if (mime === 'video/mp2t' || /\.ts(\?|#|$)/i.test(firstSeg)) {
-					if (!/\.ts$/i.test(fname)) fname = ensureTsName(fname);
+					if (!/\.ts$/i.test(fname)) fname = NAMING.swapExtension(fname, 'ts');
 				}
 				const tags = { title: msg.title || null, artist: msg.host || null };
 				const result = await saveMediaBlob(blob, fname, audioOnly, videoId, tags, alsoAudio, ctx);
@@ -542,7 +552,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 			received: 0,
 			videoId: msg.videoId || null, // for progress attribution in the popup
 			frameId: senderFrameId(sender),
-			lastProgressPush: 0,
 			audioOnly: !!msg.audioOnly, // "save as audio only": decode on finish
 			alsoAudio: !!msg.alsoAudio, // "also save audio": video + a separate audio file
 			title: msg.title || null,  // ID3 title (TIT2) for MP3 saves
@@ -615,17 +624,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 			tabId: (sender && sender.tab && sender.tab.id != null) ? sender.tab.id : null,
 			kind: audioOnly ? 'audio' : 'video',
 		};
-		// Throttled like the chunk path: a bursty CDN can yield many small
-		// reads, and the popup does not need more than ~10 ticks/s.
-		const report = (() => {
-			let last = 0;
-			return (received, total) => {
-				const now = Date.now();
-				if (now - last < PROGRESS_PUSH_INTERVAL_MS && !(total > 0 && received >= total)) return;
-				last = now;
-				pushProgress(frameId, videoId, received, total);
-			};
-		})();
+		// Throttled like the chunk path (the shared gate in
+		// shared/progress.js): a bursty CDN can yield many small reads, and
+		// the popup does not need more than ~10 ticks/s.
+		const report = makeProgressReporter(frameId, videoId);
 		// A cancel request flips `cancelled` (checked between reads) and
 		// aborts the fetch (stops a pending read immediately); a pause
 		// request blocks the read loop (makeCancelFlag).
@@ -703,7 +705,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 						: await res.blob();
 				}
 				if (!blob) {
-					sendResponse({ ok: false, error: 'Nothing to save (no text, dataUrl, or url).' });
+					sendResponse({ ok: false, error: T('errNothingToSave', 'Nothing to save (no text, dataUrl, or url).') });
 					return;
 				}
 				// No videoId: these saves are not part of a tracked download —
@@ -725,7 +727,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 			try {
 				const url = String(msg.url || '');
 				if (!/^https?:/i.test(url)) {
-					sendResponse({ ok: false, error: 'Only http(s) URLs are supported.' });
+					sendResponse({ ok: false, error: T('errHttpOnly', 'Only http(s) URLs are supported.') });
 					return;
 				}
 				if (!(await hasHostPermission())) {
@@ -749,7 +751,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 			try {
 				const url = String(msg.url || '');
 				if (!/^https?:/i.test(url)) {
-					sendResponse({ ok: false, error: 'Only http(s) URLs are supported.' });
+					sendResponse({ ok: false, error: T('errHttpOnly', 'Only http(s) URLs are supported.') });
 					return;
 				}
 				if (!(await hasHostPermission())) {
@@ -759,7 +761,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 				const size = await probeFileSize(url);
 				sendResponse(size
 					? { ok: true, size }
-					: { ok: false, error: 'The server did not report a file size.' });
+					: { ok: false, error: T('errNoSizeReported', 'The server did not report a file size.') });
 			} catch (e) {
 				sendResponse({ ok: false, error: errMsg(e) });
 			}
@@ -770,15 +772,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 /* ---------------- streamed bytes (blob: / MSE / fetched) ---------------- */
 
-/** Throttled progress push for a chunk job: at most one per 100 ms, so a
-    burst of 1 MiB chunks from a fast page cannot flood the popup. */
-const PROGRESS_PUSH_INTERVAL_MS = 100;
+/** Throttled progress push for a chunk job — the shared gate in
+    shared/progress.js (PROGRESS.makeThrottledPush): at most one per 100 ms,
+    so a burst of 1 MiB chunks from a fast page cannot flood the popup; the
+    final value always goes out. Each job carries its own emitter. */
 function pushJobProgress(job) {
 	if (!job.videoId) return;
-	const now = Date.now();
-	if (now - (job.lastProgressPush || 0) < PROGRESS_PUSH_INTERVAL_MS) return;
-	job.lastProgressPush = now;
-	pushProgress(job.frameId, job.videoId, job.received, job.total);
+	if (!job.throttledPush) {
+		job.throttledPush = PROGRESS.makeThrottledPush(
+			PROGRESS.DEFAULT_INTERVAL_MS,
+			(received, total) => pushProgress(job.frameId, job.videoId, received, total));
+	}
+	job.throttledPush(job.received, job.total);
 }
 
 /** Move the chunks that arrived while the job was PAUSED (held in
@@ -1030,24 +1035,13 @@ async function fetchThumbnailPrefix(url, maxBytes, tailBytes) {
 	return { ok: true, data: head, dataB64: bytesToBase64(head), mime };
 }
 
-/** Some browsers mangle typed arrays in runtime message responses (they
-    arrive as plain objects). A base64 string always survives the trip, so
-    it is shipped alongside the raw bytes and used as a fallback. */
-function bytesToBase64(bytes) {
-	let bin = '';
-	const CHUNK = 0x8000; // keep fromCharCode.apply under the arg-count limit
-	for (let i = 0; i < bytes.length; i += CHUNK) {
-		bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
-	}
-	return btoa(bin);
-}
-
-function base64ToBytes(b64) {
-	const bin = atob(b64);
-	const out = new Uint8Array(bin.length);
-	for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-	return out;
-}
+/* The base64 pair lives in shared/binary.js (BINARY, aliased in bg-core.js):
+   one implementation for every realm that moves bytes. Some browsers mangle
+   typed arrays in runtime message responses (they arrive as plain objects);
+   a base64 string always survives the trip, so it is shipped alongside the
+   raw bytes and used as a fallback. */
+const bytesToBase64 = BINARY.bytesToBase64;
+const base64ToBytes = BINARY.base64ToBytes;
 
 const isBytes = (x) => x !== null && typeof x === 'object' &&
 	typeof x.byteLength === 'number' && typeof x.slice === 'function';
@@ -1223,7 +1217,7 @@ async function backgroundFetchDownload(url, filename, report, audioOnly, alsoAud
 
 async function backgroundFetchOnce(url, filename, report, audioOnly, alsoAudio, videoId, cancelFlag, tags, ctx) {
 	console.log(`[video-dl bg] background fetch started: "${url}" -> "${filename}"${audioOnly ? ' (audio only)' : ''}${alsoAudio ? ' (video + audio)' : ''}`);
-	const canceled = () => new Error(T('errCanceled', 'Download was canceled.'));
+	const canceled = () => new Error(ERR_CANCELED);
 	const signal = (cancelFlag && cancelFlag.signal) || undefined;
 	let res;
 	try {
@@ -1344,7 +1338,7 @@ function ensureOffscreen() {
     document is gone) or a synchronous throw. */
 function osSend(m, ms) {
 	return new Promise((resolve, reject) => {
-		const to = setTimeout(() => reject(new Error('The offscreen helper timed out.')), ms);
+		const to = setTimeout(() => reject(new Error(T('errOffscreenTimeout', 'The offscreen helper timed out.'))), ms);
 		try {
 			chrome.runtime.sendMessage(m, (r) => {
 				clearTimeout(to);
@@ -1441,7 +1435,7 @@ async function shipBlobToOffscreen(blob) {
 	const begin = await offscreenMessage(
 		{ type: 'osBeginBlob', mime: blob.type || '', size: blob.size }, 10000);
 	if (!begin || !begin.ok || !begin.blobId) {
-		throw new Error('The offscreen helper is not available.');
+		throw new Error(T('errOffscreenUnavailable', 'The offscreen helper is not available.'));
 	}
 	const blobId = begin.blobId;
 	try {
@@ -1503,7 +1497,7 @@ async function saveBlob(blob, filename, videoId, ctx) {
 		objectUrl = URL.createObjectURL(blob);
 	}
 	if (!objectUrl) {
-		throw new Error('Object URLs are not available in this browser (blob saves need the offscreen helper).');
+		throw new Error(T('errObjectUrlUnavailable', 'Object URLs are not available in this browser (blob saves need the offscreen helper).'));
 	}
 	console.log(`[video-dl bg] saving blob as "${filename}" (${blob.size} bytes, objectUrl ${offscreenBlobId != null ? 'via offscreen document' : 'in worker'})`);
 	try {
@@ -1540,7 +1534,7 @@ async function saveBlob(blob, filename, videoId, ctx) {
 			const item = (await chrome.downloads.search({ id }).catch(() => [])).find((d) => d.id === id);
 			throw new Error((item && item.error) || 'The download was interrupted (the server may have blocked it)');
 		}
-		if (state === 'canceled') throw new Error(T('errCanceled', 'Download was canceled.'));
+		if (state === 'canceled') throw new Error(ERR_CANCELED);
 		if (state !== 'timeout') {
 			// The downloads id rides the notice (its action buttons).
 			notifyDownload(filename, true, null, videoId, id);
@@ -1600,17 +1594,9 @@ async function saveBlob(blob, filename, videoId, ctx) {
    containers — and encodes it as WAV (16-bit PCM, the zero-dependency
    default) or MP3 (vendored lamejs, chosen in the settings page). */
 
-/** Swap the extension for the audio-only format (`ext` is 'wav' or
-    'mp3'); the stem is kept. */
-function ensureAudioName(filename, ext) {
-	const stem = String(filename || '').replace(/\.[a-z0-9]{2,5}$/i, '').trim();
-	return (stem || 'audio') + '.' + ext;
-}
-
-/** Audio-only used to mean WAV only; keep the old name working. */
-function ensureWavName(filename) {
-	return ensureAudioName(filename, 'wav');
-}
+/* The extension-swap names (audio-only .wav/.mp3, HLS .ts) come from
+   shared/naming.js — NAMING.swapExtension, aliased in bg-core.js: one
+   implementation, the same rules the popup and the content script apply. */
 
 /** Pull the decoded channels back from the offscreen document (base64
     parts — binary types do not cross the messaging boundary, and a long
@@ -1669,8 +1655,8 @@ async function decodeAudioTrack(blob) {
 				console.log(`[video-dl bg] audio track decoded (offscreen): ${audio.duration.toFixed(1)} s, ${audio.numberOfChannels} channel(s), ${audio.sampleRate} Hz`);
 				return audio;
 			}
-			throw new Error('Could not extract audio from this video (no decodable audio track?): '
-				+ ((meta && meta.error) || 'the offscreen audio helper is not available'));
+			throw new Error(T('errNoAudioTrack', 'Could not extract audio from this video (no decodable audio track?): $1',
+				(meta && meta.error) || T('errOffscreenUnavailable', 'The offscreen helper is not available.')));
 		} finally {
 			// Free the document's copy (the assembled blob and, after a
 			// decode, its channels — a long video's can be gigabytes).
@@ -1688,7 +1674,7 @@ async function decodeAudioTrack(blob) {
 		try { ctx = new OfflineAudioContext(2, 1, 44100); } catch { ctx = null; }
 	}
 	if (!ctx || typeof ctx.decodeAudioData !== 'function') {
-		throw new Error('Audio extraction is not supported in this browser.');
+		throw new Error(T('errAudioUnsupported', 'Audio extraction is not supported in this browser.'));
 	}
 	try {
 		const audio = await ctx.decodeAudioData(arrayBuffer);
@@ -1697,8 +1683,8 @@ async function decodeAudioTrack(blob) {
 		return audio;
 	} catch (e) {
 		console.warn('[video-dl bg] audio decode failed:', (e && e.message) || e);
-		throw new Error('Could not extract audio from this video (no decodable audio track?): '
-			+ ((e && e.message) || e));
+		throw new Error(T('errNoAudioTrack', 'Could not extract audio from this video (no decodable audio track?): $1',
+			(e && e.message) || e));
 	} finally {
 		if (ctx && typeof ctx.close === 'function') {
 			try { ctx.close().catch(() => { }); } catch { }
@@ -1763,7 +1749,7 @@ function encodeMp3(audio, bitrateKbps) {
 	const Cls = (typeof globalThis !== 'undefined' && globalThis.lamejs && globalThis.lamejs.Mp3Encoder)
 		|| (typeof lamejs !== 'undefined' && lamejs.Mp3Encoder)
 		|| null;
-	if (!Cls) throw new Error('The MP3 encoder is not available in this browser build.');
+	if (!Cls) throw new Error(T('errMp3EncoderMissing', 'The MP3 encoder is not available in this browser build.'));
 	const numCh = Math.max(1, Math.min(2, audio.numberOfChannels));
 	const frames = audio.length;
 	const sampleRate = audio.sampleRate;
@@ -1792,7 +1778,7 @@ function encodeMp3(audio, bitrateKbps) {
 	const total = blocks.reduce((n, b) => n + b.length, 0);
 	if (!total) {
 		console.warn('[video-dl bg] MP3 encoding produced no data');
-		throw new Error('MP3 encoding produced no data.');
+		throw new Error(T('errMp3Empty', 'MP3 encoding produced no data.'));
 	}
 	const out = new Uint8Array(total);
 	let o = 0;
@@ -1904,7 +1890,7 @@ async function saveVideoAndAudio(blob, filename, videoId, tags, ctx) {
 	}
 	try {
 		const audio = await encodeAudioBlob(blob, tags);
-		await saveBlob(audio, ensureAudioName(filename, await audioExtFor()), videoId, { ...c, kind: 'audio' });
+		await saveBlob(audio, NAMING.swapExtension(filename, await audioExtFor()), videoId, { ...c, kind: 'audio' });
 	} catch (e) {
 		return { ok: true, source: 'saved', audioError: errMsg(e) };
 	}
@@ -1925,7 +1911,7 @@ async function saveMediaBlob(blob, filename, audioOnly, videoId, tags, alsoAudio
 	if (alsoAudio) return saveVideoAndAudio(blob, filename, videoId, tags, c);
 	if (!audioOnly) return saveBlob(blob, filename, videoId, c);
 	const audio = await encodeAudioBlob(blob, tags);
-	return saveBlob(audio, ensureAudioName(filename, await audioExtFor()), videoId, { ...c, kind: 'audio' });
+	return saveBlob(audio, NAMING.swapExtension(filename, await audioExtFor()), videoId, { ...c, kind: 'audio' });
 }
 
 async function finishJob(job) {

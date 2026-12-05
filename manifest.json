@@ -70,12 +70,26 @@
 			"js": [
 				"shared/naming.js",
 				"shared/fmp4.js",
+				"shared/i18n.js",
+				"shared/binary.js",
+				"shared/progress.js",
 				"content/content-state.js",
 				"content/content-scan.js",
 				"content/content-download.js"
 			],
 			"run_at": "document_idle",
 			"all_frames": true
+		}
+	],
+	"web_accessible_resources": [
+		{
+			"resources": [
+				"_locales/*/messages.json"
+			],
+			"matches": [
+				"http://*/*",
+				"https://*/*"
+			]
 		}
 	]
 }

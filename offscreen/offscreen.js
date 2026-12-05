@@ -22,22 +22,21 @@
 (() => {
 	'use strict';
 
-	const base64ToBytes = (b64) => {
-		const bin = atob(b64);
-		const out = new Uint8Array(bin.length);
-		for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-		return out;
-	};
+	/* The shared base64 pair lives in shared/binary.js (offscreen.html loads
+	   it first): one implementation for every realm that moves bytes. */
+	const BINARY = globalThis.PageVideoDlBinary;
+	const base64ToBytes = BINARY.base64ToBytes;
+	const bytesToBase64 = BINARY.bytesToBase64;
 
-	const bytesToBase64 = (bytes) => {
-		let bin = '';
-		const step = 0x8000; // chunked: a single String.fromCharCode call
-		// with more args than the engine allows would throw.
-		for (let i = 0; i < bytes.length; i += step) {
-			bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
-		}
-		return btoa(bin);
-	};
+	/* Translated error strings: shared/i18n.js (loaded before this file) gives
+	   the offscreen document the same L(key, fallback) wrapper every other
+	   surface uses. The dictionaries are fetched from _locales/ — an extension
+	   page may read its own package's files, so no WAR declaration is needed
+	   here (unlike the content-script realm). */
+	const I18N = globalThis.PageVideoDlI18n;
+	if (I18N && typeof I18N.init === 'function') {
+		I18N.init().catch(() => { /* English fallbacks cover it */ });
+	}
 
 	// 32 MiB of float32 = 8M samples; as base64 that is 42.7 MiB, under
 	// the 64 MiB runtime-message cap with room to spare.
@@ -74,7 +73,7 @@
 		// One base64 chunk of the blob's bytes.
 		if (msg.type === 'osBlobChunk') {
 			const rec = blobs.get(msg.blobId);
-			if (!rec || rec.blob) { sendResponse({ ok: false, error: 'Unknown blob (already finished?)' }); return; }
+			if (!rec || rec.blob) { sendResponse({ ok: false, error: L('errUnknownBlob', 'Unknown blob (already finished?)') }); return; }
 			try {
 				rec.parts.push(base64ToBytes(msg.b64));
 				sendResponse({ ok: true });
@@ -94,7 +93,7 @@
 		// All chunks arrived: assemble the Blob.
 		if (msg.type === 'osFinishBlob') {
 			const rec = blobs.get(msg.blobId);
-			if (!rec) { sendResponse({ ok: false, error: 'Unknown blob' }); return; }
+			if (!rec) { sendResponse({ ok: false, error: L('errUnknownBlob', 'Unknown blob') }); return; }
 			try {
 				rec.blob = new Blob(rec.parts, { type: rec.type || '' });
 				rec.parts = [];
@@ -109,7 +108,7 @@
 		// Create the object URL the worker passes to chrome.downloads.
 		if (msg.type === 'osObjectUrl') {
 			const rec = blobs.get(msg.blobId);
-			if (!rec || !rec.blob) { sendResponse({ ok: false, error: 'Unknown blob' }); return; }
+			if (!rec || !rec.blob) { sendResponse({ ok: false, error: L('errUnknownBlob', 'Unknown blob') }); return; }
 			try {
 				rec.url = URL.createObjectURL(rec.blob);
 				// The object URL is the chrome.downloads target for this
@@ -129,12 +128,12 @@
 		// never fits in one message for long videos.
 		if (msg.type === 'osDecode') {
 			const rec = blobs.get(msg.blobId);
-			if (!rec || !rec.blob) { sendResponse({ ok: false, error: 'Unknown blob' }); return; }
+			if (!rec || !rec.blob) { sendResponse({ ok: false, error: L('errUnknownBlob', 'Unknown blob') }); return; }
 			(async () => {
 				const AC = (typeof OfflineAudioContext === 'function')
 					? OfflineAudioContext
 					: ((typeof AudioContext === 'function') ? AudioContext : null);
-				if (!AC) { sendResponse({ ok: false, error: 'No audio context in this browser.' }); return; }
+				if (!AC) { sendResponse({ ok: false, error: L('errNoAudioContext', 'No audio context in this browser.') }); return; }
 				let ctx = null;
 				try {
 					ctx = (AC === OfflineAudioContext)
@@ -176,7 +175,7 @@
 		// One base64 part of one decoded channel (PART_SAMPLES samples).
 		if (msg.type === 'osDecodePart') {
 			const rec = decoded.get(msg.blobId);
-			if (!rec) { sendResponse({ ok: false, error: 'Unknown decoded audio (revoked?)' }); return; }
+			if (!rec) { sendResponse({ ok: false, error: L('errUnknownDecoded', 'Unknown decoded audio (revoked?)') }); return; }
 			const c = Math.max(0, Math.min(rec.channels - 1, Number(msg.channel) || 0));
 			const p = Math.max(0, Math.floor(Number(msg.part) || 0));
 			const start = p * PART_SAMPLES;
@@ -195,7 +194,7 @@
 		// reads it to prove the ding was scheduled).
 		if (msg.type === 'osPlayTone') {
 			(async () => {
-				if (typeof AudioContext !== 'function') { sendResponse({ ok: false, error: 'No audio context in this browser.' }); return; }
+				if (typeof AudioContext !== 'function') { sendResponse({ ok: false, error: L('errNoAudioContext', 'No audio context in this browser.') }); return; }
 				let ctx = null;
 				try {
 					ctx = new AudioContext();

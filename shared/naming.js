@@ -1,9 +1,10 @@
 /* Shared filename rules — pure functions, no chrome APIs.
-   Loaded by BOTH the popup page (popup/popup.html) and the content script
-   (manifest content_scripts), so the right-click context-menu download
+   Loaded by EVERY realm that names a file: the popup page (popup/popup.html),
+   the content script (manifest content_scripts) and the service worker
+   (background.js importScripts), so the right-click context-menu download
    names a file exactly like a row download in the popup does: one
-   implementation of sanitize / reserved names / pattern expansion, no
-   drift. It attaches its API to globalThis as PageVideoDlNaming.
+   implementation of sanitize / reserved names / pattern expansion / extension
+   swaps, no drift. It attaches its API to globalThis as PageVideoDlNaming.
    buildFilename() / expandFilenamePattern() take an explicit ctx
    ({ tabTitle, tabHostname }) because the popup and the content script
    know those values differently. */
@@ -27,6 +28,12 @@
 
 	function sanitizeFilename(name) {
 		return (name || '')
+			// Invisible spoofing characters are DROPPED, not renamed to '_':
+			// bidi overrides/isolates (U+202E can make "gpj.exe" display as
+			// "exe.jpgp"), zero-width chars and the BOM would otherwise ride
+			// into the name from a page title and confuse both the user and
+			// the reserved-name check below.
+			.replace(/[\u00ad\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
 			.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '_')
 			.replace(/\s+/g, ' ')
 			.trim()
@@ -34,11 +41,16 @@
 			.replace(/[. ]+$/, ''); // Windows forbids trailing dots/spaces
 	}
 
-	/** Sanitized name, or null if empty / forbidden (rejects "file", "con.txt", "LPT1", ...) */
+	/** Sanitized name, or null if empty / forbidden (rejects "file", "con.txt",
+	    "LPT1", ...). Windows reserves the DOS device names REGARDLESS of the
+	    extension — and rejects multi-extension forms too ("con.mp4.txt" is as
+	    dead as "con") — so EVERY trailing extension is stripped before the
+	    check, not just one. */
 	function usableBase(name) {
 		const s = sanitizeFilename(name);
 		if (!s) return null;
-		const base = s.replace(/\.[a-z0-9]{2,5}$/i, '').toLowerCase();
+		let base = s.toLowerCase();
+		while (/\.[a-z0-9]{2,5}$/.test(base)) base = base.replace(/\.[a-z0-9]{2,5}$/, '');
 		if (FORBIDDEN_BASES.has(base) || RESERVED_BASES.has(base)) return null;
 		return s;
 	}
@@ -56,12 +68,41 @@
 		return /\.[a-z0-9]{2,5}$/i.test(base) ? base : base + '.' + ext;
 	}
 
-	/** Swap the extension for the audio-only format (the background encodes
-	    to it). Mirrors ensureAudioName in the background, so the name the
-	    button shows is the name that lands on disk. */
-	function ensureAudioName(filename, ext) {
+	/** Swap the filename's extension for `ext` (the stem is kept; `fallbackStem`
+	    — 'audio' by default — when there is none). THE one implementation behind
+	    every extension swap in the extension — audio-only .wav/.mp3 saves, HLS
+	    .ts streams — so the name a control shows is the name that lands on disk. */
+	function swapExtension(filename, ext, fallbackStem) {
 		const stem = String(filename || '').replace(/\.[a-z0-9]{2,5}$/i, '').trim();
-		return (stem || 'audio') + '.' + ext;
+		return (stem || fallbackStem || 'audio') + '.' + ext;
+	}
+
+	/* Windows' MAX_PATH is 260 characters for the FULL path; the OS download
+	   directory itself (C:\Users\<name>\Downloads\…) takes an unknown share of
+	   it, and Chrome appends a uniquifier (" (1)") on conflicts. Cap the
+	   RELATIVE path the extension composes (subfolder/site-folder/filename) so
+	   stacked prefixes cannot push a save past the limit: truncate the file-name
+	   portion, keeping its extension. */
+	const MAX_RELATIVE_PATH = 200;
+
+	/** Fit a relative download path ("folder/site/name.ext") into the budget:
+	    over-long names are truncated in their STEM (the extension survives);
+	    folder segments are never touched (they are user-configured and already
+	    sanitized). */
+	function fitRelativePath(rel) {
+		const s = String(rel || '');
+		if (s.length <= MAX_RELATIVE_PATH) return s;
+		const cut = s.lastIndexOf('/');
+		const prefix = cut < 0 ? '' : s.slice(0, cut + 1);
+		let last = cut < 0 ? s : s.slice(cut + 1);
+		const budget = Math.max(8, MAX_RELATIVE_PATH - prefix.length);
+		if (last.length > budget) {
+			const m = last.match(/\.[a-z0-9]{2,5}$/i);
+			const ext = m ? m[0] : '';
+			let stem = last.slice(0, Math.max(1, budget - ext.length)).replace(/[. ]+$/, '');
+			last = (stem || 'video') + ext;
+		}
+		return prefix + last;
 	}
 
 	function baseNameFromUrl(src) {
@@ -175,7 +216,9 @@
 		usableBase,
 		extensionFor,
 		nameWithExt,
-		ensureAudioName,
+		swapExtension,
+		fitRelativePath,
+		MAX_RELATIVE_PATH,
 		baseNameFromUrl,
 		timestamp,
 		formatDuration,

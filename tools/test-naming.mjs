@@ -29,6 +29,13 @@ eq(N.sanitizeFilename('name...   '), 'name', 'sanitize: trailing dots/spaces str
 eq(N.sanitizeFilename('x'.repeat(200)).length, 150, 'sanitize: capped at 150 chars');
 eq(N.sanitizeFilename(null), '', 'sanitize: null -> empty string');
 eq(N.sanitizeFilename(''), '', 'sanitize: empty stays empty');
+// Invisible spoofing characters are DROPPED (not renamed to '_'): a bidi
+// override in a page title must not be able to make "gpj.exe" display as
+// "exe.jpgp", and zero-width chars must not smuggle past the reserved check.
+eq(N.sanitizeFilename('vid\u202Eexe.mp4'), 'videxe.mp4', 'sanitize: bidi override dropped');
+eq(N.sanitizeFilename('vi\u200Bd\u200Fname.mp4'), 'vidname.mp4', 'sanitize: zero-width chars dropped');
+eq(N.sanitizeFilename('\uFEFFtitle.mp4'), 'title.mp4', 'sanitize: BOM dropped');
+eq(N.sanitizeFilename('so\u00AD' + 'd.mp4'), 'sod.mp4', 'sanitize: soft hyphen dropped');
 
 /* ---------------- usableBase (forbidden + reserved names) ---------------- */
 eq(N.usableBase('file'), null, 'usableBase: the name "file" is never used');
@@ -38,6 +45,12 @@ eq(N.usableBase('lpt1'), null, 'usableBase: LPT1 rejected');
 eq(N.usableBase('com9'), null, 'usableBase: COM9 rejected');
 eq(N.usableBase('com10'), 'com10', 'usableBase: com10 is NOT a reserved device name');
 eq(N.usableBase('nul'), null, 'usableBase: NUL rejected');
+// Windows rejects the DOS device names REGARDLESS of the extension — and
+// multi-extension forms too ("con.mp4.txt" is as dead as "con"): EVERY
+// trailing extension is stripped before the check.
+eq(N.usableBase('con.mp4.txt'), null, 'usableBase: reserved base behind TWO extensions rejected');
+eq(N.usableBase('NUL.tar.gz'), null, 'usableBase: NUL.tar.gz rejected (case + multi-ext)');
+eq(N.usableBase('aux.mp4'), null, 'usableBase: AUX rejected with an extension');
 eq(N.usableBase('good name.mp4'), 'good name.mp4', 'usableBase: ordinary name passes through');
 eq(N.usableBase('   '), null, 'usableBase: whitespace-only -> null');
 
@@ -54,10 +67,30 @@ eq(N.nameWithExt('movie.mkv', 'mp4'), 'movie.mkv', 'nameWithExt: keeps an existi
 eq(N.nameWithExt('con', 'mp4'), null, 'nameWithExt: reserved name -> null');
 eq(N.nameWithExt('', 'mp4'), null, 'nameWithExt: empty name -> null');
 
-/* ---------------- ensureAudioName ---------------- */
-eq(N.ensureAudioName('movie.mp4', 'wav'), 'movie.wav', 'ensureAudioName: swaps the extension');
-eq(N.ensureAudioName('no-ext', 'wav'), 'no-ext.wav', 'ensureAudioName: appends when missing');
-eq(N.ensureAudioName('', 'mp3'), 'audio.mp3', 'ensureAudioName: empty stem -> "audio"');
+/* ---------------- swapExtension ---------------- */
+eq(N.swapExtension('movie.mp4', 'wav'), 'movie.wav', 'swapExtension: swaps the extension');
+eq(N.swapExtension('no-ext', 'wav'), 'no-ext.wav', 'swapExtension: appends when missing');
+eq(N.swapExtension('', 'mp3'), 'audio.mp3', 'swapExtension: empty stem -> "audio" by default');
+eq(N.swapExtension('', 'ts', 'video'), 'video.ts', 'swapExtension: the fallback stem is configurable');
+
+/* ---------------- fitRelativePath (the MAX_PATH budget) ---------------- */
+{
+	const short = 'folder/site/movie.mp4';
+	eq(N.fitRelativePath(short), short, 'fitRelativePath: a short path passes through untouched');
+	// Over-long names are truncated in their STEM; the extension survives.
+	const longName = 'a'.repeat(300) + '.mp4';
+	const fitted = N.fitRelativePath(longName);
+	eq(fitted.length, N.MAX_RELATIVE_PATH, 'fitRelativePath: capped at MAX_RELATIVE_PATH');
+	ok(fitted.endsWith('.mp4'), 'fitRelativePath: the extension survives the truncation');
+	// Folder segments are never touched (user-configured, already sanitized).
+	const deep = ('d/'.repeat(60)) + 'b'.repeat(300) + '.mp4';
+	const fittedDeep = N.fitRelativePath(deep);
+	ok(fittedDeep.startsWith('d/'.repeat(60)), 'fitRelativePath: the folder prefix is kept verbatim');
+	eq(fittedDeep.length, Math.min(N.MAX_RELATIVE_PATH, deep.length), 'fitRelativePath: total length respects the budget');
+	// A path with no extension keeps its (truncated) stem.
+	const noExt = N.fitRelativePath('c'.repeat(300));
+	eq(noExt.length, N.MAX_RELATIVE_PATH, 'fitRelativePath: an extension-less name is truncated too');
+}
 
 /* ---------------- baseNameFromUrl ---------------- */
 eq(N.baseNameFromUrl('https://x.com/a%20b.mp4'), 'a b.mp4', 'baseNameFromUrl: percent-decoded');

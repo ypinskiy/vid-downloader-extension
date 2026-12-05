@@ -566,8 +566,9 @@ button {
 
 /* ---------------- download history ----------------
    The 🕘 button in the header swaps the video list for this view:
-   a header row (title + Clear / Back), then one line per saved download
-   with its live state, and per-row Open / Download-again actions. */
+   a header row (title + search box + Clear / Back), then one line per
+   saved download with its live state, and per-row Open / Download-again /
+   Remove actions. */
 .history-view {
 	padding: 0 12px 12px;
 }
@@ -577,6 +578,22 @@ button {
 	justify-content: space-between;
 	gap: 10px;
 	padding: 6px 8px 8px;
+}
+/* The search box filters the rows by name (client-side, on every keystroke). */
+#historySearch {
+	flex: 1;
+	min-width: 0;
+	max-width: 220px;
+	padding: 4px 9px;
+	border-radius: 7px;
+	border: 1px solid var(--control-border);
+	background: var(--control-bg);
+	color: var(--text);
+	font-size: 12px;
+	line-height: 1.4;
+}
+#historySearch::placeholder {
+	color: var(--text-soft);
 }
 .history-actions {
 	display: flex;
@@ -655,6 +672,13 @@ button {
 	border-color: var(--ok-border);
 	background: var(--ok-bg);
 	color: var(--ok);
+}
+/* The per-row Remove: quiet until hovered, then the danger tokens (the one
+   destructive control in this view — it must read as such). */
+.hist-actions button.danger:hover {
+	border-color: var(--danger-border);
+	background: var(--danger-bg);
+	color: var(--danger-text);
 }
 
 .empty {

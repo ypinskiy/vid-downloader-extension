@@ -343,6 +343,7 @@ The full kit lives in `@popup/popup.css` (popup, side panel, history view) and `
 - **section-card** — settings panel, 10px radius. → `section-card`
 - **code-chip** — inline `code`, 4px radius. → `code-chip`
 - **text treatments** — status lines, the speed/ETA readout, and hints. → `status-text`, `meta-readout`, `hint-text`
+- **history view** — a compact search input (12px, `control-*` tokens, client-side name filter) beside the header actions, and per-row action buttons that stay neutral until hovered: the re-download confirmation flashes the `ok-*` family, while the destructive Remove reveals the `danger-*` family only on hover — quiet by default so a list of 50 rows never reads as all-destructive. → `input`, `button-danger` token families; `#historySearch`, `.hist-actions button.danger:hover` in `popup.css`
 
 ## Do's and Don'ts
 

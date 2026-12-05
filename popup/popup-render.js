@@ -749,7 +749,9 @@ function audioExt() {
 	return audioFormat === 'mp3' ? 'mp3' : 'wav';
 }
 
-function ensureAudioName(filename, ext) { return __sharedNaming.ensureAudioName(filename, ext); }
+/** Swap the filename's extension for the audio-only format (delegated to
+    the shared rules — NAMING.swapExtension, the one implementation). */
+function swapExtension(filename, ext) { return __sharedNaming.swapExtension(filename, ext); }
 
 /** `name` sanitized and checked against the forbidden/reserved names,
     with a file extension appended when it has none; null when the name
@@ -787,7 +789,7 @@ function displayedFilename(row, video) {
     the configured download folder on top of that). */
 function finalFilename(row, video, audio) {
 	let name = displayedFilename(row, video);
-	if (audio) name = ensureAudioName(name, audioExt());
+	if (audio) name = swapExtension(name, audioExt());
 	return siteFolders && tabHostname ? `${tabHostname}/${name}` : name;
 }
 
@@ -998,12 +1000,10 @@ function applyPushedThumbnail(frameId, id, dataUrl) {
 const isBytes = (x) => x !== null && typeof x === 'object' &&
 	typeof x.byteLength === 'number' && typeof x.slice === 'function';
 
-function base64ToBytes(b64) {
-	const bin = atob(b64);
-	const out = new Uint8Array(bin.length);
-	for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-	return out;
-}
+/* The base64 pair lives in shared/binary.js (popup.html loads it): one
+   implementation for every realm that moves bytes. */
+const BINARY = globalThis.PageVideoDlBinary;
+const base64ToBytes = BINARY.base64ToBytes;
 
 function pickThumbBytes(resp) {
 	// Raw bytes first; some browsers mangle typed arrays in message

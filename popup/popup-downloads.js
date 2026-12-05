@@ -673,10 +673,13 @@ function applyPushedState(frameId, vidId, status) {
 
 /* ---------------- helpers ---------------- */
 
+/* The row's kind badge and the progress ETA are user-facing strings like any
+   other — the popKind* / popEtaLeft keys exist in all four dictionaries; these
+   two functions were the last place that hardcoded English. */
 function kindLabel(kind) {
-	if (kind === 'url') return 'direct file';
-	if (kind === 'blob') return 'blob: stream';
-	return 'no source yet';
+	if (kind === 'url') return L('popKindUrl', 'direct file');
+	if (kind === 'blob') return L('popKindBlob', 'blob: stream');
+	return L('popKindNone', 'no source yet');
 }
 function formatDuration(sec) { return __sharedNaming.formatDuration(sec); }
 function formatBytes(n) { return __sharedNaming.formatBytes(n); }
@@ -705,13 +708,22 @@ function codecLabel(mimeTypes) {
 	// Keep the badge short: video codec first, then one audio codec.
 	return labels.length ? labels.slice(0, 2).join(' + ') : null;
 }
-/** "12s left" / "3m 20s left" / "1h 05m left" for the progress readout. */
+/** "12s left" / "3m 20s left" / "1h 05m left" for the progress readout —
+    the duration is formatted here, the "… left" wrapper comes from the
+    popEtaLeft key (all four locales). */
 function etaText(secs) {
 	secs = Math.max(0, Math.ceil(secs));
-	if (secs < 60) return `${secs}s left`;
-	const m = Math.floor(secs / 60);
-	if (m < 60) { const s = secs % 60; return s ? `${m}m ${s}s left` : `${m}m left`; }
-	const h = Math.floor(m / 60);
-	const mm = m % 60;
-	return mm ? `${h}h ${mm}m left` : `${h}h left`;
+	let dur;
+	if (secs < 60) {
+		dur = `${secs}s`;
+	} else {
+		const m = Math.floor(secs / 60);
+		if (m < 60) { const s = secs % 60; dur = s ? `${m}m ${s}s` : `${m}m`; }
+		else {
+			const h = Math.floor(m / 60);
+			const mm = m % 60;
+			dur = mm ? `${h}h ${mm}m` : `${h}h`;
+		}
+	}
+	return L('popEtaLeft', '$1 left', [dur]);
 }

@@ -181,4 +181,12 @@
 	};
 
 	globalThis.PageVideoDlI18n = api;
+
+	/* The one-line convenience wrapper every surface uses: L(key, fallback[,
+	   subs]). It used to be copy-pasted into popup-core.js and options.js —
+	   it lives HERE once now (the pages just reference the global). Guarded:
+	   a realm that already defines L keeps its own. */
+	if (typeof globalThis.L === 'undefined') {
+		globalThis.L = function L(key, fallback, subs) { return api.t(key, fallback, subs); };
+	}
 })();

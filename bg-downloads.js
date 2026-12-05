@@ -503,7 +503,7 @@ async function runDirectDownload(url, filename, ctx) {
 					const item = (await chrome.downloads.search({ id }).catch(() => [])).find((d) => d.id === id);
 					throw new Error((item && item.error) || 'The download was interrupted (the server may have blocked it)');
 				}
-				if (state === 'canceled') throw new Error(T('errCanceled', 'Download was canceled.'));
+				if (state === 'canceled') throw new Error(ERR_CANCELED);
 				if (state === 'complete') {
 					await enforceName(id);
 					// A "timeout" is still running: no notice yet. The
@@ -606,6 +606,17 @@ async function recordHistory(entry) {
 	list.unshift(item);
 	if (list.length > HISTORY_CAP) list.length = HISTORY_CAP;
 	await setHistory(list);
+}
+
+/** Forget ONE history record (the history view's per-row Remove). The file on
+    disk is untouched — only the record goes. An in-flight download keeps
+    running; its state simply stops being shown. */
+async function removeHistoryEntry(historyId) {
+	if (historyId == null) return;
+	const list = await getHistory();
+	const next = list.filter((e) => e && e.id !== historyId);
+	if (next.length === list.length) return; // nothing matched — already gone
+	await setHistory(next);
 }
 
 /** id -> the LIVE chrome.downloads item (or an empty map when the API is
@@ -891,7 +902,7 @@ function parseDashManifest(text, baseUrl) {
 /** Fetch a manifest's TEXT in the worker context. The cancel flag aborts
     an in-flight fetch (and a cancel before the fetch is a hard stop). */
 async function fetchManifestText(url, cancelFlag) {
-	if (cancelFlag && cancelFlag.cancelled) throw new Error(T('errCanceled', 'Download was canceled.'));
+	if (cancelFlag && cancelFlag.cancelled) throw new Error(ERR_CANCELED);
 	let res;
 	try {
 		res = await fetch(url, {
@@ -900,7 +911,7 @@ async function fetchManifestText(url, cancelFlag) {
 			signal: (cancelFlag && cancelFlag.signal) || undefined,
 		});
 	} catch (e) {
-		if (cancelFlag && cancelFlag.cancelled) throw new Error(T('errCanceled', 'Download was canceled.'));
+		if (cancelFlag && cancelFlag.cancelled) throw new Error(ERR_CANCELED);
 		throw e;
 	}
 	if (!res.ok) throw new Error(T('errFetchFailed', `Fetch failed: HTTP ${res.status}`, res.status));
@@ -936,6 +947,29 @@ function parseManifestText(text, url) {
 async function fetchAndParseManifest(url, cancelFlag) {
 	const text = await fetchManifestText(url, cancelFlag);
 	return parseManifestText(text, url);
+}
+
+/** The pipeline core BOTH stream paths share (the worker-fetch orchestration
+    in bg-io.js and the page-context one below): manifest text -> parse ->
+    pick the wanted variant -> resolve its segment plan. Returns
+    { segments, total }. Throws errNoVariants / errNoSegments when the
+    manifest cannot produce a download — identical errors on either path, so
+    the two can never drift into different failure messages. `fetchText` is
+    the path's own text fetcher (worker fetch with the cancel flag, or the
+    page-context fetch); it receives every url the plan needs (the manifest
+    itself plus any nested media playlist). */
+async function buildStreamPlan({ manifestUrl, variantWanted, fetchText }) {
+	const text = await fetchText(manifestUrl);
+	const manifest = parseManifestText(text, manifestUrl);
+	const variant = pickVariant(manifest, String(variantWanted || 'auto'));
+	if (!variant) throw new Error(T('errNoVariants', 'The manifest offers no downloadable video variants.'));
+	const plan = await resolveVariantPlan(manifest, variant, fetchText);
+	const segments = plan.segments || [];
+	if (!segments.length) throw new Error(T('errNoSegments', 'The stream playlist has no segments.'));
+	const total = segments.every((s) => s.size > 0)
+		? segments.reduce((n, s) => n + s.size, 0)
+		: 0;
+	return { segments, total };
 }
 
 /** The user's variant choice (a variant url) or 'auto' -> the
@@ -1018,16 +1052,14 @@ async function resolveVariantPlan(manifest, variant, fetchText) {
 	return { url: variant.url, segments: [{ url: variant.url, size: 0 }] };
 }
 
-/** Throttled progress push for a segment download: at most one per
-    100 ms, so a burst of tiny segments cannot flood the popup. */
+/** Throttled progress push for a segment download — the shared gate in
+    shared/progress.js (PROGRESS.makeThrottledPush): at most one per 100 ms,
+    so a burst of tiny segments cannot flood the popup; the final value always
+    goes out. */
 function makeProgressReporter(frameId, videoId) {
-	let last = 0;
-	return (received, total) => {
-		const now = Date.now();
-		if (now - last < PROGRESS_PUSH_INTERVAL_MS && !(total > 0 && received >= total)) return;
-		last = now;
-		pushProgress(frameId, videoId, received, total);
-	};
+	return PROGRESS.makeThrottledPush(
+		PROGRESS.DEFAULT_INTERVAL_MS,
+		(received, total) => pushProgress(frameId, videoId, received, total));
 }
 
 /** Fetch every segment in order and concatenate it into one Blob.
@@ -1038,7 +1070,7 @@ async function downloadSegmentList(segments, total, report, cancelFlag) {
 	if (!segments || !segments.length) {
 		throw new Error(T('errNoSegments', 'The stream playlist has no segments.'));
 	}
-	const canceled = () => new Error(T('errCanceled', 'Download was canceled.'));
+	const canceled = () => new Error(ERR_CANCELED);
 	const parts = [];
 	let received = 0;
 	let mime = 'application/octet-stream';
@@ -1094,12 +1126,9 @@ async function downloadSegmentList(segments, total, report, cancelFlag) {
 	return { blob, mime };
 }
 
-/** Swap the filename's extension for .ts (a TS-segment stream saves as
-    a .ts file). */
-function ensureTsName(filename) {
-	const stem = String(filename || '').replace(/\.[a-z0-9]{2,5}$/i, '').trim();
-	return (stem || 'video') + '.ts';
-}
+/* The .ts extension swap (a TS-segment stream saves as a .ts file) is
+   NAMING.swapExtension in shared/naming.js — the one implementation, loaded
+   by every realm that names a file. */
 
 /* ---------------- page-context stream downloads ----------------
    "The page plays it, the extension gets a 403" is the hotlink-gate
@@ -1228,30 +1257,30 @@ function shipSegmentsViaPage(tabId, frameId, plan, death) {
     canceled). */
 async function downloadStreamViaPage(tabId, frameId, msg, cancelFlag) {
 	const manifestUrl = String(msg.manifestUrl || '');
+	// The path's text fetcher: the PAGE fetches (its identity passes a
+	// hotlink gate). A cancel is checked before every fetch — including the
+	// nested media-playlist ones resolveVariantPlan makes.
 	const fetchText = async (u) => {
+		if (cancelFlag && cancelFlag.cancelled) throw new Error(ERR_CANCELED);
 		const r = await fetchManifestTextViaPage(tabId, frameId, u);
 		if (!r || !r.ok || typeof r.text !== 'string') {
 			throw new Error((r && r.error) || 'The page could not fetch the manifest');
 		}
 		return r.text;
 	};
-	const manifest = parseManifestText(await fetchText(manifestUrl), manifestUrl);
-	if (cancelFlag && cancelFlag.cancelled) throw new Error(T('errCanceled', 'Download was canceled.'));
-	const variant = pickVariant(manifest, String(msg.variant || 'auto'));
-	if (!variant) throw new Error(T('errNoVariants', 'The manifest offers no downloadable video variants.'));
-	const plan = await resolveVariantPlan(manifest, variant, fetchText);
-	const segments = plan.segments || [];
-	if (!segments.length) throw new Error(T('errNoSegments', 'The stream playlist has no segments.'));
-	const total = segments.every((s) => s.size > 0)
-		? segments.reduce((n, s) => n + s.size, 0)
-		: 0;
+	// The pipeline core both stream paths share (parse -> variant -> plan).
+	const { segments, total } = await buildStreamPlan({
+		manifestUrl,
+		variantWanted: msg.variant,
+		fetchText,
+	});
 	const firstSeg = String((segments[0] && segments[0].url) || '');
 	let filename = String(msg.filename || 'video');
 	// A .ts segment stream saves as .ts (the same rule the worker path
 	// applies from the fetched mime; here it is decided from the URL,
 	// which the plan already resolved).
 	if (/\.(ts)(\?|#|$)/i.test(firstSeg) && !/\.ts$/i.test(filename)) {
-		filename = ensureTsName(filename);
+		filename = NAMING.swapExtension(filename, 'ts', 'video');
 	}
 	console.log(`[video-dl bg] page-context stream plan: "${manifestUrl}" -> ${segments.length} segment(s) (tab ${tabId} / frame ${frameId}) -> "${filename}"`);
 	return {

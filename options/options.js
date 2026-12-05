@@ -7,25 +7,11 @@
    the reset all build their settings through normalizeSettings(), so
    they can never disagree about what a valid object looks like. */
 
-/* i18n — shared/i18n.js (options.html) attaches PageVideoDlI18n to
-   globalThis; it degrades to the English fallbacks when absent (the
-   test sandboxes never load it), so every user-facing string is
-   written as L(key, englishFallback[, subs]). */
+/* i18n — shared/i18n.js (options.html) attaches PageVideoDlI18n AND the
+   L(key, fallback[, subs]) convenience wrapper to globalThis; it degrades to
+   the English fallbacks when absent (the test sandboxes never load it), so
+   every user-facing string is written as L(key, englishFallback[, subs]). */
 const I18N = (typeof globalThis !== 'undefined' ? globalThis : self).PageVideoDlI18n || null;
-const L = (key, fallback, subs) => {
-	if (I18N && typeof I18N.t === 'function') {
-		const out = I18N.t(key, fallback, subs);
-		if (out != null) return out;
-	}
-	if (subs != null) {
-		const arr = Array.isArray(subs) ? subs : [subs];
-		return String(fallback).replace(/\$(\d+)/g, (m, n) => {
-			const i = Number(n) - 1;
-			return i >= 0 && i < arr.length ? String(arr[i]) : m;
-		});
-	}
-	return String(fallback);
-};
 
 const $ = (s) => document.querySelector(s);
 const folderInput = $('#folder');

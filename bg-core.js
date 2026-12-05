@@ -12,6 +12,15 @@
    Keep the load order intact when editing. */
 
 const I18N = (typeof globalThis !== 'undefined' ? globalThis : self).PageVideoDlI18n || null;
+
+/* The shared pure modules background.js importScripts BEFORE this file: the
+   filename rules, the base64 pair and the progress throttle gate. Aliases keep
+   the call sites short — they are hard dependencies here, exactly like T is on
+   I18N (a realm without them is not a realm this extension runs in). */
+const NAMING = globalThis.PageVideoDlNaming;
+const BINARY = globalThis.PageVideoDlBinary;
+const PROGRESS = globalThis.PageVideoDlProgress;
+
 const T = (key, fallback, subs) => {
 	if (I18N && typeof I18N.t === 'function') {
 		const out = I18N.t(key, fallback, subs);
@@ -26,6 +35,15 @@ const T = (key, fallback, subs) => {
 	}
 	return String(fallback);
 };
+
+/* PROTOCOL CODE — deliberately NOT translated: isCancelMessage (bg-downloads.js)
+   detects a user cancel by matching /cancel/i against the error text, and that
+   string crosses realms as plain text (a content-script answer arrives here as a
+   string). A translated "canceled" message would silently break cancel detection
+   in every locale whose word for it does not contain "cancel" (fr, uk). Same
+   category as 'no-mark' / 'no-host-permission': machine-consumed strings stay
+   English; the UI layer translates what it shows. */
+const ERR_CANCELED = 'Download was canceled.';
 
 const ICON_ON = {
 	16: 'icons/icon-on-16.png', 32: 'icons/icon-on-32.png',
@@ -268,13 +286,13 @@ function makeCancelFlag() {
 		},
 		waitIfPaused: () => {
 			if (flag.cancelled) {
-				return Promise.reject(new Error(T('errCanceled', 'Download was canceled.')));
+				return Promise.reject(new Error(ERR_CANCELED));
 			}
 			if (!flag.paused) return Promise.resolve();
 			return new Promise((resolve) => {
 				(flag._pauseWaiters = flag._pauseWaiters || []).push(resolve);
 			}).then(() => {
-				if (flag.cancelled) throw new Error(T('errCanceled', 'Download was canceled.'));
+				if (flag.cancelled) throw new Error(ERR_CANCELED);
 			});
 		},
 	};
@@ -343,7 +361,9 @@ async function getSettings() {
     as well (the options page sanitizes it too, but the background is the
     last line of defense: a stored value may be stale or hand-edited) —
     only real path segments survive, so '..' and '.' cannot resolve
-    outside the download directory. */
+    outside the download directory. The composed RELATIVE path also goes
+    through NAMING.fitRelativePath: a long configured folder plus a
+    site-folder prefix must not push the save past Windows' MAX_PATH. */
 async function withDownloadFolder(filename) {
 	const { downloadFolder } = await getSettings();
 	const folder = String(downloadFolder || '')
@@ -351,7 +371,7 @@ async function withDownloadFolder(filename) {
 		.split('/')
 		.filter((p) => p && p !== '.' && p !== '..')
 		.join('/');
-	return folder ? `${folder}/${String(filename)}` : String(filename);
+	return NAMING.fitRelativePath(folder ? `${folder}/${String(filename)}` : String(filename));
 }
 
 /** Push a download-progress tick to the popup (if one is open).

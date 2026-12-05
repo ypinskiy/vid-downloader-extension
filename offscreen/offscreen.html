@@ -6,7 +6,10 @@
 </head>
 <body>
 	<!-- No UI: this page exists only so the worker can call the two
-	     document-scoped APIs it does not have (see offscreen.js). -->
+	     document-scoped APIs it does not have (see offscreen.js). The shared
+	     modules give it the one base64 pair and the translated error strings. -->
+	<script src="../shared/binary.js"></script>
+	<script src="../shared/i18n.js"></script>
 	<script src="offscreen.js"></script>
 </body>
 </html>

@@ -22,26 +22,12 @@ const $ = (s) => document.querySelector(s);
 const NAMING = (typeof globalThis !== 'undefined' ? globalThis : self).PageVideoDlNaming;
 const MIME_EXT = NAMING.MIME_EXT;
 
-/* i18n — shared/i18n.js (popup.html) attaches PageVideoDlI18n to
-   globalThis. Every user-facing string is written L(key,
-   englishFallback[, subs]): the translation when available, the English
-   text when not (test sandboxes never load the i18n file, so they keep
-   asserting the English strings). */
+/* i18n — shared/i18n.js (popup.html) attaches PageVideoDlI18n AND the L(key,
+   fallback[, subs]) convenience wrapper to globalThis. Every user-facing string
+   is written L(key, englishFallback[, subs]): the translation when available,
+   the English text when not (test sandboxes never load the i18n file, so they
+   keep asserting the English strings). */
 const I18N = (typeof globalThis !== 'undefined' ? globalThis : self).PageVideoDlI18n || null;
-const L = (key, fallback, subs) => {
-	if (I18N && typeof I18N.t === 'function') {
-		const out = I18N.t(key, fallback, subs);
-		if (out != null) return out;
-	}
-	if (subs != null) {
-		const arr = Array.isArray(subs) ? subs : [subs];
-		return String(fallback).replace(/\$(\d+)/g, (m, n) => {
-			const i = Number(n) - 1;
-			return i >= 0 && i < arr.length ? String(arr[i]) : m;
-		});
-	}
-	return String(fallback);
-};
 
 /* Side panel detection: sidepanel/sidepanel.html embeds this page in an
    iframe; a plain popup has no parent frame. In the panel the page lives
@@ -93,8 +79,10 @@ const historyList = $('#historyList');
 const historyEmpty = $('#historyEmpty');
 const historyClear = $('#historyClear');
 const historyBack = $('#historyBack');
+const historySearch = $('#historySearch');
 let historyItems = null;   // the last getDownloadHistory answer (cache)
 let historyLoading = false;
+let historyFilter = '';    // the search box's lowercased needle ('' = no filter)
 
 function historyVisible() { return !!(historyView && !historyView.hidden); }
 
@@ -136,8 +124,20 @@ function renderHistory() {
 		if (typeof historyList.innerHTML === 'string' || historyList.innerHTML == null) historyList.innerHTML = '';
 	}
 	if (!historyList) return;
-	const items = historyItems || [];
-	if (historyEmpty) historyEmpty.hidden = items.length > 0;
+	const all = historyItems || [];
+	// The search box filters by name, client-side: the rows are already in
+	// memory and the list is capped at 50 — filtering on every keystroke is
+	// free. An empty filter shows everything (the histEmpty message stays for
+	// a truly empty history; histNoMatches explains a filtered-to-zero one).
+	const items = historyFilter
+		? all.filter((item) => String((item && item.filename) || '').toLowerCase().includes(historyFilter))
+		: all;
+	if (historyEmpty) {
+		historyEmpty.hidden = items.length > 0;
+		historyEmpty.textContent = (all.length > 0 && !items.length)
+			? L('histNoMatches', 'No downloads match this filter.')
+			: L('histEmpty', 'No downloads yet.');
+	}
 	for (const item of items) {
 		const li = document.createElement('li');
 		li.className = 'hist-row';
@@ -175,8 +175,33 @@ function renderHistory() {
 			againBtn.addEventListener('click', () => redownloadHistoryItem(item, againBtn));
 			actions.appendChild(againBtn);
 		}
+		// Per-row Remove: forget the RECORD (the file on disk is untouched;
+		// an in-flight download keeps running). Always offered — even for an
+		// in-progress row, where it stops the state being shown.
+		const removeBtn = document.createElement('button');
+		removeBtn.type = 'button';
+		removeBtn.className = 'danger';
+		removeBtn.textContent = L('histDelete', 'Remove from history');
+		removeBtn.title = L('histDelete', 'Remove from history');
+		removeBtn.addEventListener('click', () => removeHistoryItem(item, removeBtn));
+		actions.appendChild(removeBtn);
 		li.appendChild(actions);
 		historyList.appendChild(li);
+	}
+}
+
+async function removeHistoryItem(item, btn) {
+	if (btn) { btn.disabled = true; }
+	try {
+		const resp = await chrome.runtime.sendMessage({ type: 'deleteHistoryItem', historyId: item.id });
+		if (!resp || !resp.ok) throw new Error((resp && resp.error) || 'remove failed');
+		// Drop it from the local cache too, so a re-render (the search box,
+		// a language change) does not bring the row back.
+		if (historyItems) historyItems = historyItems.filter((e) => e && e.id !== item.id);
+		renderHistory();
+	} catch (e) {
+		setStatus(L('histError', 'Could not load the download history.', (e && e.message) || e));
+		if (btn) btn.disabled = false;
 	}
 }
 
@@ -257,14 +282,33 @@ if (historyBack) {
 		main();
 	});
 }
+if (historySearch) {
+	// Client-side filter: re-render on every keystroke (the list is capped at
+	// 50 rows — filtering is free). The needle is lowercased once here.
+	historySearch.addEventListener('input', () => {
+		historyFilter = String(historySearch.value || '').trim().toLowerCase();
+		renderHistory();
+	});
+}
 
 /* A download that starts or settles while the history is open changes a
    row's state: refresh on every downloads-API change (guarded — the test
-   sandboxes may have no downloads API at all). */
+   sandboxes may have no downloads API at all). DEBOUNCED: a batch of saves
+   fires onChanged once per chunk/state transition and the refetch used to
+   thrash (a full storage read + chrome.downloads.search + re-render per
+   event); 250 ms collapses a burst into one refresh, and the trailing call
+   always lands so the final state is shown. */
 try {
 	if (chrome.downloads && chrome.downloads.onChanged && typeof chrome.downloads.onChanged.addListener === 'function') {
+		let histRefreshTimer = null;
 		chrome.downloads.onChanged.addListener(() => {
-			if (historyVisible()) fetchHistory();
+			if (!historyVisible()) return;
+			historyLoading = true; // a refresh is pending (the flag doubles as "don't pile up")
+			try { clearTimeout(histRefreshTimer); } catch { }
+			histRefreshTimer = setTimeout(() => {
+				historyLoading = false;
+				fetchHistory();
+			}, 250);
 		});
 	}
 } catch { /* no downloads API (sandbox) */ }
