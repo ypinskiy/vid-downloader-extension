@@ -102,6 +102,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 		return;
 	}
 
+	if (msg.type === 'extractorFindings' && sender.tab) {
+		// A content script merged site-specific extractor findings (YouTube,
+		// Vimeo, …) into its video entries. Findings usually arrive AFTER an
+		// open popup rendered (the extractor's first poll is ~2 s after
+		// load), so relay the signal and let the popup re-scan: the rows it
+		// painted carry the DOM title, not the platform's own, and lack the
+		// extractor's direct sources.
+		chrome.runtime.sendMessage({
+			type: 'extractorFindings',
+			frameId: senderFrameId(sender),
+			platform: msg.platform || null,
+			videoId: msg.videoId != null ? msg.videoId : null,
+		}).catch(() => { });
+		return;
+	}
+
 	if (msg.type === 'downloadFailedNotify' && sender.tab) {
 		// Backstop from the content script: the download failed on a path
 		// the background never completed itself (a blob:/data: fetch that

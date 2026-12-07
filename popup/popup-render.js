@@ -951,6 +951,16 @@ chrome.runtime.onMessage.addListener((msg) => {
 		if (!msg.video || msg.video.id == null) return;
 		if (msg.frameId != null) msg.video.frameId = msg.frameId;
 		addLiveVideo(msg.video);
+	} else if (msg.type === 'extractorFindings') {
+		// Site-specific extractor findings (YouTube, Vimeo, …) arrived in
+		// the content script AFTER this popup rendered: the rows carry the
+		// DOM title, not the platform's own, and lack the extractor's
+		// direct sources. Re-scan (the same path the refresh button takes)
+		// — findings posts are rare (the extractor dedupes by signature),
+		// so a re-render is cheap. `main` is a part-1 (popup-core.js)
+		// function declaration — an EARLIER file, so the bare reference is
+		// safe (the named-access trap only bites forward references).
+		main().catch(() => { });
 	}
 });
 

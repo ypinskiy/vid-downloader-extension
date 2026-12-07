@@ -623,6 +623,10 @@ function textSimilarity(a, b) {
 }
 
 function pickBestTitle(video) {
+	// A site extractor's title (YouTube's videoDetails.title, Vimeo's player
+	// config title) is the platform's OWN name for the video — the ground
+	// truth of what it IS — so it outranks every DOM-scraped candidate.
+	if (video.extractorTitle) return { text: video.extractorTitle, fromPage: true };
 	const cands = Array.isArray(video.titleCandidates) ? video.titleCandidates : [];
 	if (!cands.length) return { text: tabTitle || 'video', fromPage: false };
 

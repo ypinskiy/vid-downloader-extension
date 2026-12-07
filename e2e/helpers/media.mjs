@@ -592,6 +592,108 @@ function makePages(A) {
 			sr3.innerHTML = '<div class="player-wrap"></div>';
 		})();
 		</script>`);
+
+	/* Site-specific extractor fixtures: pages that mimic YouTube's and
+	   Vimeo's player global shapes, so the extractor scripts can be tested
+	   end-to-end. These are NOT the real platforms — they are minimal
+	   facsimiles that expose the same globals the extractors read. (Twitch
+	   has no fixture: no extractor, no stable global — see the note below.) */
+
+	// YouTube: window.ytInitialPlayerResponse with streamingData.formats and
+	// streamingData.adaptiveFormats (direct googlevideo.com URLs).
+	write('youtube.html', 'YouTube-like page', `
+		<h1>YouTube extractor fixture</h1>
+		<video id="v1" controls width="360"></video>
+		<script>
+		(function () {
+			// Mimic YouTube's player response shape.
+			window.ytInitialPlayerResponse = {
+				videoDetails: {
+					videoId: 'test123',
+					title: 'Test Video Title',
+					author: 'Test Channel',
+					lengthSeconds: '180',
+					shortDescription: 'A test video description.'
+				},
+				streamingData: {
+					formats: [
+						{
+							url: '/media/video-withaudio.mp4',
+							mimeType: 'video/mp4; codecs="avc1.4d001f, mp4a.40.2"',
+							bitrate: 1200000,
+							qualityLabel: '720p',
+							contentLength: '12345678',
+							audioQuality: 'AUDIO_QUALITY_MEDIUM'
+						}
+					],
+					adaptiveFormats: [
+						{
+							url: '/media/video-silent.mp4',
+							mimeType: 'video/mp4; codecs="avc1.4d001f"',
+							bitrate: 800000,
+							qualityLabel: '480p',
+							contentLength: '8765432',
+							audioQuality: 'AUDIO_QUALITY_NONE'
+						},
+						{
+							url: '/media/video-withaudio.mp4',
+							mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+							bitrate: 128000,
+							qualityLabel: 'AUDIO_QUALITY_MEDIUM',
+							contentLength: '1234567',
+							audioQuality: 'AUDIO_QUALITY_MEDIUM'
+						}
+					]
+				}
+			};
+			// Also set the video's src so the generic scan finds it too.
+			document.getElementById('v1').src = '/media/video-withaudio.mp4';
+		})();
+		</script>`);
+
+	// Vimeo: window.player.config with files.progressive, files.dash, files.hls.
+	write('vimeo.html', 'Vimeo-like page', `
+		<h1>Vimeo extractor fixture</h1>
+		<video id="v1" controls width="360"></video>
+		<script>
+		(function () {
+			// Mimic Vimeo's player config shape.
+			window.player = {
+				config: {
+					video: {
+						id: 456789,
+						title: 'Vimeo Test Video',
+						owner: { name: 'Vimeo Test Owner' },
+						duration: 240
+					},
+					files: {
+						progressive: [
+							{
+								url: '/media/video-withaudio.mp4',
+								mime: 'video/mp4',
+								quality: '720p',
+								size: 12345678
+							}
+						],
+						dash: {
+							url: '/dash/stream.mpd',
+							codecs: 'avc1.4d001f'
+						},
+						hls: {
+							url: '/hls/master.m3u8'
+						}
+					}
+				}
+			};
+			document.getElementById('v1').src = '/media/video-withaudio.mp4';
+		})();
+		</script>`);
+
+	// Twitch gets NO fixture page and no extractor: it exposes no stable
+	// global for the stream URLs (the player fetches them through its own
+	// signed, expiring API calls), and its MSE streams are recorded by the
+	// generic MediaSource capture path — pinned end-to-end by
+	// 10-mse-disk / 16-cmaf on the plain MSE fixture pages.
 }
 
 /** Generate every media asset; returns the assets dir. */

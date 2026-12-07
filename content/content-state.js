@@ -152,12 +152,46 @@ async function teardownAllCaptures() {
 	mseStore.clear();
 }
 
+/* Site-specific extractor findings (YouTube, Vimeo, …): the MAIN-world
+   extractor script (content/extractors.js) reads the page's player globals
+   and posts the findings here. They are FRAME-level (not element-level):
+   the extractor cannot see the DOM, so it cannot attribute findings to a
+   specific <video>. The content script attaches them to ALL <video>
+   elements in the same frame — this works for the common case (one player
+   per frame) and degrades gracefully for the rare case (multiple players
+   all get the same extractor sources, which is better than nothing). */
+let extractorFindings = null; // { platform, videoId, title, sources, ... } | null
+
 // Named (not inline) so the site-blocklist shutdown can remove it:
 // on a blocked page captured segments must not reach the background.
 const onMseMessage = (event) => {
 	if (event.source !== window) return;
 	const d = event.data;
 	if (!d || typeof d !== 'object' || d.__pv !== HOOK_TAG) return;
+
+	// Extractor findings (YouTube, Vimeo, …): frame-level, attached to all
+	// <video> elements in this frame. Handled BEFORE the per-blob bookkeeping
+	// (it carries no blobUrl).
+	if (d.type === 'extractor-findings') {
+		extractorFindings = d;
+		// Trigger a refresh so the popup sees the new sources.
+		refreshVideoState();
+		notifyChange();
+		// Push the update to an OPEN popup: findings typically arrive AFTER
+		// it rendered (the extractor's first poll is ~2 s after load), so the
+		// rows it painted carry the DOM title, not the platform's own. The
+		// background relays this to the popup, which re-scans (same as its
+		// refresh button). Findings posts are rare (the extractor dedupes by
+		// signature), so a re-render is cheap.
+		try {
+			chrome.runtime.sendMessage({
+				type: 'extractorFindings',
+				platform: d.platform || null,
+				videoId: d.videoId != null ? d.videoId : null,
+			}).catch(() => { });
+		} catch { }
+		return;
+	}
 
 	// Page-level DRM flag — it carries no blobUrl, so it is handled
 	// BEFORE the per-blob bookkeeping below.
@@ -260,6 +294,7 @@ function entryFor(video) {
 		title: 'video',
 		titleFromPage: false,
 		titleCandidates: [],
+		extractorTitle: null, // platform player-config title: the authoritative name
 		thumbnail: null,
 		thumbAnnounced: false,
 		thumbWait: null, // cancel handle of a pending "wait for a first frame"
@@ -546,11 +581,43 @@ function refreshVideoState() {
 		// the first; the popup can offer the rest). Guarded: the element
 		// may be mid-removal.
 		try { entry.sources = collectSources(video); } catch { entry.sources = []; }
+
+		// Site-specific extractor findings (YouTube, Vimeo, …): merge the
+		// extractor's sources into the entry. The extractor runs in the MAIN
+		// world and reads the page's player globals; its findings are
+		// frame-level (it cannot see the DOM), so they are attached to ALL
+		// <video> elements in the frame. This works for the common case
+		// (one player per frame) and degrades gracefully for the rare case
+		// (multiple players all get the same extractor sources).
+		if (extractorFindings && extractorFindings.sources && extractorFindings.sources.length) {
+			for (const s of extractorFindings.sources) {
+				if (s.url && !entry.sources.includes(s.url)) {
+					entry.sources.push(s.url);
+				}
+			}
+			// If the extractor found a manifest (HLS/DASH), prefer it over
+			// any manifest the generic scan found — the extractor's manifest
+			// is the platform's own, not a generic one.
+			const extractorManifest = extractorFindings.sources.find((s) => s.isManifest);
+			if (extractorManifest) {
+				entry.manifestUrl = extractorManifest.url;
+			}
+			// The platform's own title (ytInitialPlayerResponse / Vimeo player
+			// config) is the most authoritative name there is — the ground
+			// truth of what the video IS, outranking any DOM-scraped heading.
+			// Record it separately so the popup's title picker prefers it over
+			// the DOM candidates (see popup-core.js pickBestTitle).
+			if (extractorFindings.title) entry.extractorTitle = extractorFindings.title;
+		}
+
 		// The stream manifest (an .m3u8/.mpd source): the popup offers a
 		// quality picker and routes the download through the background,
 		// the only context that can fetch it cross-origin. Plain files
-		// keep null and go through the content-script path.
-		entry.manifestUrl = (entry.sources.find((u) => /\.(m3u8|mpd)(\?|#|$)/i.test(u))) || null;
+		// keep null and go through the content-script path. (The extractor
+		// may have already set it — see above.)
+		if (!entry.manifestUrl) {
+			entry.manifestUrl = entry.sources.find((u) => /\.(m3u8|mpd)(\?|#|$)/i.test(u)) || null;
+		}
 		// Subtitles: the number of textTracks — the popup offers the
 		// "save subtitles" button only when this is non-zero.
 		let subCount = 0;
@@ -590,6 +657,7 @@ function snapshotOne(entry) {
 		title: entry.title,
 		titleFromPage: entry.titleFromPage,
 		titleCandidates: entry.titleCandidates,
+		extractorTitle: entry.extractorTitle, // platform player-config title (authoritative)
 		src: entry.src,
 		sources: entry.sources, // every selectable source (popup picker)
 		manifestUrl: entry.manifestUrl, // .m3u8/.mpd source (popup quality picker)

@@ -56,7 +56,8 @@
 				"https://*/*"
 			],
 			"js": [
-				"content/mse-hook.js"
+				"content/mse-hook.js",
+				"content/extractors.js"
 			],
 			"run_at": "document_start",
 			"world": "MAIN",
