@@ -51,7 +51,7 @@ function stubFetch(files) {
 }
 
 /* ---------------- SUPPORTED / systemLocale ---------------- */
-eq(I.SUPPORTED, ['en', 'fr', 'es', 'uk'], 'SUPPORTED lists the four locales');
+eq(I.SUPPORTED, ['en', 'fr', 'es', 'uk', 'de', 'pt', 'ja', 'zh'], 'SUPPORTED lists the eight locales');
 
 setNavigator({ language: 'fr-CA' });
 eq(I.systemLocale(), 'fr', 'systemLocale: fr-CA -> fr');
@@ -60,7 +60,7 @@ eq(I.systemLocale(), 'es', 'systemLocale: es-MX -> es');
 setNavigator({ language: 'uk-UA' });
 eq(I.systemLocale(), 'uk', 'systemLocale: uk-UA -> uk');
 setNavigator({ language: 'de-DE' });
-eq(I.systemLocale(), 'en', 'systemLocale: an unsupported language falls back to en');
+eq(I.systemLocale(), 'de', 'systemLocale: de-DE -> de');
 setNavigator({ languages: ['fr'], language: 'en-US' });
 eq(I.systemLocale(), 'fr', 'systemLocale: navigator.languages[0] wins over language');
 setNavigator({ language: '' });
@@ -77,14 +77,14 @@ eq(I.systemLocale(), 'fr', 'systemLocale: falls back to chrome.i18n.getLocale');
 setChrome(undefined);
 
 /* ---------------- effectiveLocale ---------------- */
-setNavigator({ language: 'de-DE' }); // system resolves to 'en'
+setNavigator({ language: 'de-DE' }); // system resolves to 'de'
 eq(I.effectiveLocale('fr'), 'fr', 'effectiveLocale: a supported choice wins');
 eq(I.effectiveLocale('FR'), 'fr', 'effectiveLocale: case-insensitive');
-eq(I.effectiveLocale('auto'), 'en', 'effectiveLocale: auto follows the system locale');
-eq(I.effectiveLocale(''), 'en', 'effectiveLocale: empty means auto');
-eq(I.effectiveLocale(null), 'en', 'effectiveLocale: null means auto');
-eq(I.effectiveLocale(undefined), 'en', 'effectiveLocale: unset means auto');
-eq(I.effectiveLocale('de'), 'en', 'effectiveLocale: an unsupported choice falls back to the system locale');
+eq(I.effectiveLocale('auto'), 'de', 'effectiveLocale: auto follows the system locale');
+eq(I.effectiveLocale(''), 'de', 'effectiveLocale: empty means auto');
+eq(I.effectiveLocale(null), 'de', 'effectiveLocale: null means auto');
+eq(I.effectiveLocale(undefined), 'de', 'effectiveLocale: unset means auto');
+eq(I.effectiveLocale('xx'), 'de', 'effectiveLocale: an unsupported choice falls back to the system locale');
 
 /* ---------------- storedLanguage ---------------- */
 resetI18n();

@@ -39,10 +39,10 @@ const importFileInput = $('#importFile');
 const statusEl = $('#status');
 const languageInput = $('#language'); // absent in older test stubs: guarded
 
-const LANGUAGES = ['auto', 'en', 'fr', 'es', 'uk'];
+const LANGUAGES = ['auto', 'en', 'fr', 'es', 'uk', 'de', 'pt', 'ja', 'zh'];
 
 const DEFAULTS = {
-	language: 'auto', // 'auto' | 'en' | 'fr' | 'es' | 'uk' — auto follows the system language
+	language: 'auto', // 'auto' | 'en' | 'fr' | 'es' | 'uk' | 'de' | 'pt' | 'ja' | 'zh' — auto follows the system language
 	downloadFolder: '',
 	audioOnly: false,
 	filenamePattern: '',

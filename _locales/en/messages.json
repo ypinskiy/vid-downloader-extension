@@ -245,5 +245,8 @@
 	"optImportError": { "message": "Could not import: $1" },
 	"optResetDone": { "message": "Reset to defaults." },
 	"optResetError": { "message": "Could not reset settings: $1" },
-	"optResetConfirm": { "message": "Reset all settings to their defaults?" }
+	"optResetConfirm": { "message": "Reset all settings to their defaults?" },
+	"cmdOpenPopup": { "message": "Open the video list popup" }
+
+
 }

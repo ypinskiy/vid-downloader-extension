@@ -245,5 +245,8 @@
 	"optImportError": { "message": "Не вдалося імпортувати: $1" },
 	"optResetDone": { "message": "Скинуто до стандартних." },
 	"optResetError": { "message": "Не вдалося скинути параметри: $1" },
-	"optResetConfirm": { "message": "Скинути всі параметри до значень за замовчуванням?" }
+	"optResetConfirm": { "message": "Скинути всі параметри до значень за замовчуванням?" },
+	"cmdOpenPopup": { "message": "Open the video list popup" }
+
+
 }

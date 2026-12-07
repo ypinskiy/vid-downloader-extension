@@ -1,13 +1,14 @@
-/* i18n — the extension's interface language (en / fr / es / uk).
+/* i18n — the extension's interface language (en / fr / es / uk / de / pt / ja / zh).
    A classic script so it loads two ways:
      - <script src="../shared/i18n.js"> in the popup / options pages;
      - importScripts('shared/i18n.js') in the service worker.
    It attaches PageVideoDlI18n to globalThis.
 
    The effective language is the user's choice (settings.language:
-   'auto' | 'en' | 'fr' | 'es' | 'uk'). 'auto' (the default) follows the SYSTEM
-   language — the best match of the supported locales in
-   navigator.language / chrome.i18n.getLocale(), falling back to 'en'.
+   'auto' | 'en' | 'fr' | 'es' | 'uk' | 'de' | 'pt' | 'ja' | 'zh'). 'auto' (the
+   default) follows the SYSTEM language — the best match of the supported
+   locales in navigator.language / chrome.i18n.getLocale(), falling back to
+   'en'.
 
    Dictionaries live in _locales/{lang}/messages.json (the same files the
    manifest's default_locale uses for the store listing). Pages and the
@@ -19,7 +20,7 @@
 	'use strict';
 	if (typeof globalThis === 'undefined') return;
 
-	const SUPPORTED = ['en', 'fr', 'es', 'uk'];
+	const SUPPORTED = ['en', 'fr', 'es', 'uk', 'de', 'pt', 'ja', 'zh'];
 
 	const api = {
 		SUPPORTED,

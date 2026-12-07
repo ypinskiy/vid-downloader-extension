@@ -245,5 +245,8 @@
 	"optImportError": { "message": "No se pudo importar: $1" },
 	"optResetDone": { "message": "Ajustes restablecidos." },
 	"optResetError": { "message": "No se pudieron restablecer los ajustes: $1" },
-	"optResetConfirm": { "message": "¿Restablecer todos los ajustes a sus valores predeterminados?" }
+	"optResetConfirm": { "message": "¿Restablecer todos los ajustes a sus valores predeterminados?" },
+	"cmdOpenPopup": { "message": "Open the video list popup" }
+
+
 }

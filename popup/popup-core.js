@@ -67,7 +67,55 @@ const audioNote = $('#audioNote'); // absent in test stubs: guarded where used
 $('#refresh').addEventListener('click', () => main());
 $('#settings').addEventListener('click', () => chrome.runtime.openOptionsPage());
 const downloadAllBtn = $('#downloadAll');
-if (downloadAllBtn) downloadAllBtn.addEventListener('click', downloadAll);
+// NB: the listener must be an ARROW WRAPPER, not the bare `downloadAll`
+// identifier. An element with id="downloadAll" creates a NAMED-ACCESS
+// property on window (window.downloadAll === the button element), and that
+// property shadows the function declaration in popup-downloads.js until
+// that later script runs. A bare `downloadAll` here would resolve to the
+// BUTTON ELEMENT (named access) — and addEventListener silently accepts a
+// non-callable listener, so the click would never fire. The arrow wrapper
+// resolves `downloadAll` at CLICK time, by which point popup-downloads.js
+// has run and window.downloadAll is the function. (Same pattern as the
+// `() => main()` wrapper on the line above.)
+if (downloadAllBtn) downloadAllBtn.addEventListener('click', () => downloadAll());
+
+/* Keyboard shortcuts:
+   - Ctrl+Enter: Download all videos
+   - Ctrl+Shift+D: Download the first/top video
+   Note: Ctrl+Shift+O to open the popup is handled by the browser's command system,
+   not by this page (see manifest.json commands section). */
+document.addEventListener('keydown', (ev) => {
+	// Ctrl+Enter: Download all videos
+	if (ev.ctrlKey && ev.key === 'Enter') {
+		ev.preventDefault();
+		downloadAll();
+		return;
+	}
+	
+	// Ctrl+Shift+D: Download the first/top video
+	if (ev.ctrlKey && ev.shiftKey && ev.key.toLowerCase() === 'd') {
+		ev.preventDefault();
+		downloadFirstVideo();
+		return;
+	}
+});
+
+/** Download the first video in the list (for Ctrl+Shift+D shortcut). */
+function downloadFirstVideo() {
+	const list = $('#list');
+	if (!list || list.hidden) return;
+	
+	// Find the first row with a download button
+	const rows = Array.from(list.querySelectorAll('.row'));
+	for (const row of rows) {
+		const btn = row.querySelector('.download');
+		const video = rowVideo.get(row);
+		if (btn && video && !btn.disabled && !btn.classList.contains('done') && !btn.classList.contains('cancel')) {
+			downloadRow(btn, row, video);
+			return;
+		}
+	}
+}
 
 /* ---------------- download history ----------------
    The header's 🕘 button swaps the video list for the last N extension

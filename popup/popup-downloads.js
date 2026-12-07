@@ -620,6 +620,11 @@ function startProgressBar(row) {
 	bar.classList.remove('done', 'error', 'fade');
 	bar.classList.add('indeterminate');
 	fill.style.width = '0%';
+	// Initialize the progress entry so speed calculation works from the first tick
+	const key = progressKey(row.dataset.frameId, row.dataset.vidId);
+	if (!progressByKey.has(key)) {
+		progressByKey.set(key, { received: 0, total: 0, speed: 0, t: Date.now() });
+	}
 	paintProgressMeta(row);
 }
 

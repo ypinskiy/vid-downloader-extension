@@ -500,27 +500,30 @@ function serializeCuesToVTT(cues) {
 	return lines.join('\n');
 }
 
-/** Resolve when the track's cues have loaded (readyState 1), errored
-    (2), or the timeout elapses — whichever comes first. */
+/** Resolve when the track's cues have populated (the track has loaded) or
+    the timeout elapses — whichever comes first. The observable "loaded"
+    signal is the CUES themselves: TextTrack has NO readyState property in
+    Chromium (and fires no 'load' event — its events are 'cuechange' and
+    'change'), so a readyState check is dead code that would make every
+    save pay the full timeout. A track that never populates falls through
+    to the caller's src-fetch fallback. */
 function waitTrackReady(track, timeoutMs) {
 	return new Promise((resolve) => {
-		if (track.readyState === 1) { resolve(true); return; }
+		const loaded = () => !!(track.cues && track.cues.length);
+		if (loaded()) { resolve(true); return; }
 		let done = false;
 		const finish = (ok) => {
 			if (done) return;
 			done = true;
 			try { clearTimeout(timer); } catch { }
-			try { track.removeEventListener('load', onReady); } catch { }
-			try { track.removeEventListener('addcuechange', onReady); } catch { }
+			try { track.removeEventListener('cuechange', onReady); } catch { }
+			try { track.removeEventListener('change', onReady); } catch { }
 			resolve(ok);
 		};
-		const onReady = () => {
-			if (track.readyState === 1) finish(true);
-			else if (track.readyState === 2) finish(false);
-		};
-		const timer = setTimeout(() => finish(track.readyState === 1), timeoutMs);
-		try { track.addEventListener('load', onReady); } catch { }
-		try { track.addEventListener('addcuechange', onReady); } catch { }
+		const onReady = () => { if (loaded()) finish(true); };
+		const timer = setTimeout(() => finish(false), timeoutMs);
+		try { track.addEventListener('cuechange', onReady); } catch { }
+		try { track.addEventListener('change', onReady); } catch { }
 	});
 }
 

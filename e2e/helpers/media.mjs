@@ -553,6 +553,13 @@ function makePages(A) {
 		<div class="subtitle">A very misleading label</div>
 		<video id="v1" controls src="/media/video-withaudio.mp4" width="360"></video>`);
 
+	// A video with actual WebVTT subtitles (for the subtitle save feature)
+	write('subs.html', 'Video with subtitles', `
+		<h1>Subtitled video</h1>
+		<video id="v1" controls src="/media/video-withaudio.mp4" width="360">
+			<track kind="subtitles" src="/media/subs-en.vtt" srclang="en" label="English" default>
+		</video>`);
+
 	// Shadow-DOM players (the extension must discover <video> elements in
 	// OPEN shadow roots, not just the light DOM):
 	//   host1 — the player's <video> lives in an open shadow root present
@@ -642,6 +649,25 @@ export function generateMedia({ force = false } = {}) {
 		copyTree(hls, path.join(gatedHdr, 'hls'));
 		copyTree(mse, path.join(gatedHdr, 'mse'));
 	}
+	// Generate a simple WebVTT subtitle file for the subs.html fixture
+	const subsDir = path.join(A, 'media');
+	const subsFile = path.join(subsDir, 'subs-en.vtt');
+	if (need(subsFile)) {
+		fs.writeFileSync(subsFile, [
+			'WEBVTT',
+			'',
+			'00:00:00.000 --> 00:00:01.000',
+			'Hello, this is a test subtitle.',
+			'',
+			'00:00:01.000 --> 00:00:02.000',
+			'This is the second line.',
+			'',
+			'00:00:02.000 --> 00:00:03.000',
+			'Thank you for watching.',
+			'',
+		].join('\n'), 'utf8');
+	}
+
 	makePages(A);
 	return A;
 }

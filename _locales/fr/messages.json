@@ -245,5 +245,8 @@
 	"optImportError": { "message": "Impossible d'importer : $1" },
 	"optResetDone": { "message": "Paramètres réinitialisés." },
 	"optResetError": { "message": "Impossible de réinitialiser les paramètres : $1" },
-	"optResetConfirm": { "message": "Réinitialiser tous les paramètres à leurs valeurs par défaut ?" }
+	"optResetConfirm": { "message": "Réinitialiser tous les paramètres à leurs valeurs par défaut ?" },
+	"cmdOpenPopup": { "message": "Open the video list popup" }
+
+
 }
