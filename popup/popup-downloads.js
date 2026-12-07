@@ -619,7 +619,12 @@ function startProgressBar(row) {
 	bar.hidden = false;
 	bar.classList.remove('done', 'error', 'fade');
 	bar.classList.add('indeterminate');
-	fill.style.width = '0%';
+	// Do NOT set an inline width here: the indeterminate CSS rule
+	// (.progress.indeterminate .fill { width: 35% }) is a class selector,
+	// and an inline style would override it — the fill would be 0% wide
+	// and the sliding animation invisible (the bar looked empty). Clear
+	// any inline width from a previous attempt so the class rule applies.
+	fill.style.width = '';
 	// Initialize the progress entry so speed calculation works from the first tick
 	const key = progressKey(row.dataset.frameId, row.dataset.vidId);
 	if (!progressByKey.has(key)) {

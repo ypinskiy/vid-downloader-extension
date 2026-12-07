@@ -966,9 +966,21 @@ async function buildStreamPlan({ manifestUrl, variantWanted, fetchText }) {
 	const plan = await resolveVariantPlan(manifest, variant, fetchText);
 	const segments = plan.segments || [];
 	if (!segments.length) throw new Error(T('errNoSegments', 'The stream playlist has no segments.'));
-	const total = segments.every((s) => s.size > 0)
+	let total = segments.every((s) => s.size > 0)
 		? segments.reduce((n, s) => n + s.size, 0)
 		: 0;
+	// HLS segments carry no byte size in the manifest, so `total` is 0 and
+	// the progress bar runs indeterminate forever. Estimate it from the
+	// variant's declared bandwidth and the segments' total duration:
+	// bytes ≈ bandwidth (bits/s) × duration (s) / 8. This is an estimate,
+	// not a guarantee — but it turns a permanently-indeterminate bar into a
+	// real one, which is what the user sees.
+	if (!total && variant.bandwidth > 0) {
+		const totalDuration = segments.reduce((n, s) => n + (Number(s.duration) || 0), 0);
+		if (totalDuration > 0) {
+			total = Math.round((variant.bandwidth * totalDuration) / 8);
+		}
+	}
 	return { segments, total };
 }
 
