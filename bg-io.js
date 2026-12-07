@@ -421,7 +421,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 	if (msg.type === 'downloadStream') {
 		// The request as the popup sent it (the segment fetch and the save
 		// log the manifest, the segment count and the final name).
-		console.log(`[video-dl bg] stream download requested: url="${msg.url}" variant=${JSON.stringify(msg.variant)} filename="${msg.filename}" audioOnly=${!!msg.audioOnly} alsoAudio=${!!msg.alsoAudio}`);
+		console.log(`[video-dl bg] stream download requested: manifestUrl="${msg.manifestUrl}" variant=${JSON.stringify(msg.variant)} filename="${msg.filename}" audioOnly=${!!msg.audioOnly} alsoAudio=${!!msg.alsoAudio} expectFallback=${!!msg.expectFallback}`);
 		// A manifest video (.m3u8 / .mpd): the worker fetches the chosen
 		// variant's segments (or the highest bandwidth for 'auto') and
 		// saves them through the normal blob funnel — folder, conflict,

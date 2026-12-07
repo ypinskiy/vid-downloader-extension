@@ -582,17 +582,30 @@ function withAudioError(base, result) {
     save streams the file's bytes back through the chunk port for the
     background's own decodeAudioData. In-memory fallback path (no
     storage bucket in this environment): the old chunk stream, with the
-    audio flags riding downloadStart as before. */
+    audio flags riding downloadStart as before.
+
+    The page-origin blob: URL is the efficient save (the bytes never
+    cross the messaging boundary), but it is ONE mechanism: a browser
+    that refuses to resolve a page-origin blob: URL in the downloads
+    API (or a capture registry that dies mid-save) would lose the
+    capture entirely. So if that save fails, the bytes are still on
+    disk — they are re-shipped through the chunk port and saved under
+    the background's OWN object URL (an extension-origin blob:, a
+    different registry). The download is never lost to a single save
+    path. A cancel is never worked around: it propagates. */
 async function saveCaptured(rec, sealed, mime, filename, entry, audioOnly, alsoAudio) {
 	if (sealed.onDisk) {
+		if (audioOnly) {
+			// Audio-only: the background decodes the track — it
+			// needs the bytes, so they are streamed back.
+			const r = await streamFileDownload(sealed.file, sealed.size, mime, filename, entry.id, true, entry, false);
+			return withAudioError({ ok: true, source: 'media-source' }, r);
+		}
+		// The video save: hand the capture file's object URL to the
+		// background's chrome.downloads funnel.
 		const url = URL.createObjectURL(sealed.file.slice(0, sealed.size));
+		let blobUrlSaveFailed = false;
 		try {
-			if (audioOnly) {
-				// Audio-only: the background decodes the track — it
-				// needs the bytes, so they are streamed back.
-				const r = await streamFileDownload(sealed.file, sealed.size, mime, filename, entry.id, true, entry, false);
-				return withAudioError({ ok: true, source: 'media-source' }, r);
-			}
 			const vres = await chrome.runtime.sendMessage({
 				type: 'saveCapture',
 				url,
@@ -606,22 +619,37 @@ async function saveCaptured(rec, sealed, mime, filename, entry, audioOnly, alsoA
 			if (!vres || !vres.ok) {
 				throw new Error((vres && vres.error) || 'The capture save failed.');
 			}
-			if (alsoAudio) {
-				// The video is saved; now the separate audio file (its
-				// bytes are streamed back for the decode). A decode
-				// failure must not hide the video save — the same
-				// audioError contract as the background's path.
-				try {
-					const r = await streamFileDownload(sealed.file, sealed.size, mime, filename, entry.id, true, entry, false);
-					return withAudioError({ ok: true, source: 'media-source' }, r);
-				} catch (e) {
-					return { ok: true, source: 'media-source', audioError: (e && e.message) || String(e) };
-				}
-			}
-			return { ok: true, source: 'media-source' };
+		} catch (e) {
+			if (isCanceledError(e)) throw e; // a deliberate stop is never worked around
+			blobUrlSaveFailed = true;
+			console.warn('[video-dl content] the capture save via the page blob URL failed — shipping the bytes through the chunk port instead:', (e && e.message) || e);
 		} finally {
 			try { URL.revokeObjectURL(url); } catch { }
 		}
+		if (blobUrlSaveFailed) {
+			// The blob-URL save failed but the capture is intact on disk:
+			// re-ship its bytes through the chunk port. The background
+			// saves them under its OWN object URL (the offscreen
+			// document's), a different registry than the page's. This
+			// carries the audio flags too, so an also-audio save is not
+			// lost — the separate audio file is produced from the same
+			// shipped bytes.
+			const r = await streamFileDownload(sealed.file, sealed.size, mime, filename, entry.id, false, entry, alsoAudio);
+			return withAudioError({ ok: true, source: 'media-source' }, r);
+		}
+		if (alsoAudio) {
+			// The video is saved; now the separate audio file (its
+			// bytes are streamed back for the decode). A decode
+			// failure must not hide the video save — the same
+			// audioError contract as the background's path.
+			try {
+				const r = await streamFileDownload(sealed.file, sealed.size, mime, filename, entry.id, true, entry, false);
+				return withAudioError({ ok: true, source: 'media-source' }, r);
+			} catch (e) {
+				return { ok: true, source: 'media-source', audioError: (e && e.message) || String(e) };
+			}
+		}
+		return { ok: true, source: 'media-source' };
 	}
 	// In-memory fallback (no storage bucket in this environment):
 	// the previous chunk-stream behavior, unchanged.
