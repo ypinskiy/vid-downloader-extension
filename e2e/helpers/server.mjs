@@ -19,6 +19,13 @@
      Both log every hit ({ p, ref, tok, status }) to the shared state
      file so tests can assert WHICH identity made each request.
    - /denied — always 403. /gone — always 404.
+   - /expire?file=NAME&after=N — serves the file while the shared counter
+     file's expireRemaining > 0, decrementing it on each FULL GET (a real
+     download attempt; HEAD/Range probes are served and do not draw on the
+     budget). Once exhausted it returns 403 — the "short-lived admission
+     token expired mid-download" case: a download that outlives the token
+     gets a partial file, not a total loss. The counter lives in the same
+     shared state file as /flaky so the test process can arm it.
    - /status — JSON of the last observed counter file. */
 import http from 'node:http';
 import fs from 'node:fs';
@@ -144,6 +151,46 @@ export function startServer({ assetsDir, stateFile, port = 0 }) {
 				return send(403, 'Forbidden', { 'Content-Type': 'text/plain' });
 			}
 			if (u.pathname === '/gone') return send(404, 'Not Found', { 'Content-Type': 'text/plain' });
+
+			if (u.pathname === '/expire') {
+				// The "short-lived admission token expired mid-download" case:
+				// serve the file while the shared counter says the token is
+				// still valid, decrementing on each FULL GET; once exhausted,
+				// 403. Only FULL GETs (a real download attempt) draw on the
+				// budget — HEAD and Range requests (the popup's size probe,
+				// the thumbnail prefix, the player's own requests) are served
+				// normally, so the budget maps onto download attempts.
+				// The file resolves relative to assetsDir (so ?file=hls/000.ts
+				// reaches the HLS fixture's segments); a bare name falls back
+				// to assets/media/ like the other endpoints.
+				const fileParam = u.searchParams.get('file') || 'video-withaudio.mp4';
+				let target;
+				if (fileParam.includes('/')) {
+					target = path.resolve(assetsDir, fileParam);
+					if (!target.startsWith(path.resolve(assetsDir))) target = path.join(assetsDir, 'media', path.basename(fileParam));
+				} else {
+					target = path.join(assetsDir, 'media', path.basename(fileParam));
+				}
+				const fullGet = (req.method === 'GET') && !req.headers.range;
+				let st = { expireRemaining: 0, expireConsumed: 0 };
+				try { if (fs.existsSync(stateFile)) st = { ...st, ...JSON.parse(fs.readFileSync(stateFile, 'utf8')) }; } catch { }
+				if (fullGet) {
+					// A real download attempt: it draws on the "token" budget.
+					// While the budget lasts, serve the file; once exhausted,
+					// every further full-GET 403s (the token has expired).
+					st.expireConsumed = (st.expireConsumed || 0) + 1;
+					if (st.expireRemaining > 0) {
+						st.expireRemaining--;
+						fs.writeFileSync(stateFile, JSON.stringify(st));
+						return serveFile(req, res, target);
+					}
+					fs.writeFileSync(stateFile, JSON.stringify(st));
+					return send(403, 'Forbidden', { 'Content-Type': 'text/plain' });
+				}
+				// HEAD / Range (the popup's size probe, the thumbnail prefix,
+				// the player's own requests): served, never draws on the budget.
+				return serveFile(req, res, target);
+			}
 
 			if (u.pathname === '/flaky') {
 				const target = path.join(assetsDir, 'media', path.basename(u.searchParams.get('file') || 'video-withaudio.mp4'));

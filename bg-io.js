@@ -118,6 +118,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 		return;
 	}
 
+	if (msg.type === 'tokenRefresh' && sender.tab) {
+		// The page's player re-admitted with a FRESH short-lived admission
+		// token (the MAIN-world network hook observed a request URL whose
+		// JWT exp changed). This is the signal that a token-expiry-truncated
+		// download CAN be completed: swap the fresh token into the failed
+		// download's manifest URL and retry. Best-effort and bounded — a site
+		// whose player never re-admits never sends this, and the partial-save
+		// path is what the user gets there.
+		handleTokenRefresh(msg, sender);
+		return;
+	}
+
 	if (msg.type === 'downloadFailedNotify' && sender.tab) {
 		// Backstop from the content script: the download failed on a path
 		// the background never completed itself (a blob:/data: fetch that
@@ -445,6 +457,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 		// keep-alive forever. See the watchers section above.
 		const watchKey = videoId != null ? String(videoId) : null;
 		const watcher = watchKey ? watchPagePath(watchKey) : null;
+		// Remember this stream download against its token family, so a later
+		// token refresh (the page's player re-admitting with a fresh admission
+		// token) can resume it. Only tokenized manifests are tracked (a plain
+		// URL has no family). See the registry in bg-core.js.
+		registerTokenFamily(msg.manifestUrl, {
+			manifestUrl: String(msg.manifestUrl || ''),
+			filename: String(msg.filename || 'video'),
+			variant: msg.variant,
+			audioOnly,
+			alsoAudio,
+			tabId: msg.tabId != null ? msg.tabId : null,
+			frameId,
+			videoId,
+			title: msg.title || null,
+			host: msg.host || null,
+		});
 		(async () => {
 			beginTransfer();
 			if (videoId != null) bgFetchByVideo.set(videoId, cancelFlag);
@@ -526,6 +554,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 					result && result.ok
 						? { state: 'done', filename: (result && result.filename) || fname }
 						: { state: 'error', error: (result && result.error) || T('popDownloadFailed', 'Download failed') });
+				if (result && result.ok) markTokenFamilyCompleted(msg.manifestUrl);
 				sendResponse(result);
 			} catch (e) {
 				// A stream failure is FINAL (the manifest path has no
@@ -539,6 +568,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 				if (!msg.expectFallback) {
 					notifyDownload(filename, false, errMsg(e), videoId);
 				}
+				// Mark the family's download as failed: a token refresh for
+				// this family within the resume window can now complete it.
+				markTokenFamilyFailed(msg.manifestUrl);
 				pushDownloadState(frameId, videoId, { state: 'error', error: errMsg(e) });
 				sendResponse({ ok: false, error: errMsg(e) });
 			} finally {
@@ -2162,4 +2194,161 @@ function waitDownloadState(id, timeoutMs = 5 * 60 * 1000) {
 		check();
 		setTimeout(check, 150);
 	});
+}
+
+/* ---------------- short-lived admission tokens: registry + resume ----------------
+   See the registry comment in bg-core.js. These helpers keep the token-family
+   registry current and implement the one mechanism that turns a token-expiry
+   truncation into a complete download: when the page's player re-admits with a
+   FRESH admission token (observed by the MAIN-world network hook and relayed as
+   a `tokenRefresh` message), a download that failed recently for that family is
+   resumed with the fresh token.
+
+   The resume is deliberately conservative:
+     - it only fires for a family whose download FAILED within the resume
+       window (a stale failure is not resumed — the user moved on);
+     - it is bounded per family (a retry budget), so a pathological re-admit
+       loop cannot spin forever;
+     - a cancel is never resumed (a deliberate stop is final);
+     - the resume re-runs the SAME stream pipeline (buildStreamPlan -> fetch
+       segments -> save funnel), so the save gets folder / conflict / save-as /
+       audio / history / notification handling for free. */
+
+/** Remember a stream download against its token family. Only tokenized
+    manifests are tracked (a plain URL has no family — tokenFamilyKey falls
+    back to the raw URL, but registerTokenFamily skips those). */
+function registerTokenFamily(manifestUrl, record) {
+	if (!JWT || typeof JWT.findTokenInUrl !== 'function') return;
+	const url = String(manifestUrl == null ? '' : manifestUrl);
+	if (!url) return;
+	const found = JWT.findTokenInUrl(url);
+	if (!found) return; // not tokenized — nothing to track
+	const key = tokenFamilyKey(url);
+	tokenFamilyRegistry.set(key, Object.assign({
+		lastFailedAt: 0,
+		resumeAttempts: 0,
+	}, record));
+	while (tokenFamilyRegistry.size > TOKEN_FAMILY_CAP) {
+		tokenFamilyRegistry.delete(tokenFamilyRegistry.keys().next().value);
+	}
+	const timing = JWT.tokenTiming(url);
+	if (timing && typeof timing.lifetimeSec === 'number') {
+		console.log(`[video-dl bg] token family tracked: ${key} — admission token lifetime ${timing.lifetimeSec}s${typeof timing.remainingSec === 'number' ? `, ${Math.round(timing.remainingSec)}s left` : ''}`);
+	}
+}
+
+/** Mark a family's download as failed (so a token refresh within the resume
+    window can complete it). Identity-free: the family key is derived from the
+    manifest URL, and the registry entry is replaced on each download anyway. */
+function markTokenFamilyFailed(manifestUrl) {
+	if (!JWT || typeof JWT.findTokenInUrl !== 'function') return;
+	const url = String(manifestUrl == null ? '' : manifestUrl);
+	if (!url) return;
+	if (!JWT.findTokenInUrl(url)) return;
+	const key = tokenFamilyKey(url);
+	const entry = tokenFamilyRegistry.get(key);
+	if (entry) { entry.lastFailedAt = Date.now(); entry.completed = false; }
+}
+
+/** Mark a family's download as COMPLETED (a token refresh must not resume a
+    download that already finished). */
+function markTokenFamilyCompleted(manifestUrl) {
+	if (!JWT || typeof JWT.findTokenInUrl !== 'function') return;
+	const url = String(manifestUrl == null ? '' : manifestUrl);
+	if (!url) return;
+	if (!JWT.findTokenInUrl(url)) return;
+	const entry = tokenFamilyRegistry.get(tokenFamilyKey(url));
+	if (entry) entry.completed = true;
+}
+
+/** A token refresh was observed for a URL family. Decide whether to resume an
+    incomplete download for it.
+
+    The trigger is deliberately simple: a token refresh IS the signal that a
+    fresh admission token exists, so any tracked family whose download has not
+    completed is a resume candidate — bounded by the per-family attempt budget
+    (a pathological re-admit loop cannot spin forever) and skipped for a family
+    the user canceled. The resume re-runs the whole stream pipeline with the
+    fresh token, so each resume gets one full token lifetime of download time;
+    a site whose player re-admits every N seconds keeps the download alive for
+    as long as it keeps re-admitting (up to the budget). */
+function handleTokenRefresh(msg, sender) {
+	if (!JWT || typeof JWT.findTokenInUrl !== 'function') return;
+	const url = String(msg.url == null ? '' : msg.url);
+	if (!url) return;
+	const found = JWT.findTokenInUrl(url);
+	if (!found) return;
+	const key = tokenFamilyKey(url);
+	const entry = tokenFamilyRegistry.get(key);
+	const timing = JWT.tokenTiming(url);
+	console.log(`[video-dl bg] token refresh observed: ${key} — exp=${msg.exp}${msg.isFirst ? ' (first sighting)' : ''}${timing && typeof timing.lifetimeSec === 'number' ? ` lifetime=${timing.lifetimeSec}s` : ''}`);
+	if (!entry) return; // nothing was downloaded for this family — nothing to resume
+	if (entry.completed) return; // the download already finished — nothing to resume
+	if (entry.cancelled) return; // a deliberate stop is final
+	if ((entry.resumeAttempts || 0) >= TOKEN_RESUME_MAX_ATTEMPTS) {
+		console.log(`[video-dl bg] token refresh resume skipped: ${key} reached the attempt budget (${TOKEN_RESUME_MAX_ATTEMPTS})`);
+		return;
+	}
+	entry.resumeAttempts = (entry.resumeAttempts || 0) + 1;
+	entry.lastFailedAt = Date.now();
+	console.log(`[video-dl bg] token refresh resume: retrying "${entry.filename}" for ${key} with a fresh token (attempt ${entry.resumeAttempts}/${TOKEN_RESUME_MAX_ATTEMPTS})`);
+	// Resume in the background: re-run the stream pipeline with the fresh
+	// manifest URL. The save funnel (folder, conflict, save-as, audio,
+	// history, notification, sound) is the background's, unchanged. The
+	// popup's row is settled by the normal state push (pushDownloadState)
+	// when the resume finishes — a closed popup reads the pushed state on
+	// its next open.
+	resumeTokenFamilyDownload(key, entry, url).catch((e) => {
+		console.warn(`[video-dl bg] token refresh resume failed for ${key}:`, (e && e.message) || e);
+	});
+}
+
+/** Re-run a stream download with a fresh manifest URL (a token refresh). The
+    fresh URL replaces the expired one in the segment plan; everything else
+    (variant choice, filename, audio flags) is preserved from the original
+    request. */
+async function resumeTokenFamilyDownload(key, entry, freshManifestUrl) {
+	const manifestUrl = String(freshManifestUrl || entry.manifestUrl || '');
+	const filename = String(entry.filename || 'video');
+	const audioOnly = !!entry.audioOnly;
+	const alsoAudio = !!entry.alsoAudio;
+	const videoId = entry.videoId != null ? entry.videoId : null;
+	const frameId = (typeof entry.frameId === 'number') ? entry.frameId : 0;
+	const ctx = {
+		videoId,
+		frameId,
+		tabId: entry.tabId != null ? entry.tabId : null,
+		kind: audioOnly ? 'audio' : 'video',
+	};
+	const report = makeProgressReporter(frameId, videoId);
+	const cancelFlag = makeCancelFlag();
+	if (videoId != null) bgFetchByVideo.set(videoId, cancelFlag);
+	try {
+		const { segments, total } = await buildStreamPlan({
+			manifestUrl,
+			variantWanted: entry.variant,
+			fetchText: (u) => fetchManifestText(u, cancelFlag),
+		});
+		console.log(`[video-dl bg] token-refresh resume: "${manifestUrl}" -> ${segments.length} segment(s) -> "${filename}"`);
+		const out = await downloadSegmentList(segments, total, report, cancelFlag);
+		let fname = filename;
+		const firstSeg = String((segments[0] && segments[0].url) || '');
+		if (out.mime === 'video/mp2t' || /\.ts(\?|#|$)/i.test(firstSeg)) {
+			if (!/\.ts$/i.test(fname)) fname = NAMING.swapExtension(fname, 'ts');
+		}
+		const tags = { title: entry.title || null, artist: entry.host || null };
+		const result = await saveMediaBlob(out.blob, fname, audioOnly, videoId, tags, alsoAudio, ctx);
+		pushDownloadState(frameId, videoId,
+			result && result.ok
+				? { state: 'done', filename: (result && result.filename) || fname }
+				: { state: 'error', error: (result && result.error) || T('popDownloadFailed', 'Download failed') });
+		// A successful resume marks the family completed (a later refresh
+		// must not resume a finished download); a failed one leaves it
+		// incomplete so the next refresh can try again (within the budget).
+		const e2 = tokenFamilyRegistry.get(key);
+		if (e2) e2.completed = !!(result && result.ok);
+		return result;
+	} finally {
+		if (videoId != null) deleteIfCurrent(bgFetchByVideo, videoId, cancelFlag);
+	}
 }

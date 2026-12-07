@@ -90,6 +90,52 @@ const bgFetchByVideo = new Map();
 /** tabId -> Map(frameId -> videoCount) */
 const frameCounts = new Map();
 
+/* ---------------- short-lived admission tokens (token families) ----------------
+   Some video sites embed a short-lived admission token (a JWT) in the stream
+   URL — often in the PATH (/v1/g/current.<token>/play/master.m3u8). When the
+   token expires (these are often minutes, not hours), every derived segment
+   fetch returns HTTP 403, and a download that outlives the token dies
+   mid-stream.
+
+   The MAIN-world network hook (content/mse-hook.js) watches the page's own
+   fetch/XHR traffic and reports every ADMISSION-TOKEN CHANGE (the page's
+   player re-admitting with a fresh token) as a `tokenRefresh` message. The
+   background keys those by a "token family" — the URL's origin + path with
+   the token blanked out — so two admissions of the same shape (differing
+   only in the token) share a key.
+
+   The registry below remembers, per family, the most recent stream download
+   the background was asked for (its manifest URL, filename, variant, audio
+   flags, tab/frame). When a fresh token arrives for a family whose download
+   FAILED recently, the background can resume it with the fresh token — the
+   one mechanism that turns a token-expiry truncation into a complete
+   download. It is best-effort and bounded (a retry budget per family): a
+   site whose player never re-admits simply never triggers a resume, and the
+   partial-save path is what the user gets there. */
+const JWT = (typeof globalThis !== 'undefined' ? globalThis : self).PageVideoDlJwt || null;
+/** family key -> { manifestUrl, filename, variant, audioOnly, alsoAudio, tabId, frameId, videoId, lastFailedAt, resumeAttempts } */
+const tokenFamilyRegistry = new Map();
+const TOKEN_FAMILY_CAP = 64;
+/** How many token-refresh resumes a single family may attempt (bounded so a
+   pathological re-admit loop cannot spin forever). */
+const TOKEN_RESUME_MAX_ATTEMPTS = 3;
+
+/** The family key for a URL: origin + pathname with any detected admission
+   token blanked out, so admissions that differ only in the token share a key.
+   Falls back to the raw URL string when parsing fails. */
+function tokenFamilyKey(url) {
+	if (!JWT || typeof JWT.findTokenInUrl !== 'function') return String(url == null ? '' : url);
+	try {
+		const u = new URL(String(url), 'https://x.invalid/');
+		const found = JWT.findTokenInUrl(String(url));
+		let path = u.pathname;
+		if (found && found.token) path = path.split(found.token).join('\u0000token\u0000');
+		return u.origin + path;
+	} catch {
+		return String(url == null ? '' : url);
+	}
+}
+
 const isWebUrl = (url) => typeof url === 'string' && /^https?:/i.test(url);
 const errMsg = (e) => (e && e.message) || String(e);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

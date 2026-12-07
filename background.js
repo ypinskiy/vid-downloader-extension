@@ -9,6 +9,7 @@
      shared/binary.js    PageVideoDlBinary — base64 bytes<->string (the one copy)
      shared/progress.js  PageVideoDlProgress — the throttled progress gate
      shared/fmp4.js      PageVideoDlFmp4.patchDuration (CMAF moov fix)
+     shared/jwt.js       PageVideoDlJwt — JWT admission-token detection (token expiry)
      bg-core.js          state, settings, job registry, UI plumbing + boot calls
      bg-downloads.js     notifications, sound, badge, pinning, direct downloads,
                          history, manifests, page-context streams, pause/resume
@@ -27,5 +28,6 @@ if (typeof importScripts === 'function') {
 	try { importScripts('shared/binary.js'); } catch (e) { console.warn('[video-dl bg] binary failed to load:', e); }
 	try { importScripts('shared/progress.js'); } catch (e) { console.warn('[video-dl bg] progress failed to load:', e); }
 	try { importScripts('shared/fmp4.js'); } catch (e) { console.warn('[video-dl bg] fmp4 failed to load:', e); }
+	try { importScripts('shared/jwt.js'); } catch (e) { console.warn('[video-dl bg] jwt failed to load:', e); }
 	importScripts('bg-core.js', 'bg-downloads.js', 'bg-io.js');
 }

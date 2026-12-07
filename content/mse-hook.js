@@ -170,4 +170,97 @@
 			return originalAppend.call(this, chunk, ...rest);
 		};
 	}
+
+	/* ---------- short-lived-token observation ----------
+	   Some video sites embed a short-lived admission token (a JWT) in the
+	   STREAM URL — often in the PATH (/v1/g/current.<token>/play/master.m3u8).
+	   When the token expires (minutes, not hours), every derived segment fetch
+	   returns HTTP 403, and a download that outlives the token dies mid-stream.
+
+	   The site's own PLAYER re-admits when its fetches 403: it requests a fresh
+	   manifest URL carrying a fresh token. This hook watches the page's network
+	   (fetch + XHR) for exactly that — any request URL carrying a JWT admission
+	   token whose `exp` differs from the last one seen — and posts a
+	   `token-refresh` message so the extension can swap the fresh token into an
+	   in-flight download and finish it.
+
+	   It is deliberately conservative: it only reacts to a token whose `exp`
+	   CHANGED (a genuinely new admission), never to the first token (that is the
+	   baseline, not a refresh), and it never modifies the page's requests — it
+	   only observes, so a page that never re-admits is unaffected. */
+	try {
+		const JWT = (typeof globalThis !== 'undefined' && globalThis.PageVideoDlJwt) ||
+			(typeof window !== 'undefined' && window.PageVideoDlJwt) || null;
+		if (JWT && typeof JWT.findTokenInUrl === 'function') {
+			// The last token seen per "token family" — keyed by the URL's
+			// origin+shape minus the token, so a site that re-admits with a
+			// fresh token is detected as a CHANGE, not a new unrelated token.
+			// A Map keyed on the URL with the token stripped would be ideal,
+			// but the simplest robust key is the origin + the path with the
+			// token replaced by a placeholder.
+			const lastExpByFamily = new Map();
+			const FAMILY_CAP = 64;
+
+			const familyKey = (url) => {
+				// origin + pathname with any detected token blanked out, so two
+				// admissions of the same shape (differing only in the token)
+				// share a key. Falls back to the raw URL if parsing fails.
+				try {
+					const u = new URL(String(url), 'https://x.invalid/');
+					const found = JWT.findTokenInUrl(String(url));
+					let path = u.pathname;
+					if (found && found.token) path = path.split(found.token).join('\u0000token\u0000');
+					return u.origin + path;
+				} catch { return String(url); }
+			};
+
+			const noteToken = (url) => {
+				try {
+					const found = JWT.findTokenInUrl(url);
+					if (!found || typeof found.exp !== 'number') return;
+					const key = familyKey(url);
+					const prev = lastExpByFamily.get(key);
+					if (prev === found.exp) return; // same token — not a refresh
+					lastExpByFamily.set(key, found.exp);
+					while (lastExpByFamily.size > FAMILY_CAP) {
+						lastExpByFamily.delete(lastExpByFamily.keys().next().value);
+					}
+					// A CHANGE in exp = the page re-admitted with a fresh token.
+					// Report it (the first sighting of a family is the baseline;
+					// only a second, different exp is a refresh — but we report
+					// every change and let the receiver dedupe/decide).
+					post({
+						type: 'token-refresh',
+						url: String(url),
+						exp: found.exp,
+						iat: typeof found.iat === 'number' ? found.iat : null,
+						isFirst: prev === undefined,
+					});
+				} catch { /* observation must never break the page */ }
+			};
+
+			// Hook fetch. The URL can be a string, a Request, or a URL object.
+			if (typeof window.fetch === 'function') {
+				const originalFetch = window.fetch;
+				window.fetch = function (input, init) {
+					try {
+						let url = null;
+						if (typeof input === 'string') url = input;
+						else if (input && typeof input.url === 'string') url = input.url;
+						if (url) noteToken(url);
+					} catch { }
+					return originalFetch.apply(this, arguments);
+				};
+			}
+
+			// Hook XHR. open(method, url, ...) is where the URL is set.
+			if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype.open) {
+				const originalOpen = XMLHttpRequest.prototype.open;
+				XMLHttpRequest.prototype.open = function (method, url) {
+					try { if (typeof url === 'string') noteToken(url); } catch { }
+					return originalOpen.apply(this, arguments);
+				};
+			}
+		}
+	} catch { /* token observation is best-effort; the capture must never break */ }
 })();

@@ -367,6 +367,9 @@ async function fetchManifestText(url) {
 async function* segmentSlices(segments) {
 	const totalSeconds = (segments || []).reduce((n, s) => n + (Number(s && s.duration) || 0), 0);
 	let didInit = false;
+	let yieldedBytes = 0;
+	let yieldedSegments = 0;
+	let lastStatus = 0;
 	for (const seg of segments) {
 		if (!seg || typeof seg.url !== 'string') continue;
 		const rangeHeaders = seg.initRange
@@ -378,7 +381,20 @@ async function* segmentSlices(segments) {
 		} catch {
 			res = await fetch(seg.url, { cache: 'no-store', headers: rangeHeaders });
 		}
-		if (!res.ok) throw new Error(L('errSegFetchFailed', `Segment fetch failed: HTTP ${res.status}`, res.status));
+		if (!res.ok) {
+			lastStatus = res.status;
+			// A refused segment (a short-lived-token site 403s once its
+			// admission token expires mid-download). If we already have
+			// bytes, STOP GRACEFULLY: the chunk job completes with the
+			// partial stream — a truncated-but-playable file beats a total
+			// loss. Only a refusal with NOTHING received throws (the
+			// fallback chain below still gets a chance).
+			if (yieldedBytes > 0) {
+				console.warn(`[video-dl content] segment fetch refused (HTTP ${res.status}) after ${yieldedBytes} byte(s) / ${yieldedSegments} segment(s) — saving the partial stream`);
+				break;
+			}
+			throw new Error(L('errSegFetchFailed', `Segment fetch failed: HTTP ${res.status}`, res.status));
+		}
 		if (!didInit) {
 			didInit = true;
 			const buf = await res.arrayBuffer();
@@ -389,19 +405,21 @@ async function* segmentSlices(segments) {
 					if (fmp4 && typeof fmp4.patchDuration === 'function') fmp4.patchDuration(u8, totalSeconds);
 				} catch { /* best-effort: the save still ships, just without a length */ }
 			}
-			if (u8.byteLength) yield u8;
+			if (u8.byteLength) { yieldedBytes += u8.byteLength; yieldedSegments++; yield u8; }
 			continue;
 		}
 		if (res.body && typeof res.body.getReader === 'function') {
 			const reader = res.body.getReader();
+			let segBytes = 0;
 			for (;;) {
 				const { value, done } = await reader.read();
 				if (done) break;
-				if (value && value.byteLength) yield value;
+				if (value && value.byteLength) { yieldedBytes += value.byteLength; segBytes += value.byteLength; yield value; }
 			}
+			if (segBytes) yieldedSegments++;
 		} else {
 			const buf = await res.arrayBuffer();
-			if (buf.byteLength) yield new Uint8Array(buf);
+			if (buf.byteLength) { yieldedBytes += buf.byteLength; yieldedSegments++; yield new Uint8Array(buf); }
 		}
 	}
 }

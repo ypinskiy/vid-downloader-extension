@@ -199,6 +199,28 @@ const onMseMessage = (event) => {
 		drmDetected = true;
 		return;
 	}
+
+	// A short-lived-token site re-admitted: the MAIN-world network hook
+	// observed the page fetch a manifest URL carrying a FRESH admission
+	// token (a JWT whose exp changed). Relay it to the background so an
+	// in-flight (or recently failed) download for that token family can be
+	// resumed with the fresh token. The content script does not act on the
+	// token itself — the background owns the download state and decides
+	// whether a resume is warranted.
+	if (d.type === 'token-refresh') {
+		try {
+			chrome.runtime.sendMessage({
+				type: 'tokenRefresh',
+				url: d.url || null,
+				exp: typeof d.exp === 'number' ? d.exp : null,
+				iat: typeof d.iat === 'number' ? d.iat : null,
+				isFirst: !!d.isFirst,
+				host: pageHost,
+			}).catch(() => { });
+		} catch { }
+		return;
+	}
+
 	if (!d.blobUrl) return;
 
 	let rec = mseStore.get(d.blobUrl);

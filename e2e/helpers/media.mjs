@@ -278,6 +278,42 @@ function copyTree(srcDir, dstDir) {
 	}
 }
 
+/* The "short-lived admission token expired mid-download" case: an HLS stream
+   whose SEGMENT urls are root-relative /expire?file=... — the server's
+   counter-gated endpoint serves them while the "token" is valid, then 403s.
+   A download that outlives the token gets a PARTIAL file (the segments that
+   arrived before the expiry), not a total loss — the graceful outcome the
+   content script's segmentSlices now guarantees. The master + media playlists
+   are served statically (the manifests themselves are not token-gated — the
+   token gates the SEGMENTS, exactly as on the real site). */
+function makeTokenExpiryHls(dir, hlsDir) {
+	fs.mkdirSync(dir, { recursive: true });
+	// Reuse the HLS fixture's TS segments (same bytes, same names).
+	const segs = fs.readdirSync(hlsDir).filter((f) => /^\d+\.ts$/.test(f)).sort();
+	if (!segs.length) throw new Error('no TS segments to copy for the token-expiry fixture');
+	for (const f of segs) fs.copyFileSync(path.join(hlsDir, f), path.join(dir, f));
+	// The media playlist's segment urls are ABSOLUTE /expire?file=... so the
+	// server's counter gates each segment fetch. The playlists reference the
+	// segments by their tokenexpiry/ path (the /expire endpoint resolves a
+	// file param containing '/' relative to assetsDir).
+	const dur = 1;
+	const mediaPlaylist = [
+		'#EXTM3U',
+		'#EXT-X-VERSION:3',
+		'#EXT-X-TARGETDURATION:' + dur,
+		...segs.map((s) => `#EXTINF:${dur},\n/expire?file=tokenexpiry/${s}`),
+		'#EXT-X-ENDLIST',
+		'',
+	].join('\n');
+	fs.writeFileSync(path.join(dir, 'media.m3u8'), mediaPlaylist);
+	fs.writeFileSync(path.join(dir, 'master.m3u8'), [
+		'#EXTM3U',
+		'#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=640x360,CODECS=avc1.4d001f,mp4a.40.2',
+		'media.m3u8',
+		'',
+	].join('\n'));
+}
+
 function makePages(A) {
 	const pages = path.join(A, 'pages');
 	fs.mkdirSync(pages, { recursive: true });
@@ -526,6 +562,15 @@ function makePages(A) {
 		<h1>Server that refuses (403)</h1>
 		<video id="v1" controls preload="none" src="/denied" width="360"></video>`);
 
+	// The "short-lived admission token expired mid-download" case: the HLS
+	// stream's SEGMENT urls route through the server's counter-gated /expire
+	// endpoint. preload="none" keeps the PLAYER from fetching the segments
+	// itself (it would consume the budget and pollute the assertion) — only
+	// the EXTENSION's download draws on it.
+	write('tokenexpiry.html', 'Token expiry video page', `
+		<h1>Short-lived token stream</h1>
+		<video id="v1" controls preload="none" src="/tokenexpiry/master.m3u8" width="360"></video>`);
+
 	// The server FORCES its own name: /cd serves the file's bytes under a
 	// Content-Disposition header ("server-forced-name.mp4"). The page's
 	// own title is the name the extension must pin and land on disk
@@ -736,6 +781,15 @@ export function generateMedia({ force = false } = {}) {
 	if (force || need(path.join(mpeg2, 'master.m3u8'))) {
 		fs.rmSync(mpeg2, { recursive: true, force: true });
 		makeMpeg2Hls(mpeg2, withAudio);
+	}
+	// The token-expiry case: an HLS stream whose SEGMENT urls route through
+	// the server's counter-gated /expire endpoint (the "short-lived admission
+	// token expired mid-download" field case). Reuses the HLS fixture's TS
+	// segments; the playlists are rewritten to point the segments at /expire.
+	const tokenExpiry = path.join(A, 'tokenexpiry');
+	if (force || need(path.join(tokenExpiry, 'master.m3u8'))) {
+		fs.rmSync(tokenExpiry, { recursive: true, force: true });
+		makeTokenExpiryHls(tokenExpiry, hls);
 	}
 	// Gated copies (the hotlink / header gates): the same bytes under the
 	// gated paths — the pages reference only the gated URLs.
