@@ -21,6 +21,7 @@ import { test, expect } from './fixtures.mjs';
 import { waitForRows, clickDownload, waitForSettled, settledState, MEDIA_BASE } from './fixtures.mjs';
 import { collectDownloads } from '../helpers/browser.mjs';
 import { paths } from '../helpers/paths.mjs';
+import { serveSaved, assertPlayable } from '../helpers/mp4.mjs';
 
 /** Reset the shared server state (a fresh gate log) before a test. */
 const resetServerState = () => {
@@ -40,13 +41,6 @@ const hlsSegmentNames = () => {
 	const dir = path.join(paths.assetsDir, 'gated', 'hls');
 	const playlist = fs.readFileSync(path.join(dir, 'v720.m3u8'), 'utf8');
 	return playlist.split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
-};
-
-/** The gated HLS page's expected save: the media playlist's segments,
-    in order. */
-const expectedHls = () => {
-	const dir = path.join(paths.assetsDir, 'gated', 'hls');
-	return Buffer.concat(hlsSegmentNames().map((n) => fs.readFileSync(path.join(dir, n))));
 };
 
 /** The gated-header MSE page's expected capture: the bytes the player
@@ -72,7 +66,7 @@ async function waitForVariants(popup, minOptions, timeout = 20000) {
 	);
 }
 
-test('gated HLS: the manifest path fetches in the page context (Referer gate)', async ({ openVideo, openPopup, worker, downloads }) => {
+test('gated HLS: the manifest path fetches in the page context (Referer gate)', async ({ ctx, openVideo, openPopup, worker, downloads }) => {
 	resetServerState();
 
 	// The gate is REAL (independent of the extension): a bare request
@@ -99,19 +93,23 @@ test('gated HLS: the manifest path fetches in the page context (Referer gate)', 
 	await waitForSettled(popup, 0);
 	expect(await settledState(popup, 0)).toBe('done');
 
-	// The save is BYTE-EXACT: the playlist's segments in order. (A
-	// worker-context download would have 403'd on the first segment.)
+	// The save is a remuxed MP4: the gated HLS stream's TS segments are
+	// losslessly remuxed (H.264/AAC copy straight into the MP4). A
+	// worker-context download would have 403'd on the first segment, so
+	// reaching a complete, playable file here already proves the
+	// page-context fetch passed the gate.
 	const saved = await collectDownloads(worker, downloads);
-	const ts = saved.find((f) => /\.ts$/i.test(f.name));
-	expect(ts, 'expected a .ts save -> ' + JSON.stringify(saved)).toBeTruthy();
-	expect(
-		fs.readFileSync(ts.path).equals(expectedHls()),
-		'the gated save must be byte-exact (segments in order)').toBe(true);
+	const mp4 = saved.find((f) => /\.mp4$/i.test(f.name));
+	expect(mp4, 'expected an .mp4 save -> ' + JSON.stringify(saved)).toBeTruthy();
+	expect(mp4.size, 'the remux produced a real file').toBeGreaterThan(100_000);
+	// The MP4 must have a moov and actually PLAY (video decodes, audio is
+	// real signal) — not merely a file with an .mp4 name.
+	await assertPlayable(ctx.context, serveSaved(paths.assetsDir, 'gated-check', fs.readFileSync(mp4.path), 'gated'));
 
-	// The product records the .ts name (the TS-segment rule).
+	// The product records the remuxed .mp4 name.
 	const hist = await worker.evaluate(() => chrome.storage.local.get('downloadHistory'));
-	const entry = (((hist && hist.downloadHistory) || [])).find((h) => /\.ts$/i.test(h.filename || ''));
-	expect(entry, 'expected a .ts entry in downloadHistory -> ' + JSON.stringify(hist)).toBeTruthy();
+	const entry = (((hist && hist.downloadHistory) || [])).find((h) => /\.mp4$/i.test(h.filename || ''));
+	expect(entry, 'expected an .mp4 entry in downloadHistory -> ' + JSON.stringify(hist)).toBeTruthy();
 
 	// And the gate saw the PAGE'S identity on the segment fetches: each
 	// segment was served (200) to a request carrying the page's Referer.

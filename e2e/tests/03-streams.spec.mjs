@@ -1,8 +1,11 @@
 /* HLS + DASH: the quality picker is filled from the manifest, and
    downloadStream fetches the segments and saves the concatenated file. */
+import fs from 'node:fs';
 import { test, expect } from './fixtures.mjs';
 import { waitForRows, clickDownload, waitForSettled, settledState } from './fixtures.mjs';
 import { collectDownloads } from '../helpers/browser.mjs';
+import { paths } from '../helpers/paths.mjs';
+import { assertPlayable, serveSaved } from '../helpers/mp4.mjs';
 
 /** Wait until the row's quality picker has its variants loaded
     (the temporary "Loading…" option is replaced). */
@@ -33,7 +36,7 @@ test('HLS: the quality picker lists the master\'s variants', async ({ openVideo,
 	expect(options.join(' ')).toMatch(/320x180/);
 });
 
-test('HLS: "Best available" downloads the highest-bandwidth variant (.ts)', async ({ openVideo, openPopup, worker, downloads }) => {
+test('HLS: "Best available" downloads the highest-bandwidth variant (remuxed to .mp4)', async ({ ctx, openVideo, openPopup, worker, downloads }) => {
 	const videoPage = await openVideo('/pages/hls.html');
 	const popup = await openPopup(videoPage);
 	await waitForRows(popup, 1);
@@ -43,11 +46,17 @@ test('HLS: "Best available" downloads the highest-bandwidth variant (.ts)', asyn
 	await waitForSettled(popup, 0);
 	expect(await settledState(popup, 0)).toBe('done');
 
-	// The three 1-second TS segments concatenated (~3 × 168 KiB ≈ 504 KiB).
+	// The three 1-second TS segments are remuxed (lossless copy) into a
+	// single MP4 (~3 × 168 KiB ≈ 504 KiB of video).
 	const saved = await collectDownloads(worker, downloads);
-	const ts = saved.find((f) => /\.ts$/i.test(f.name));
-	expect(ts, 'expected a .ts -> ' + JSON.stringify(saved)).toBeTruthy();
-	expect(ts.size).toBeGreaterThan(400_000);
+	const mp4 = saved.find((f) => /\.mp4$/i.test(f.name));
+	expect(mp4, 'expected an .mp4 -> ' + JSON.stringify(saved)).toBeTruthy();
+	expect(mp4.size).toBeGreaterThan(400_000);
+
+	// Real playability, not just an extension: the remuxed MP4 decodes a
+	// picture and carries the non-silent 440 Hz audio track.
+	const url = serveSaved(paths.assetsDir, 'hls-remux-check', fs.readFileSync(mp4.path), 'hls-remux');
+	await assertPlayable(ctx.context, url);
 });
 
 test('HLS: a picked variant downloads too', async ({ openVideo, openPopup, worker, downloads }) => {
@@ -64,9 +73,9 @@ test('HLS: a picked variant downloads too', async ({ openVideo, openPopup, worke
 	expect(await settledState(popup, 0)).toBe('done');
 
 	const saved = await collectDownloads(worker, downloads);
-	const ts = saved.find((f) => /\.ts$/i.test(f.name));
-	expect(ts, 'expected a .ts -> ' + JSON.stringify(saved)).toBeTruthy();
-	expect(ts.size).toBeGreaterThan(400_000);
+	const mp4 = saved.find((f) => /\.mp4$/i.test(f.name));
+	expect(mp4, 'expected an .mp4 -> ' + JSON.stringify(saved)).toBeTruthy();
+	expect(mp4.size).toBeGreaterThan(400_000);
 });
 
 test('DASH: the quality picker lists the Representations', async ({ openVideo, openPopup }) => {

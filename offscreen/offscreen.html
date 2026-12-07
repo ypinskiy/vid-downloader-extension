@@ -7,7 +7,11 @@
 <body>
 	<!-- No UI: this page exists only so the worker can call the two
 	     document-scoped APIs it does not have (see offscreen.js). The shared
-	     modules give it the one base64 pair and the translated error strings. -->
+	     modules give it the one base64 pair and the translated error strings.
+	     vendor/mediabunny.js is the MP4/WebM/TS media toolkit (vendored, MPL-2.0,
+	     no build step): loaded as a plain classic script it sets globalThis.Mediabunny,
+	     which offscreen.js uses for the TS->MP4 remux and the Opus/WebM encode. -->
+	<script src="../vendor/mediabunny.js"></script>
 	<script src="../shared/binary.js"></script>
 	<script src="../shared/i18n.js"></script>
 	<script src="offscreen.js"></script>

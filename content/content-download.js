@@ -952,7 +952,7 @@ async function contextFilename(entry, audioOnly) {
 	} else {
 		name = NAMING.buildFilename(video, ctx);
 	}
-	if (audioOnly) name = NAMING.swapExtension(name, pageSettings.audioFormat);
+	if (audioOnly) name = NAMING.swapExtension(name, NAMING.audioExtensionFor(pageSettings.audioFormat));
 	if (pageSettings.siteFolders && ctx.tabHostname) name = `${ctx.tabHostname}/${name}`;
 	return name;
 }

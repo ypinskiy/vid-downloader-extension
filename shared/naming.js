@@ -77,6 +77,16 @@
 		return (stem || fallbackStem || 'audio') + '.' + ext;
 	}
 
+	/** The file extension the `audioFormat` setting produces. THE one mapping
+	    behind every audio save's name (worker, content script, popup): WAV and
+	    MP3 keep their own extension, but Opus is encoded in a WEBM container
+	    (the standard Opus pairing) — so its extension is .webm, NOT .opus (that
+	    is the separate Ogg-Opus container). Keeping this here means the three
+	    realms can never drift on what an "opus" save is called. */
+	function audioExtensionFor(audioFormat) {
+		return audioFormat === 'opus' ? 'webm' : (audioFormat === 'mp3' ? 'mp3' : 'wav');
+	}
+
 	/* Windows' MAX_PATH is 260 characters for the FULL path; the OS download
 	   directory itself (C:\Users\<name>\Downloads\…) takes an unknown share of
 	   it, and Chrome appends a uniquifier (" (1)") on conflicts. Cap the
@@ -217,6 +227,7 @@
 		extensionFor,
 		nameWithExt,
 		swapExtension,
+		audioExtensionFor,
 		fitRelativePath,
 		MAX_RELATIVE_PATH,
 		baseNameFromUrl,

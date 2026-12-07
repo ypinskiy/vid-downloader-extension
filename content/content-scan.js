@@ -486,7 +486,7 @@ function setListPrefs(s) {
 		liveMode: !!s.liveMode,
 		fullCapture: !!s.fullCapture,
 		audioOnly: !!s.audioOnly,
-		audioFormat: s.audioFormat === 'mp3' ? 'mp3' : 'wav',
+		audioFormat: (s.audioFormat === 'mp3' || s.audioFormat === 'opus') ? s.audioFormat : 'wav',
 		siteFolders: !!s.siteFolders,
 		filenamePattern: typeof s.filenamePattern === 'string' ? s.filenamePattern : '',
 	};

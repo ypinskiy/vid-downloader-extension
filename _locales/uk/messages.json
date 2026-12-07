@@ -57,6 +57,10 @@
 	"errAudioUnsupported": { "message": "Витягнення аудіо не підтримується цим браузером." },
 	"errMp3EncoderMissing": { "message": "ENCODEUR MP3 недоступний у цій збірці браузера." },
 	"errMp3Empty": { "message": "Кодування MP3 не дало жодних даних." },
+	"errNoMediaToolkit": { "message": "Мультимедійний набір інструментів недоступний у цій збірці браузера." },
+	"errRemuxEmpty": { "message": "Ре­му­ксу­ван­ня не дало жодних даних." },
+	"errEncodeEmpty": { "message": "Кодування не дало жодних даних." },
+	"errEncodeFailed": { "message": "Кодування аудіо не вдалося." },
 
 	"popTitle": { "message": "Відео на цій сторінці" },
 	"popChecking": { "message": "Перевірка…" },
@@ -188,6 +192,7 @@
 	"optAudioFormat": { "message": "Формат аудіо" },
 	"optAudioWav": { "message": "WAV — без стиснення, відтворюється скрізь" },
 	"optAudioMp3": { "message": "MP3 — значно менші файли" },
+	"optAudioOpus": { "message": "Opus (WebM) — найменший, найкраща якість на біт" },
 	"optMp3Bitrate": { "message": "Бітрейт MP3" },
 	"optBitrate128": { "message": "128 кбіт/с — найменший" },
 	"optBitrate192": { "message": "192 кбіт/с — збалансований" },

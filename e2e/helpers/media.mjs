@@ -98,6 +98,54 @@ function makeHls(dir, baseMp4) {
 	fs.rmSync(tsDir, { recursive: true, force: true });
 }
 
+/* The MPEG-2 case: an HLS stream whose VIDEO is MPEG-2 (stream_type 0x2 —
+   the codec WebCodecs cannot decode in Chromium, and the one Mediabunny's
+   TS demuxer drops at demux time). The product's guarantee is that the
+   download is never lost: the assembled TS is remuxed, the AUDIO track
+   survives into the MP4, and the video track is dropped by the toolkit —
+   the test pins that exact shape (see tests/18-mpeg2.spec.mjs). */
+function makeMpeg2Hls(dir, baseMp4) {
+	fs.mkdirSync(dir, { recursive: true });
+	// Re-encode the base video to MPEG-2 video + AAC audio, sliced into
+	// 1-second TS segments (the same shape as makeHls).
+	const tsDir = path.join(dir, '.ts');
+	fs.mkdirSync(tsDir, { recursive: true });
+	run('ffmpeg', [
+		'-y', '-i', baseMp4,
+		'-c:v', 'mpeg2video', '-b:v', '1M',
+		'-c:a', 'aac', '-b:a', '96k',
+		'-f', 'segment', '-segment_time', '1', '-segment_format', 'mpegts',
+		'-segment_list', path.join(tsDir, 'list.m3u8'),
+		path.join(tsDir, 'seg-%02d.ts'),
+	]);
+	const segs = fs.readdirSync(tsDir).filter((f) => /^seg-\d+\.ts$/.test(f)).sort();
+	if (!segs.length) throw new Error('no MPEG-2 TS segments generated');
+	const segNames = segs.map((f) => {
+		const name = f.replace('seg-', '');
+		fs.copyFileSync(path.join(tsDir, f), path.join(dir, name));
+		return name;
+	});
+	const dur = 1; // 1s chunks
+	const playlist = (segsList) => [
+		'#EXTM3U',
+		'#EXT-X-VERSION:3',
+		'#EXT-X-TARGETDURATION:' + dur,
+		...segsList.map((s) => `#EXTINF:${dur},\n${s}`),
+		'#EXT-X-ENDLIST',
+		'',
+	].join('\n');
+	// One variant is enough for the transcode-fallback case (the point is
+	// the codec shape, not variant selection).
+	fs.writeFileSync(path.join(dir, 'media.m3u8'), playlist(segNames));
+	fs.writeFileSync(path.join(dir, 'master.m3u8'), [
+		'#EXTM3U',
+		'#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=640x360,CODECS=m2v2,mp4a.40.2',
+		'media.m3u8',
+		'',
+	].join('\n'));
+	fs.rmSync(tsDir, { recursive: true, force: true });
+}
+
 function makeDash(dir, baseMp4) {
 	fs.mkdirSync(dir, { recursive: true });
 	// Fragmented MP4: init + media fragments from the base video.
@@ -288,6 +336,17 @@ function makePages(A) {
 		<h1>CMAF HLS (fMP4 + init segment)</h1>
 		<video id="v1" controls width="360">
 			<source src="/cmaf/master.m3u8" type="application/vnd.apple.mpegurl">
+		</video>`);
+
+	// MPEG-2 video in an HLS stream: the codec WebCodecs cannot decode in
+	// Chromium (and the one Mediabunny's TS demuxer drops at demux time).
+	// The download must never be lost — the audio track survives into the
+	// remuxed MP4, the video track is dropped by the toolkit (see
+	// tests/18-mpeg2.spec.mjs).
+	write('mpeg2-hls.html', 'MPEG-2 HLS page', `
+		<h1>MPEG-2 HLS stream</h1>
+		<video id="v1" controls width="360">
+			<source src="/mpeg2/master.m3u8" type="application/vnd.apple.mpegurl">
 		</video>`);
 
 	// HOTLINK GATE (the "plays fine, downloads 403" field case): the
@@ -536,6 +595,7 @@ export function generateMedia({ force = false } = {}) {
 	const dash = path.join(A, 'dash');
 	const mse = path.join(A, 'mse');
 	const cmaf = path.join(A, 'cmaf');
+	const mpeg2 = path.join(A, 'mpeg2');
 
 	const withAudio = path.join(media, 'video-withaudio.mp4');
 	const silent = path.join(media, 'video-silent.mp4');
@@ -563,6 +623,10 @@ export function generateMedia({ force = false } = {}) {
 	if (force || need(path.join(cmaf, 'master.m3u8'))) {
 		fs.rmSync(cmaf, { recursive: true, force: true });
 		makeCmaf(cmaf);
+	}
+	if (force || need(path.join(mpeg2, 'master.m3u8'))) {
+		fs.rmSync(mpeg2, { recursive: true, force: true });
+		makeMpeg2Hls(mpeg2, withAudio);
 	}
 	// Gated copies (the hotlink / header gates): the same bytes under the
 	// gated paths — the pages reference only the gated URLs.

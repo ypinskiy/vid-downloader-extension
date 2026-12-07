@@ -41,6 +41,9 @@
 	// 32 MiB of float32 = 8M samples; as base64 that is 42.7 MiB, under
 	// the 64 MiB runtime-message cap with room to spare.
 	const PART_SAMPLES = 8 * 1024 * 1024;
+	// 32 MiB of raw bytes (the osGetBlobPart pull of a remuxed MP4);
+	// as base64 that is 42.7 MiB — the same budget, same safety.
+	const PULL_PART_BYTES = 32 * 1024 * 1024;
 
 	// Assembled blobs, kept alive while their object URL is in use.
 	// id -> { parts: [Uint8Array], blob: Blob|null, url: string|null }
@@ -103,6 +106,27 @@
 				sendResponse({ ok: false, error: String((e && e.message) || e) });
 			}
 			return;
+		}
+
+		// One 32 MiB base64 part of a registered blob's bytes (the MP4
+		// pull-back after a TS remux — the audio modes need the bytes in
+		// the worker to decode; see bg-io.js's remux section). The worker
+		// knows the size from the osRemux answer and loops parts until it
+		// has them all, then revokes the document's copy.
+		if (msg.type === 'osGetBlobPart') {
+			const rec = blobs.get(msg.blobId);
+			if (!rec || !rec.blob) { sendResponse({ ok: false, error: L('errUnknownBlob', 'Unknown blob') }); return; }
+			const p = Math.max(0, Math.floor(Number(msg.part) || 0));
+			const start = p * PULL_PART_BYTES;
+			if (start >= rec.blob.size) { sendResponse({ ok: true, b64: '' }); return; }
+			const end = Math.min(rec.blob.size, start + PULL_PART_BYTES);
+			// slice().arrayBuffer() is async — respond from the promise.
+			rec.blob.slice(start, end).arrayBuffer().then((buf) => {
+				sendResponse({ ok: true, b64: bytesToBase64(new Uint8Array(buf)) });
+			}).catch((e) => {
+				sendResponse({ ok: false, error: String((e && e.message) || e) });
+			});
+			return true; // async response
 		}
 
 		// Create the object URL the worker passes to chrome.downloads.
@@ -184,6 +208,106 @@
 			const bytes = new Uint8Array(sub.buffer, sub.byteOffset, sub.byteLength);
 			sendResponse({ ok: true, b64: bytesToBase64(bytes) });
 			return;
+		}
+
+		// TS -> MP4 remux (Mediabunny). The worker ships an assembled
+		// MPEG-TS blob here (osBeginBlob/osBlobChunk/osFinishBlob) and asks
+		// for an MP4. Mediabunny's Conversion COPIES the H.264/HEVC/AAC/MP3
+		// packets losslessly when they map into MP4, and TRANSCODES via
+		// WebCodecs when they do not (e.g. MPEG-2 video) — the hybrid the
+		// feature is built on. The MP4 is kept here as a registered blob with
+		// an object URL the worker hands to chrome.downloads; the worker
+		// revokes it (osRevoke) once the save settles. The TS blob is freed
+		// either way (its work is done).
+		if (msg.type === 'osRemux') {
+			(async () => {
+				const rec = blobs.get(msg.blobId);
+				if (!rec || !rec.blob) { sendResponse({ ok: false, error: L('errUnknownBlob', 'Unknown blob') }); return; }
+				const MB = globalThis.Mediabunny;
+				if (!MB || typeof MB.Conversion !== 'function' || typeof MB.MPEG_TS === 'undefined') {
+					sendResponse({ ok: false, error: L('errNoMediaToolkit', 'The media toolkit is not available in this browser build.') });
+					return;
+				}
+				try {
+					const input = new MB.Input({ formats: [MB.MPEG_TS], source: new MB.BlobSource(rec.blob) });
+					const output = new MB.Output({ format: new MB.Mp4OutputFormat(), target: new MB.BufferTarget() });
+					const conv = await MB.Conversion.init({ input, output });
+					await conv.execute();
+					const buf = output.target.buffer;
+					if (!buf || !buf.byteLength) throw new Error(L('errRemuxEmpty', 'The remux produced no data.'));
+					const id = newId();
+					const mp4Blob = new Blob([buf], { type: 'video/mp4' });
+					const url = URL.createObjectURL(mp4Blob);
+					blobs.set(id, { parts: [], blob: mp4Blob, url, type: 'video/mp4', size: mp4Blob.size });
+					blobs.delete(msg.blobId); // the TS blob's work is done
+					console.log(`[video-dl offscreen] remuxed TS -> MP4: ${mp4Blob.size} bytes -> ${url}`);
+					sendResponse({ ok: true, blobId: id, url, size: mp4Blob.size });
+				} catch (e) {
+					blobs.delete(msg.blobId);
+					sendResponse({ ok: false, error: String((e && e.message) || e) });
+				}
+			})();
+			return true; // async response
+		}
+
+		// Opus (WebM) audio encode. The worker ships the SOURCE media blob
+		// here (osBeginBlob/osBlobChunk/osFinishBlob) and asks for its audio
+		// track encoded as Opus in a WebM container. The Opus encoder is
+		// WebCodecs AudioEncoder — document-scoped, so it lives HERE (the
+		// worker has no WebCodecs): decodeAudioData the source's track, feed
+		// the AudioBuffer to Mediabunny's AudioBufferSource (codec 'opus'),
+		// mux to WebMOutputFormat. The WebM is kept as a registered blob with
+		// an object URL (the worker pulls the bytes back and revokes it once
+		// the save settles). The source blob is freed either way.
+		if (msg.type === 'osEncodeOpus') {
+			(async () => {
+				const rec = blobs.get(msg.blobId);
+				if (!rec || !rec.blob) { sendResponse({ ok: false, error: L('errUnknownBlob', 'Unknown blob') }); return; }
+				const MB = globalThis.Mediabunny;
+				if (!MB || typeof MB.AudioBufferSource !== 'function' || typeof MB.WebMOutputFormat !== 'function') {
+					sendResponse({ ok: false, error: L('errNoMediaToolkit', 'The media toolkit is not available in this browser build.') });
+					return;
+				}
+				const AC = (typeof OfflineAudioContext === 'function')
+					? OfflineAudioContext
+					: ((typeof AudioContext === 'function') ? AudioContext : null);
+				if (!AC) { sendResponse({ ok: false, error: L('errNoAudioContext', 'No audio context in this browser.') }); return; }
+				let ctx = null;
+				try {
+					ctx = (AC === OfflineAudioContext)
+						? new OfflineAudioContext(2, 1, 44100)
+						: new AudioContext();
+					// Decode the source's audio track. A no-audio source throws
+					// here — the same clean failure as the WAV/MP3 path.
+					const audio = await ctx.decodeAudioData(await rec.blob.arrayBuffer());
+					// Encode to WebM/Opus. The AudioBufferSource takes Web Audio
+					// AudioBuffers; one add() per buffer, placed in order.
+					const bitrate = Math.max(0, Number(msg.bitrate) || 0);
+					const source = new MB.AudioBufferSource(bitrate > 0 ? { codec: 'opus', bitrate } : { codec: 'opus' });
+					const output = new MB.Output({ format: new MB.WebMOutputFormat(), target: new MB.BufferTarget() });
+					output.addAudioTrack(source);
+					await output.start();
+					await source.add(audio);
+					await output.finalize();
+					const buf = output.target.buffer;
+					if (!buf || !buf.byteLength) throw new Error(L('errEncodeEmpty', 'The encode produced no data.'));
+					const id = newId();
+					const webmBlob = new Blob([buf], { type: 'audio/webm' });
+					const url = URL.createObjectURL(webmBlob);
+					blobs.set(id, { parts: [], blob: webmBlob, url, type: 'audio/webm', size: webmBlob.size });
+					blobs.delete(msg.blobId); // the source blob's work is done
+					console.log(`[video-dl offscreen] encoded Opus (WebM): ${webmBlob.size} bytes -> ${url}`);
+					sendResponse({ ok: true, blobId: id, url, size: webmBlob.size });
+				} catch (e) {
+					blobs.delete(msg.blobId);
+					sendResponse({ ok: false, error: String((e && e.message) || e) });
+				} finally {
+					if (ctx && typeof ctx.close === 'function') {
+						try { ctx.close().catch(() => { }); } catch { }
+					}
+				}
+			})();
+			return true; // async response
 		}
 
 		// Play the completion "ding" with real Web Audio. A Chrome MV3

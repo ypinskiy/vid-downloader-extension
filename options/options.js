@@ -64,6 +64,7 @@ const DEFAULTS = {
 };
 
 const CONFLICT_ACTIONS = ['uniquify', 'overwrite', 'prompt'];
+const AUDIO_FORMATS = ['wav', 'mp3', 'opus'];
 const MP3_BITRATES = [128, 192, 256];
 const MAX_BLOCKED_SITES = 200;
 const EXPORT_FILENAME = 'page-video-downloader-settings.json';
@@ -116,7 +117,7 @@ function normalizeSettings(raw) {
 		conflictAction: CONFLICT_ACTIONS.includes(raw.conflictAction) ? raw.conflictAction : 'uniquify',
 		saveAs: !!raw.saveAs,
 		audioOnly: !!raw.audioOnly,
-		audioFormat: raw.audioFormat === 'mp3' ? 'mp3' : 'wav',
+		audioFormat: AUDIO_FORMATS.includes(raw.audioFormat) ? raw.audioFormat : 'wav',
 		subtitleFormat: raw.subtitleFormat === 'srt' ? 'srt' : 'vtt',
 		mp3Bitrate: MP3_BITRATES.includes(Number(raw.mp3Bitrate)) ? Number(raw.mp3Bitrate) : 192,
 		maxConcurrent: Math.max(1, Math.min(4, Number(raw.maxConcurrent) || 1)),
@@ -152,7 +153,7 @@ function applySettings(s) {
 	conflictInput.value = CONFLICT_ACTIONS.includes(s.conflictAction) ? s.conflictAction : 'uniquify';
 	saveAsInput.checked = !!s.saveAs;
 	audioOnlyInput.checked = !!s.audioOnly;
-	audioFormatInput.value = s.audioFormat === 'mp3' ? 'mp3' : 'wav';
+	audioFormatInput.value = AUDIO_FORMATS.includes(s.audioFormat) ? s.audioFormat : 'wav';
 	if (subtitleFormatInput) subtitleFormatInput.value = s.subtitleFormat === 'srt' ? 'srt' : 'vtt';
 	mp3BitrateInput.value = String(MP3_BITRATES.includes(Number(s.mp3Bitrate)) ? s.mp3Bitrate : 192);
 	maxConcurrentInput.value = String(Math.max(1, Math.min(4, Number(s.maxConcurrent) || 1)));

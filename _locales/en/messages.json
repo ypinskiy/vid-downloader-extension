@@ -57,6 +57,10 @@
 	"errAudioUnsupported": { "message": "Audio extraction is not supported in this browser." },
 	"errMp3EncoderMissing": { "message": "The MP3 encoder is not available in this browser build." },
 	"errMp3Empty": { "message": "MP3 encoding produced no data." },
+	"errNoMediaToolkit": { "message": "The media toolkit is not available in this browser build." },
+	"errRemuxEmpty": { "message": "The remux produced no data." },
+	"errEncodeEmpty": { "message": "The encode produced no data." },
+	"errEncodeFailed": { "message": "The audio encode failed." },
 
 	"popTitle": { "message": "Videos on this page" },
 	"popChecking": { "message": "Checking…" },
@@ -188,6 +192,7 @@
 	"optAudioFormat": { "message": "Audio format" },
 	"optAudioWav": { "message": "WAV — uncompressed, plays everywhere" },
 	"optAudioMp3": { "message": "MP3 — much smaller files" },
+	"optAudioOpus": { "message": "Opus (WebM) — smallest, best quality per bit" },
 	"optMp3Bitrate": { "message": "MP3 bitrate" },
 	"optBitrate128": { "message": "128 kbps — smallest" },
 	"optBitrate192": { "message": "192 kbps — balanced" },

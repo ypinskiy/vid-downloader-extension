@@ -503,10 +503,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 				const tags = { title: msg.title || null, artist: msg.host || null };
 				const result = await saveMediaBlob(blob, fname, audioOnly, videoId, tags, alsoAudio, ctx);
 				// Settle the popup's row even if it was closed in the
-				// meantime (a reopened popup reads the pushed state).
+				// meantime (a reopened popup reads the pushed state). The
+				// save's own name wins when it settled (a TS -> MP4 remux
+				// swaps the extension; the row must show what landed).
 				pushDownloadState(frameId, videoId,
 					result && result.ok
-						? { state: 'done', filename: fname }
+						? { state: 'done', filename: (result && result.filename) || fname }
 						: { state: 'error', error: (result && result.error) || T('popDownloadFailed', 'Download failed') });
 				sendResponse(result);
 			} catch (e) {
@@ -1459,6 +1461,111 @@ async function shipBlobToOffscreen(blob) {
 	}
 }
 
+/* ---------------- MPEG-TS -> MP4 remux (Mediabunny) ----------------
+   An assembled MPEG-TS stream (an HLS save) used to land on disk as a
+   raw .ts: playable, but not the container most tools prefer — and its
+   audio track could never be decoded for an audio-only save
+   (decodeAudioData does not parse MPEG-TS). The remux turns those
+   saves into MP4 with Mediabunny (vendor/mediabunny.js, loaded in the
+   offscreen document): its Conversion COPIES the H.264/HEVC/AAC/MP3
+   packets losslessly when they map into MP4 and TRANSCODES via WebCodecs
+   when they do not (e.g. MPEG-2 video) — the hybrid the feature is
+   built on. A remux that is unavailable or fails is NEVER fatal: the
+   helper returns null and the caller saves the raw .ts exactly as
+   before — the download is never lost.
+
+   Where the MP4 bytes live depends on the save mode:
+     - a plain video save: the MP4 is BORN in the offscreen document
+       (its object URL rides out as `premade`; saveBlob saves that URL
+       and revokes the blob when the save settles) — the worker never
+       holds the bytes;
+     - an audio save (audioOnly / alsoAudio): the worker PULLS the MP4
+       back (32 MiB base64 parts, the osDecodePart pattern) so
+       decodeAudioTrack can ship it for the decode, and frees the
+       document's copy — the worker's is authoritative from then on. */
+
+/** True when `blob`/`filename` describe an MPEG-TS stream: the stream's
+    mime (video/mp2t, case-insensitive — servers spell it both ways) or a
+    .ts filename. The same two signals the stream paths' TS-name rule
+    uses, so whatever would have been named .ts is the one remuxed. A
+    false positive (a non-TS file with a .ts name) fails the remux
+    cleanly — Mediabunny refuses unrecognizable input — and the raw file
+    saves as before. */
+function isMpegTs(blob, filename) {
+	const mime = (blob && typeof blob.type === 'string') ? blob.type.toLowerCase() : '';
+	return mime === 'video/mp2t' || /\.ts$/i.test(String(filename || ''));
+}
+
+/** Pull a registered offscreen blob's bytes back into the worker as a
+    Blob, in 32 MiB base64 parts (the osDecodePart pattern — a base64
+    string always survives the messaging boundary; 42.7 MiB of base64
+    stays under the 64 MiB runtime-message cap). */
+const OFFSCREEN_PULL_PART_BYTES = 32 * 1024 * 1024;
+async function pullOffscreenBlob(blobId, size, mime) {
+	const total = Math.max(0, Number(size) || 0);
+	const partCount = Math.ceil(total / OFFSCREEN_PULL_PART_BYTES);
+	const parts = [];
+	for (let p = 0; p < partCount; p++) {
+		const r = await offscreenMessage({ type: 'osGetBlobPart', blobId, part: p }, 60000);
+		if (!r || !r.ok) {
+			throw new Error((r && r.error) || 'The offscreen helper lost the blob.');
+		}
+		const u8 = base64ToBytes(r.b64 || '');
+		if (u8.length) parts.push(u8);
+	}
+	let merged = 0;
+	for (const u8 of parts) merged += u8.length;
+	const out = new Uint8Array(merged);
+	let o = 0;
+	for (const u8 of parts) { out.set(u8, o); o += u8.length; }
+	parts.length = 0; // free the part references — the blob owns the bytes
+	return new Blob([out], { type: mime || '' });
+}
+
+/** Remux an assembled MPEG-TS blob to MP4 (see the section above).
+    Returns null when the input is not TS, or the remux is unavailable /
+    fails (the caller saves the raw .ts). Otherwise:
+      { blob, premade, filename }
+    - `blob`: the MP4 as a worker-side Blob when `needBytes` (the audio
+      modes decode it), null for a plain video save (the offscreen holds
+      it);
+    - `premade`: { url, blobId } — the offscreen's object URL for the
+      MP4 (saveBlob saves it and revokes it when the save settles), or
+      null when `needBytes` (the worker's pulled copy replaces it);
+    - `filename`: the name with its extension swapped to .mp4. */
+async function remuxTsToMp4(blob, filename, needBytes) {
+	if (!isMpegTs(blob, filename)) return null;
+	if (!offscreenSupported()) return null; // no document, no remux
+	const newFilename = NAMING.swapExtension(filename, 'mp4', 'video');
+	let tsBlobId = null;
+	let mp4BlobId = null;
+	try {
+		tsBlobId = await shipBlobToOffscreen(blob);
+		const res = await offscreenMessage({ type: 'osRemux', blobId: tsBlobId }, 600000);
+		if (!res || !res.ok || !res.blobId || !res.url) {
+			throw new Error((res && res.error) || 'The remux did not produce an MP4.');
+		}
+		mp4BlobId = res.blobId;
+		console.log(`[video-dl bg] TS remuxed to MP4: ${res.size} bytes -> "${newFilename}"`);
+		if (needBytes) {
+			// The audio modes need the MP4's bytes in the worker: pull
+			// them back, then free the document's copy — the worker's is
+			// authoritative from here on.
+			const workerBlob = await pullOffscreenBlob(mp4BlobId, res.size, 'video/mp4');
+			offscreenMessage({ type: 'osRevoke', blobId: mp4BlobId }, 5000).catch(() => { });
+			return { blob: workerBlob, premade: null, filename: newFilename };
+		}
+		return { blob: null, premade: { url: res.url, blobId: mp4BlobId }, filename: newFilename };
+	} catch (e) {
+		// Never lose the download: free whatever the document kept and
+		// let the caller save the raw .ts.
+		if (mp4BlobId != null) offscreenMessage({ type: 'osRevoke', blobId: mp4BlobId }, 5000).catch(() => { });
+		else if (tsBlobId != null) offscreenMessage({ type: 'osRevoke', blobId: tsBlobId }, 5000).catch(() => { });
+		console.warn('[video-dl bg] TS remux unavailable — saving the raw .ts:', (e && e.message) || e);
+		return null;
+	}
+}
+
 /** Save a blob through chrome.downloads under the given filename and wait
     for the (local) download to finish. The configured subfolder (settings
     page) is prefixed here — chrome.downloads filenames are relative to
@@ -1467,7 +1574,7 @@ async function shipBlobToOffscreen(blob) {
     download is tracked so a cancel request can stop it. `ctx` (optional)
     is the history attribution ({ videoId, frameId, tabId, kind }); the
     save is recorded in the download history once it has an id. */
-async function saveBlob(blob, filename, videoId, ctx) {
+async function saveBlob(blob, filename, videoId, ctx, premade) {
 	const c = ctx || {};
 	let dlId = null; // the browser download id (identity-guarded cleanup below)
 	// Object URLs are document-scoped: a real MV3 worker does not have
@@ -1475,9 +1582,17 @@ async function saveBlob(blob, filename, videoId, ctx) {
 	// document (base64 chunks — binary types do not survive extension
 	// messaging) and the object URL is created there. The worker-own
 	// call is the fallback for non-Chrome environments that have it.
+	// `premade` ({ url, blobId }) skips the resolution entirely: the object
+	// URL already exists because the offscreen document produced the bytes
+	// (the TS -> MP4 remux holds the MP4 blob and its URL there). The save
+	// funnel below is identical either way — it saves the URL and revokes the
+	// offscreen blob when it settles.
 	let objectUrl = null;
 	let offscreenBlobId = null;
-	if (offscreenSupported()) {
+	if (premade && premade.url) {
+		objectUrl = premade.url;
+		offscreenBlobId = premade.blobId != null ? premade.blobId : null;
+	} else if (offscreenSupported()) {
 		try {
 			offscreenBlobId = await shipBlobToOffscreen(blob);
 			const r = await offscreenMessage({ type: 'osObjectUrl', blobId: offscreenBlobId }, 30000);
@@ -1499,7 +1614,7 @@ async function saveBlob(blob, filename, videoId, ctx) {
 	if (!objectUrl) {
 		throw new Error(T('errObjectUrlUnavailable', 'Object URLs are not available in this browser (blob saves need the offscreen helper).'));
 	}
-	console.log(`[video-dl bg] saving blob as "${filename}" (${blob.size} bytes, objectUrl ${offscreenBlobId != null ? 'via offscreen document' : 'in worker'})`);
+	console.log(`[video-dl bg] saving blob as "${filename}" (${blob && blob.size != null ? blob.size : '?'} bytes, objectUrl ${offscreenBlobId != null ? 'via offscreen document' : 'in worker'})`);
 	try {
 		const s = await getSettings();
 		const fname = await withDownloadFolder(String(filename || ''));
@@ -1859,11 +1974,20 @@ async function withId3Tags(mp3Blob, tags) {
 }
 
 /** Decode the audio track of `blob` and encode it to the configured
-    format (WAV by default, MP3 when the settings page says so), with
-    ID3 tags on an MP3 when they were provided. Returns the encoded
-    audio Blob; the caller picks the extension (see audioExtFor). */
+    format (WAV by default, MP3 / Opus when the settings page says so),
+    with ID3 tags on an MP3 when they were provided. Returns the encoded
+    audio Blob; the caller picks the extension (see audioExtFor).
+
+    WAV and MP3 are encoded HERE (pure JS: the WAV writer, lamejs) — the
+    worker decodes the track and encodes it. Opus is the exception: its
+    encoder is WebCodecs AudioEncoder, which a real MV3 service worker
+    does NOT have, so the offscreen document encodes it (osEncodeOpus)
+    and the worker pulls the WebM bytes back (see encodeOpusWebmBlob). */
 async function encodeAudioBlob(blob, tags) {
 	const s = await getSettings();
+	if (s.audioFormat === 'opus') {
+		return encodeOpusWebmBlob(blob, Number(s.mp3Bitrate) || 192);
+	}
 	const audio = await decodeAudioTrack(blob);
 	if (s.audioFormat === 'mp3') {
 		const bitrate = Number(s.mp3Bitrate) || 192;
@@ -1872,19 +1996,55 @@ async function encodeAudioBlob(blob, tags) {
 	return encodeWav(audio);
 }
 
-/** The extension `encodeAudioBlob` will produce, from the settings. */
+/** Encode a media blob's audio track as Opus in a WebM container. The
+    Opus encoder (WebCodecs AudioEncoder) is document-scoped, so the
+    offscreen document does the decode + encode (osEncodeOpus); the worker
+    ships the SOURCE blob there, pulls the compressed WebM back, and frees
+    the document's copy. Returns the WebM Blob (type audio/webm). */
+async function encodeOpusWebmBlob(blob, bitrateKbps) {
+	if (!offscreenSupported()) {
+		throw new Error(T('errOffscreenUnavailable', 'The offscreen helper is not available.'));
+	}
+	const srcBlobId = await shipBlobToOffscreen(blob);
+	let webmBlobId = null;
+	try {
+		const res = await offscreenMessage(
+			{ type: 'osEncodeOpus', blobId: srcBlobId, bitrate: (bitrateKbps || 0) * 1000 }, 300000);
+		if (!res || !res.ok || !res.blobId) {
+			throw new Error((res && res.error) || T('errEncodeFailed', 'The audio encode failed.'));
+		}
+		webmBlobId = res.blobId;
+		console.log(`[video-dl bg] Opus encoded (WebM): ${res.size} bytes`);
+		// Pull the compressed WebM back into the worker (the save funnel
+		// takes a Blob), then free the document's copy.
+		const webm = await pullOffscreenBlob(webmBlobId, res.size, 'audio/webm');
+		offscreenMessage({ type: 'osRevoke', blobId: webmBlobId }, 5000).catch(() => { });
+		return webm;
+	} catch (e) {
+		if (webmBlobId != null) offscreenMessage({ type: 'osRevoke', blobId: webmBlobId }, 5000).catch(() => { });
+		throw e;
+	}
+}
+
+/** The extension `encodeAudioBlob` will produce, from the settings. The
+    mapping lives in shared/naming.js (audioExtensionFor) — the one source
+    of truth, so the worker, the content script and the popup can never
+    drift on what an "opus" save is called (.webm, not .opus). */
 async function audioExtFor() {
 	const s = await getSettings();
-	return s.audioFormat === 'mp3' ? 'mp3' : 'wav';
+	return NAMING.audioExtensionFor(s.audioFormat);
 }
 
 /** Save the video first (primary), then decode + save a separate audio
     file from the same bytes ("also save audio" mode). If the audio
     decode fails, the video still counts as saved: the result carries
-    `audioError` so the popup can surface it. */
-async function saveVideoAndAudio(blob, filename, videoId, tags, ctx) {
+    `audioError` so the popup can surface it. `premade` (optional) is
+    the TS->MP4 remux's offscreen object URL for the video save (see
+    remuxTsToMp4); it is used only there — the audio decode works from
+    the worker-side blob either way. */
+async function saveVideoAndAudio(blob, filename, videoId, tags, ctx, premade) {
 	const c = ctx || {};
-	const videoResult = await saveBlob(blob, filename, videoId, { ...c, kind: c.kind || 'video' });
+	const videoResult = await saveBlob(blob, filename, videoId, { ...c, kind: c.kind || 'video' }, premade);
 	if (!videoResult || !videoResult.ok) {
 		return { ok: false, error: (videoResult && videoResult.error) || 'The video save failed.' };
 	}
@@ -1908,10 +2068,35 @@ async function saveVideoAndAudio(blob, filename, videoId, tags, ctx) {
 async function saveMediaBlob(blob, filename, audioOnly, videoId, tags, alsoAudio = false, ctx) {
 	const c = ctx || {};
 	console.log(`[video-dl bg] saving media "${filename}" — mode: ${alsoAudio ? 'video + audio' : audioOnly ? 'audio only' : 'video'}`);
-	if (alsoAudio) return saveVideoAndAudio(blob, filename, videoId, tags, c);
-	if (!audioOnly) return saveBlob(blob, filename, videoId, c);
-	const audio = await encodeAudioBlob(blob, tags);
-	return saveBlob(audio, NAMING.swapExtension(filename, await audioExtFor()), videoId, { ...c, kind: 'audio' });
+	// An MPEG-TS input (an HLS save) is remuxed to MP4 first: lossless
+	// copy when the codecs map into MP4, WebCodecs transcode when they
+	// do not (see the remux section above). The audio modes need the
+	// MP4's bytes in the worker (the helper pulls them back); a plain
+	// video save uses the document's object URL directly. A failed or
+	// unavailable remux leaves blob/filename untouched — the raw .ts
+	// saves exactly as before.
+	const remuxed = await remuxTsToMp4(blob, filename, audioOnly || alsoAudio);
+	let premade = null;
+	if (remuxed) {
+		if (remuxed.blob) blob = remuxed.blob;
+		premade = remuxed.premade;
+		filename = remuxed.filename;
+	}
+	let result;
+	let savedName = filename;
+	if (alsoAudio) {
+		result = await saveVideoAndAudio(blob, filename, videoId, tags, c, premade);
+	} else if (!audioOnly) {
+		result = await saveBlob(blob, filename, videoId, c, premade);
+	} else {
+		savedName = NAMING.swapExtension(filename, await audioExtFor());
+		const audio = await encodeAudioBlob(blob, tags);
+		result = await saveBlob(audio, savedName, videoId, { ...c, kind: 'audio' });
+	}
+	// The name that actually landed on disk (a remux swaps .ts -> .mp4) —
+	// callers settle their rows / responses with it.
+	if (result && result.ok) result.filename = savedName;
+	return result;
 }
 
 async function finishJob(job) {

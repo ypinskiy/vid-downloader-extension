@@ -4,6 +4,9 @@ import fs from 'node:fs';
 import { test, expect } from './fixtures.mjs';
 import { waitForRows, clickDownload, waitForSettled, settledState } from './fixtures.mjs';
 import { collectDownloads, setSettings } from '../helpers/browser.mjs';
+import { paths } from '../helpers/paths.mjs';
+import { serveSaved } from '../helpers/mp4.mjs';
+import { assertValidMedia } from '../helpers/ffprobe.mjs';
 
 function fileHead(p, n) {
 	const buf = Buffer.alloc(n);
@@ -80,6 +83,53 @@ test('audio-only save honors the mp3 format setting (MPEG frame sync)', async ({
 	}
 	expect(head[off]).toBe(0xFF);
 	expect(head[off + 1] & 0xE0).toBe(0xE0);
+});
+
+test('audio-only save honors the opus format setting (WebM/Opus, real audio)', async ({ ctx, openVideo, openPopup, worker, downloads }) => {
+	await setSettings(worker, { audioFormat: 'opus' });
+	const videoPage = await openVideo('/pages/direct.html');
+	const popup = await openPopup(videoPage);
+	await waitForRows(popup, 1);
+
+	await popup.locator('#list .row').first().locator('.audio-toggle input').check();
+	await clickDownload(popup, 0);
+	await waitForSettled(popup, 0);
+	expect(await settledState(popup, 0)).toBe('done');
+
+	const saved = await collectDownloads(worker, downloads);
+	// Opus is encoded in a WebM container — the save is a .webm, NOT .opus
+	// (that is the separate Ogg-Opus container). The extension names it by
+	// the container it actually wrote (shared/naming.js audioExtensionFor).
+	const webm = saved.find((f) => /\.webm$/i.test(f.name));
+	expect(webm, 'expected a .webm -> ' + JSON.stringify(saved)).toBeTruthy();
+	expect(webm.size, 'the Opus encode produced a real file').toBeGreaterThan(5_000);
+
+	// EBML / Matroska magic: the WebM container's signature is 0x1A45DFA3.
+	const head = fileHead(webm.path, 4);
+	expect(head.readUInt32BE(0)).toBe(0x1A45DFA3);
+
+	// ffprobe confirms the track is really Opus audio (not a silent stub).
+	assertValidMedia(webm.path, { audio: 'opus' });
+
+	// And the audio is REAL signal, not silence: serve the saved WebM back
+	// through the media server and decode it. The fixture is a 440 Hz tone
+	// — a healthy decode is well above 1% of full scale; a zero-filled
+	// (silent) encode reads exactly 0.
+	const url = serveSaved(paths.assetsDir, 'opus-check', fs.readFileSync(webm.path), 'opus', 'webm');
+	const page = await ctx.context.newPage();
+	const meanAbs = await page.evaluate(async (u) => {
+		const buf = await (await fetch(u)).arrayBuffer();
+		const ac = new (window.AudioContext || window.webkitAudioContext)();
+		const audio = await ac.decodeAudioData(buf);
+		const ch = audio.getChannelData(0);
+		let sum = 0;
+		const step = Math.max(1, Math.floor(ch.length / 100000));
+		for (let i = 0; i < ch.length; i += step) sum += Math.abs(ch[i]);
+		await ac.close();
+		return ch.length ? sum / Math.ceil(ch.length / step) : 0;
+	}, url);
+	await page.close();
+	expect(meanAbs, 'Opus audio is not silence (mean |sample|=' + meanAbs + ')').toBeGreaterThan(0.01);
 });
 
 test('"also audio" saves the video AND a separate audio file', async ({ openVideo, openPopup, worker, downloads }) => {

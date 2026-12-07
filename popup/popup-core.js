@@ -51,7 +51,7 @@ let tabHostname = '';
 let audioOnly = false;
 let filenamePattern = ''; // '' = the built-in naming rules
 let siteFolders = false;  // save into a per-site subfolder (hostname)
-let audioFormat = 'wav';  // 'wav' | 'mp3'
+let audioFormat = 'wav';  // 'wav' | 'mp3' | 'opus'
 let subtitleFormat = 'vtt'; // 'vtt' | 'srt' — the options-page choice for subtitle saves
 let maxConcurrent = 1;    // Download-all pool size (1..4)
 let hideDuplicates = false; // collapse repeated sources (same file, several frames)
@@ -379,7 +379,7 @@ async function loadSettings() {
 		audioOnly = !!s.audioOnly;
 		filenamePattern = String(s.filenamePattern || '');
 		siteFolders = !!s.siteFolders;
-		audioFormat = s.audioFormat === 'mp3' ? 'mp3' : 'wav';
+		audioFormat = (s.audioFormat === 'mp3' || s.audioFormat === 'opus') ? s.audioFormat : 'wav';
 		subtitleFormat = s.subtitleFormat === 'srt' ? 'srt' : 'vtt';
 		maxConcurrent = Math.max(1, Math.min(4, Number(s.maxConcurrent) || 1));
 		hideDuplicates = !!s.hideDuplicates; // hideHidden is applied by the content script

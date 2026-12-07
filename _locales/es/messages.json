@@ -57,6 +57,10 @@
 	"errAudioUnsupported": { "message": "La extracción de audio no es compatible con este navegador." },
 	"errMp3EncoderMissing": { "message": "El codificador MP3 no está disponible en esta compilación del navegador." },
 	"errMp3Empty": { "message": "La codificación MP3 no produjo datos." },
+	"errNoMediaToolkit": { "message": "El kit de herramientas multimedia no está disponible en esta compilación del navegador." },
+	"errRemuxEmpty": { "message": "El remuxaje no produjo datos." },
+	"errEncodeEmpty": { "message": "La codificación no produjo datos." },
+	"errEncodeFailed": { "message": "La codificación de audio falló." },
 
 	"popTitle": { "message": "Vídeos de esta página" },
 	"popChecking": { "message": "Comprobando…" },
@@ -188,6 +192,7 @@
 	"optAudioFormat": { "message": "Formato de audio" },
 	"optAudioWav": { "message": "WAV — sin comprimir, se reproduce en todas partes" },
 	"optAudioMp3": { "message": "MP3 — archivos mucho más pequeños" },
+	"optAudioOpus": { "message": "Opus (WebM) — el más pequeño, la mejor calidad por bit" },
 	"optMp3Bitrate": { "message": "Tasa de bits MP3" },
 	"optBitrate128": { "message": "128 kbps — el más pequeño" },
 	"optBitrate192": { "message": "192 kbps — equilibrado" },

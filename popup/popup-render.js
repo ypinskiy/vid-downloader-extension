@@ -744,9 +744,12 @@ function usableBase(name) { return __sharedNaming.usableBase(name); }
 
 function extensionFor(mime) { return __sharedNaming.extensionFor(mime); }
 
-/** The audio-only output format the settings page chose. */
+/** The audio-only output format the settings page chose. The mapping
+    lives in shared/naming.js (audioExtensionFor) — the one source of
+    truth (Opus is encoded in a WebM container, so it is .webm, not
+    .opus) — so the popup, the content script and the worker never drift. */
 function audioExt() {
-	return audioFormat === 'mp3' ? 'mp3' : 'wav';
+	return __sharedNaming.audioExtensionFor(audioFormat);
 }
 
 /** Swap the filename's extension for the audio-only format (delegated to
