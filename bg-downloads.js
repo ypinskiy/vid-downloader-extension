@@ -1196,7 +1196,7 @@ function fetchManifestTextViaPage(tabId, frameId, url, timeoutMs) {
    handler falls through to the worker fetch. Keyed by videoId (the popup
    always sends one for stream rows); without an id there is nothing to
    correlate on, and the await waits as before. */
-const pagePathWatchers = new Map(); // videoId key -> { jobId, dead, timer, resolveDeath }
+const pagePathWatchers = new Map(); // videoId key -> { jobId, dead, timer, tokenFamily, resolveDeath }
 
 /** Grace period for the FIRST sign of life from a page-context transfer:
     the chunk job must start within this window of the request (a frozen
@@ -1208,18 +1208,46 @@ const PAGE_PATH_NO_JOB_MS = (typeof __PAGE_PATH_NO_JOB_MS === 'number' && __PAGE
 
 /** Register a watcher for a page-path transfer and return it. Its `death`
     promise resolves when the transfer is declared dead (no job ever started,
-    or its chunk job stalled) — shipSegmentsViaPage races against it. */
+    or its chunk job stalled) — shipSegmentsViaPage races against it.
+    `tokenFamily` (set by the downloadStream handler when the plan carries a
+    family key) marks a tokenized accumulation walk — see
+    rearmPagePathWatcher. */
 function watchPagePath(key) {
 	let resolveDeath;
 	const death = new Promise((resolve) => { resolveDeath = () => resolve(); });
-	const w = { jobId: null, dead: false, timer: 0, resolveDeath };
+	const w = { jobId: null, dead: false, timer: 0, tokenFamily: false, resolveDeath };
+	armNoJobTimer(key, w);
+	pagePathWatchers.set(key, w);
+	return w;
+}
+
+/** (Re-)start a watcher's no-job deadline. A tokenized accumulation walk
+    NEVER starts a chunk job (its bytes go straight to the page's OPFS
+    record), so this timer is its ONLY death signal — a walk longer than the
+    window (a 1000-segment stream on a slow page) would otherwise be declared
+    dead mid-walk and restart from segment 0 via the worker fetch (a second
+    partial file). A family walk reports progress per segment, and every
+    report re-arms the deadline (rearmPagePathWatcher): the page is
+    answering, the walk is alive. */
+function armNoJobTimer(key, w) {
+	try { clearTimeout(w.timer); } catch { }
 	w.timer = setTimeout(() => {
 		if (!w.dead && w.jobId == null) {
 			killPagePathWatcher(key, 'no chunk job ever started (the page is not answering)');
 		}
 	}, PAGE_PATH_NO_JOB_MS);
-	pagePathWatchers.set(key, w);
-	return w;
+}
+
+/** Re-arm a live watcher's no-job deadline from a liveness signal (a
+    progress report from a token-family accumulation walk). A no-op unless
+    the watcher is alive, has NO chunk job (the job's own watchdogs then own
+    its death), and is marked as a token-family walk — a plain page-path
+    transfer keeps its original fixed deadline (a frozen frame must still be
+    caught within the window). */
+function rearmPagePathWatcher(key) {
+	const w = pagePathWatchers.get(key);
+	if (!w || w.dead || w.jobId != null || !w.tokenFamily) return;
+	armNoJobTimer(key, w);
 }
 
 /** Declare a page-path transfer dead: settle its await (the downloadStream

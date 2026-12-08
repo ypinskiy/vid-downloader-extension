@@ -70,6 +70,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 		// the popup tagged with the sender's frame id (same pattern as
 		// videoThumbnailReady — the popup matches rows by frame + video id).
 		pushProgress(senderFrameId(sender), msg.videoId, msg.received, msg.total);
+		// A token-family accumulation walk reports progress WITHOUT ever
+		// starting a chunk job (its bytes go straight to the page's OPFS
+		// record), so its watcher's no-job deadline is the only death
+		// signal — and a walk longer than that window would be declared
+		// dead mid-walk (restart from segment 0 → a second partial file).
+		// A progress report IS the page answering: re-arm the deadline.
+		if (msg.videoId != null) rearmPagePathWatcher(String(msg.videoId));
 		return;
 	}
 
@@ -510,6 +517,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 				if (pageReachable(tabId)) {
 					try {
 						const plan = await downloadStreamViaPage(tabId, frameId, msg, cancelFlag);
+						// A tokenized plan routes the content script's walk
+						// through the OPFS accumulation, which NEVER starts a
+						// chunk job — its per-segment progress reports are the
+						// page's liveness signal and re-arm the watcher's no-job
+						// deadline (otherwise a walk longer than that window
+						// would be declared dead mid-walk and restart from
+						// segment 0 via the worker fetch: a second partial
+						// file). See rearmPagePathWatcher in bg-downloads.js.
+						if (plan && plan.familyKey && watcher) watcher.tokenFamily = true;
 						const result = await shipSegmentsViaPage(tabId, frameId, plan, watcher ? watcher.death : null);
 						if (result && result.ok) {
 							pushDownloadState(frameId, videoId, { state: 'done', filename: plan.filename });
