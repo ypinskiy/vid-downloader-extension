@@ -31,6 +31,7 @@
 	"errFetchFailed": { "message": "获取失败: HTTP $1" },
 	"errManifestEmpty": { "message": "流清单为空。" },
 	"errNoSegments": { "message": "流播放列表没有段。" },
+	"errTokenPaused": { "message": "准入令牌在下载过程中过期 — 已暂停，等待刷新。" },
 	"errNoVariants": { "message": "清单不提供可下载的视频变体。" },
 	"errRedownload": { "message": "无法重新下载: $1" },
 	"pauseNotActive": { "message": "此下载未处于活动状态。" },

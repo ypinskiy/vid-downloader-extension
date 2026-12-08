@@ -31,6 +31,7 @@
 	"errFetchFailed": { "message": "Busca falhou: HTTP $1" },
 	"errManifestEmpty": { "message": "O manifesto de stream está vazio." },
 	"errNoSegments": { "message": "A playlist de stream não tem segmentos." },
+	"errTokenPaused": { "message": "O token de admissão expirou durante o download — pausado, aguardando uma renovação." },
 	"errNoVariants": { "message": "O manifesto não oferece variantes de vídeo baixáveis." },
 	"errRedownload": { "message": "Não foi possível baixar novamente: $1" },
 	"pauseNotActive": { "message": "Este download não está ativo." },

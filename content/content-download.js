@@ -352,6 +352,248 @@ async function fetchManifestText(url) {
 	return text;
 }
 
+/* ---------- tokenized page-context stream accumulation ----------
+   A short-lived admission token in the stream URL path (e.g.
+   /v1/g/current.<jwt>/play/master.m3u8) expires after minutes; every
+   derived segment fetch then 403s. The content script OWNS the
+   accumulation for such a stream: segment bytes are appended to an OPFS
+   file (the page's storage bucket) as they arrive, keyed by the URL's
+   token family. A token expiry mid-transfer PAUSES the transfer here —
+   the OPFS file keeps every byte — instead of sealing a truncated
+   partial. A resume (the background telling us the page re-admitted
+   with a fresh token) continues from the recorded segment count, so
+   forward progress is made across token lifetimes and the finished
+   download lands as ONE file.
+
+   The fetch loop below is the single place that walks a segment plan.
+   It appends to the family's OPFS record, tracks the fully-received
+   segment count, and reports progress. On a refused segment it stops
+   (the record stays, paused) unless nothing was received yet (then it
+   throws so the fallback chain still gets a chance). */
+
+/** Fetch one segment's bytes and append them to the family's OPFS
+    record. Returns true when the segment's bytes were received, false
+    when the fetch was REFUSED (HTTP error) — the caller decides whether
+    that is a pause (bytes already accumulated) or a hard failure. */
+async function fetchSegmentInto(rec, seg, rangeHeaders, totalSeconds, isInit) {
+	let res;
+	try {
+		res = await fetch(seg.url, { credentials: 'include', cache: 'no-store', headers: rangeHeaders });
+	} catch {
+		res = await fetch(seg.url, { cache: 'no-store', headers: rangeHeaders });
+	}
+	if (!res.ok) return { ok: false, status: res.status };
+	// The FIRST segment is the init (ftyp+moov): a live muxer writes the
+	// moov's durations as zero, so the save would play but show "no
+	// length". It is buffered whole (it is small) and the stream's real
+	// duration is written into it before the bytes are appended — the same
+	// rule the worker's path applies.
+	if (isInit) {
+		const buf = await res.arrayBuffer();
+		const u8 = new Uint8Array(buf);
+		if (totalSeconds > 0) {
+			try {
+				const fmp4 = (typeof globalThis !== 'undefined' ? globalThis : window).PageVideoDlFmp4;
+				if (fmp4 && typeof fmp4.patchDuration === 'function') fmp4.patchDuration(u8, totalSeconds);
+			} catch { /* best-effort: the save still ships, just without a length */ }
+		}
+		if (u8.byteLength) appendStreamBytes(rec, u8);
+		return { ok: true, bytes: u8.byteLength };
+	}
+	if (res.body && typeof res.body.getReader === 'function') {
+		// Buffer the WHOLE segment before appending it: a mid-body failure
+		// (a dropped connection) must leave the record with that segment
+		// ABSENT, not partial — a resume re-fetches the segment, and a
+		// partial append would duplicate its bytes into the file. One
+		// segment buffered at a time is small (manifest segments are
+		// typically well under a few MB).
+		const reader = res.body.getReader();
+		const parts = [];
+		let segBytes = 0;
+		for (;;) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			if (value && value.byteLength) { parts.push(value); segBytes += value.byteLength; }
+		}
+		if (segBytes) {
+			const out = new Uint8Array(segBytes);
+			let off = 0;
+			for (const p of parts) { out.set(p, off); off += p.byteLength; }
+			appendStreamBytes(rec, out);
+		}
+		return { ok: true, bytes: segBytes };
+	}
+	const buf = await res.arrayBuffer();
+	if (buf.byteLength) appendStreamBytes(rec, new Uint8Array(buf));
+	return { ok: true, bytes: buf.byteLength };
+}
+
+/** Walk a segment plan, appending each segment's bytes to the family's
+    OPFS record. Resolves to { status, segmentsDone, bytes }:
+      - 'complete'  — every segment received (the record is ready to seal);
+      - 'paused'    — a segment was REFUSED after bytes were already
+                      accumulated (a token expiry: the record keeps them,
+                      the transfer stops, a resume continues from here);
+      - 'failed'    — a segment was refused with NOTHING received yet
+                      (the fallback chain still gets a chance).
+    `startSegment` is the number of segments already in the record (a
+    resume continues from there); `onProgress` reports (received, total). */
+async function accumulateSegments(rec, segments, startSegment, totalBytes, onProgress) {
+	const totalSeconds = (segments || []).reduce((n, s) => n + (Number(s && s.duration) || 0), 0);
+	let receivedSegments = startSegment;
+	let lastStatus = 0;
+	for (let i = 0; i < segments.length; i++) {
+		// A user cancel is FINAL: stop the walk at the next segment boundary
+		// (the record is torn down by the caller). A deliberate stop is never
+		// worked around — no resume follows a cancel.
+		if (rec.cancelled) break;
+		// A resume skips the segments already in the record.
+		if (i < startSegment) continue;
+		const seg = segments[i];
+		if (!seg || typeof seg.url !== 'string') continue;
+		const rangeHeaders = seg.initRange
+			? { Range: `bytes=${seg.initRange.start}-${seg.initRange.end}` }
+			: undefined;
+		const isInit = (i === 0);
+		const r = await fetchSegmentInto(rec, seg, rangeHeaders, totalSeconds, isInit);
+		if (!r.ok) {
+			lastStatus = r.status;
+			// A refused segment (a short-lived-token site 403s once its
+			// admission token expires mid-download). If we already have
+			// bytes, PAUSE: the record keeps them and a resume continues
+			// from here — forward progress across token lifetimes. Only a
+			// refusal with NOTHING received throws (the fallback chain
+			// still gets a chance).
+			if (rec.bytes > 0) {
+				console.warn(`[video-dl content] segment fetch refused (HTTP ${r.status}) after ${rec.bytes} byte(s) / ${receivedSegments} segment(s) — pausing the accumulation for a token refresh`);
+				break;
+			}
+			throw new Error(L('errSegFetchFailed', `Segment fetch failed: HTTP ${r.status}`, r.status));
+		}
+		receivedSegments++;
+		if (onProgress) onProgress(rec.bytes, totalBytes);
+	}
+	if (rec.cancelled) {
+		// A user cancel stopped the walk: the record is torn down by the
+		// caller. Report 'canceled' (NOT 'paused' — a cancel must never be
+		// mistaken for a token expiry awaiting a resume).
+		return { status: 'canceled', segmentsDone: receivedSegments, bytes: rec.bytes, lastStatus };
+	}
+	const complete = receivedSegments >= segments.length;
+	return { status: complete ? 'complete' : 'paused', segmentsDone: receivedSegments, bytes: rec.bytes, lastStatus };
+}
+
+/** Drive a tokenized page-context stream download through the family's
+    OPFS accumulation. The first call starts from segment 0; each resume
+    continues from the recorded segment count with a fresh segment plan
+    (the background rebuilt it with the fresh token). When the walk
+    completes, the record is sealed and saved through the background's
+    funnel; when it pauses (a token expiry), the record is kept and the
+    caller is told 'paused' so the background can wait for a refresh.
+
+    Returns { ok, status, segmentsDone, ... } — status is 'complete' when
+    the file has been saved, 'paused' when a token expiry stopped the
+    walk (the record keeps the bytes, awaiting a resume). */
+async function accumulateStreamPlan(plan, entry, familyKey) {
+	const segments = Array.isArray(plan && plan.segments) ? plan.segments : [];
+	if (!segments.length) {
+		return { ok: false, error: L('errNoSegments', 'The stream playlist has no segments.') };
+	}
+	const totalBytes = Number(plan.total) || 0;
+	const rec = streamAccumFor(familyKey, {
+		filename: String(plan.filename || 'video'),
+		mime: String(plan.mime || 'application/octet-stream'),
+		videoId: plan.videoId != null ? plan.videoId : null,
+		audioOnly: !!plan.audioOnly,
+		alsoAudio: !!plan.alsoAudio,
+		totalBytes,
+		entry,
+	});
+	rec.totalSegments = segments.length;
+	// Claim the record SYNCHRONOUSLY (before the first await below): a
+	// concurrent resumeStreamAccum that lands while this walk runs is answered
+	// 'walking' instead of spawning a SECOND walk over the same OPFS file
+	// (which would duplicate bytes). The finally below releases it on every
+	// exit path — including a seal failure, which would otherwise wedge the
+	// record 'walking' forever and deadlock later resumes.
+	rec.walking = true;
+	const report = entry ? makeProgressReporter(entry) : null;
+	const onProgress = report ? (received, total) => report(received, total || totalBytes) : null;
+	// A resume continues from the segments already in the record.
+	const startSegment = rec.segmentsDone;
+	console.log(`[video-dl content] stream accumulation [${familyKey}]: ${segments.length} segment(s), resuming from ${startSegment} -> "${plan.filename}"`);
+	let walk;
+	try {
+		try {
+			walk = await accumulateSegments(rec, segments, startSegment, totalBytes, onProgress);
+		} catch (e) {
+			// A hard failure with nothing received: the record is kept (so a
+			// later resume can still finish it) but the caller falls through.
+			console.warn(`[video-dl content] stream accumulation failed for [${familyKey}]: ${(e && e.message) || e}`);
+			return { ok: false, error: (e && e.message) || String(e), status: 'failed', segmentsDone: rec.segmentsDone };
+		}
+		rec.segmentsDone = walk.segmentsDone;
+		if (walk.status === 'canceled') {
+			// A user cancel stopped the walk: tear the record down (the OPFS
+			// file goes away — a deliberate stop keeps nothing) and report the
+			// cancel so the caller settles the row as canceled (never a resume).
+			console.log(`[video-dl content] stream accumulation [${familyKey}] canceled by the user at ${rec.segmentsDone} segment(s) — dropping the accumulation`);
+			await dropStreamAccum(familyKey);
+			return { ok: false, status: 'canceled', error: ERR_CANCELED, segmentsDone: rec.segmentsDone };
+		}
+		if (walk.status === 'paused') {
+			// A token expiry stopped the walk: the record keeps the bytes.
+			// Tell the caller 'paused' (NOT a failure) so the background
+			// waits for a token refresh instead of falling back / failing.
+			rec.state = 'paused';
+			return { ok: false, status: 'paused', segmentsDone: rec.segmentsDone, bytes: rec.bytes, error: L('errTokenPaused', 'The admission token expired mid-download — paused, awaiting a refresh.') };
+		}
+		// Complete: seal the record and save it through the background's funnel.
+		// (The record is deleted BEFORE saveCaptured, so the walking flag —
+		// released in the finally below — cannot let a resume start a second
+		// walk over a record that is already on its way to disk.)
+		rec.state = 'complete';
+		const sealed = await sealCapture(rec);
+		streamAccum.delete(familyKey);
+		const result = await saveCaptured(rec, sealed, rec.meta.mime, rec.meta.filename, entry, rec.meta.audioOnly, rec.meta.alsoAudio);
+		return { ok: true, status: 'complete', ...(result || {}) };
+	} finally {
+		// The walk (and, on the complete path, the seal/save) is over: a
+		// concurrent resume may now start a fresh walk. On the complete path
+		// the record is already deleted, so this only clears a kept record.
+		rec.walking = false;
+	}
+}
+
+/** Ship a worker-resolved segment plan: the segments are fetched in
+    the page context (option A — the identity a hotlink-gated CDN
+    accepts). A TOKENIZED plan (the background supplied a family key)
+    goes through the OPFS accumulation (token expiry pauses, a resume
+    continues — one final file); a plain plan streams straight to the
+    background over the usual chunk job (the job's save funnel —
+    folder, conflict, save-as, audio decode, history, sound — is the
+    background's, unchanged). */
+function shipSegments(plan, entry) {
+	const segments = Array.isArray(plan && plan.segments) ? plan.segments : [];
+	if (!segments.length) {
+		return Promise.reject(new Error(L('errNoSegments', 'The stream playlist has no segments.')));
+	}
+	const familyKey = (typeof plan.familyKey === 'string' && plan.familyKey) ? plan.familyKey : '';
+	if (familyKey) {
+		// Tokenized: the content script owns the OPFS accumulation.
+		console.log(`[video-dl content] page-context stream (tokenized): ${segments.length} segment(s) -> "${plan.filename}"`);
+		return accumulateStreamPlan(plan, entry, familyKey);
+	}
+	console.log(`[video-dl content] page-context stream: ${segments.length} segment(s) -> "${plan.filename}"`);
+	return shipViaPort(
+		segmentSlices(segments),
+		Number(plan.total) || 0,
+		String(plan.mime || 'application/octet-stream'),
+		String(plan.filename || 'video'),
+		plan.videoId != null ? plan.videoId : null,
+		!!plan.audioOnly, entry, !!plan.alsoAudio);
+}
+
 /** The plan's segments, in order, as an async iterable of byte
     chunks: each segment is fetched IN THE PAGE CONTEXT (the same
     identity as the player's own segment requests — the hotlink gate
@@ -363,13 +605,17 @@ async function fetchManifestText(url) {
     moov's durations as zero, so the save would play but show "no
     length". It is buffered whole (it is small) and the stream's real
     duration is written into it before the bytes ship — the same rule
-    the worker's path applies. */
+    the worker's path applies.
+
+    Used by the NON-tokenized page-context path (shipSegments above):
+    the bytes stream straight to the background's chunk job. A refused
+    segment after bytes were received stops the walk gracefully (the
+    chunk job completes with the partial stream). */
 async function* segmentSlices(segments) {
 	const totalSeconds = (segments || []).reduce((n, s) => n + (Number(s && s.duration) || 0), 0);
 	let didInit = false;
 	let yieldedBytes = 0;
 	let yieldedSegments = 0;
-	let lastStatus = 0;
 	for (const seg of segments) {
 		if (!seg || typeof seg.url !== 'string') continue;
 		const rangeHeaders = seg.initRange
@@ -382,7 +628,6 @@ async function* segmentSlices(segments) {
 			res = await fetch(seg.url, { cache: 'no-store', headers: rangeHeaders });
 		}
 		if (!res.ok) {
-			lastStatus = res.status;
 			// A refused segment (a short-lived-token site 403s once its
 			// admission token expires mid-download). If we already have
 			// bytes, STOP GRACEFULLY: the chunk job completes with the
@@ -422,26 +667,6 @@ async function* segmentSlices(segments) {
 			if (buf.byteLength) { yieldedBytes += buf.byteLength; yieldedSegments++; yield new Uint8Array(buf); }
 		}
 	}
-}
-
-/** Ship a worker-resolved segment plan: the segments are fetched in
-    the page context (option A — the identity a hotlink-gated CDN
-    accepts) and the bytes stream to the background over the usual
-    chunk job. The job's save funnel (folder, conflict, save-as, audio
-    decode, history, sound) is the background's, unchanged. */
-function shipSegments(plan, entry) {
-	const segments = Array.isArray(plan && plan.segments) ? plan.segments : [];
-	if (!segments.length) {
-		return Promise.reject(new Error(L('errNoSegments', 'The stream playlist has no segments.')));
-	}
-	console.log(`[video-dl content] page-context stream: ${segments.length} segment(s) -> "${plan.filename}"`);
-	return shipViaPort(
-		segmentSlices(segments),
-		Number(plan.total) || 0,
-		String(plan.mime || 'application/octet-stream'),
-		String(plan.filename || 'video'),
-		plan.videoId != null ? plan.videoId : null,
-		!!plan.audioOnly, entry, !!plan.alsoAudio);
 }
 
 /** Progress callback for the in-page fetch path: the content script
@@ -633,6 +858,13 @@ async function saveCaptured(rec, sealed, mime, filename, entry, audioOnly, alsoA
 				videoId: entry.id,
 				title: entry.title,
 				host: pageHost,
+				// The token family this accumulation belongs to (stream
+				// accumulations only — an MSE capture record has none):
+				// the background marks the family completed and settles
+				// the held downloadStream await when this save succeeds,
+				// so a walk that outlived the worker's resume wait still
+				// settles its row instead of hanging it forever.
+				familyKey: (rec && rec.familyKey) || null,
 			});
 			if (!vres || !vres.ok) {
 				throw new Error((vres && vres.error) || 'The capture save failed.');
@@ -1015,6 +1247,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 	if (msg.type === 'cancelDownload') {
 		const entry = msg.videoId != null ? videoState.get(msg.videoId) : null;
 		if (entry) entry.cancelRequested = true;
+		// A tokenized page-context stream accumulates in the content script's
+		// OPFS store (not a chunk job the background can hold): flag its
+		// accumulation record so the in-flight fetch walk stops at the next
+		// segment boundary. A deliberate stop is final — no resume follows.
+		try { cancelStreamAccumForVideo(msg.videoId); } catch { }
 		sendResponse({ ok: true });
 		return;
 	}
@@ -1067,14 +1304,57 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 	if (msg.type === 'streamSegments') {
 		// The worker resolved the manifest to a segment plan; the
 		// bytes are fetched HERE (the page's identity — a hotlink
-		// gate the worker's fetch fails passes) and shipped over the
-		// usual chunk job (the worker's save funnel is unchanged).
+		// gate the worker's fetch fails passes). A TOKENIZED plan
+		// (msg.familyKey) goes through the OPFS accumulation (a token
+		// expiry pauses, a resume continues — one final file); a plain
+		// plan streams over the usual chunk job (the worker's save
+		// funnel is unchanged).
 		if (siteBlocked) {
 			sendResponse({ ok: false, error: L('errBlockedSite', 'The extension is disabled on this site.') });
 			return;
 		}
 		const entry = (msg.videoId != null) ? videoState.get(msg.videoId) : undefined;
 		shipSegments(msg, entry)
+			.then((result) => sendResponse({ ok: true, ...(result || {}) }))
+			.catch((e) => sendResponse({ ok: false, error: (e && e.message) || String(e) }));
+		return true; // async response
+	}
+
+	if (msg.type === 'resumeStreamAccum') {
+		// The background observed the page re-admit with a FRESH admission
+		// token and rebuilt the segment plan (msg.segments — fresh URLs).
+		// Continue the family's OPFS accumulation from the segment count
+		// already recorded: forward progress across token lifetimes. When
+		// the walk completes the file is sealed and saved (one file); when
+		// it pauses again (the fresh token expired) the record is kept and
+		// 'paused' is reported so the background can wait for the next
+		// refresh.
+		if (siteBlocked) {
+			sendResponse({ ok: false, error: L('errBlockedSite', 'The extension is disabled on this site.') });
+			return;
+		}
+		const familyKey = (typeof msg.familyKey === 'string') ? msg.familyKey : '';
+		const rec = familyKey ? streamAccum.get(familyKey) : null;
+		if (!rec) {
+			// No accumulation for this family (it completed, was dropped, or
+			// never started here): nothing to resume.
+			sendResponse({ ok: false, error: 'no-accumulation', status: 'none' });
+			return;
+		}
+		if (rec.walking) {
+			// A walk is ALREADY in progress on this record: an earlier
+			// resume's walk outlived the background's wait (a production
+			// walk can run longer than the 60 s message window, so a later
+			// token refresh can arrive mid-walk). Answering 'walking' tells
+			// the background to keep the family armed and wait — starting a
+			// second walk here would duplicate bytes into the same file.
+			sendResponse({ ok: false, status: 'walking', segmentsDone: rec.segmentsDone });
+			return;
+		}
+		const entry = (msg.videoId != null) ? videoState.get(msg.videoId) : (rec.meta && rec.meta.entry);
+		// Merge the fresh plan into the record and continue the walk.
+		const plan = { segments: msg.segments, total: msg.total, mime: msg.mime, filename: msg.filename, videoId: msg.videoId, audioOnly: msg.audioOnly, alsoAudio: msg.alsoAudio };
+		accumulateStreamPlan(plan, entry, familyKey)
 			.then((result) => sendResponse({ ok: true, ...(result || {}) }))
 			.catch((e) => sendResponse({ ok: false, error: (e && e.message) || String(e) }));
 		return true; // async response

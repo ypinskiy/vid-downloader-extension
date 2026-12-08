@@ -31,6 +31,7 @@
 	"errFetchFailed": { "message": "Falló la solicitud: HTTP $1" },
 	"errManifestEmpty": { "message": "El manifiesto del flujo está vacío." },
 	"errNoSegments": { "message": "La lista de reproducción del flujo no tiene segmentos." },
+	"errTokenPaused": { "message": "El token de admisión caducó durante la descarga — en pausa, esperando una renovación." },
 	"errNoVariants": { "message": "El manifiesto no ofrece variantes de vídeo descargables." },
 	"errRedownload": { "message": "No se pudo volver a descargar: $1" },
 	"pauseNotActive": { "message": "Esta descarga no está activa." },

@@ -201,17 +201,13 @@
 			const lastExpByFamily = new Map();
 			const FAMILY_CAP = 64;
 
+			// The ONE family-key derivation (shared/jwt.js): origin + pathname
+			// with the detected token blanked out, so admissions that differ
+			// only in the token share a key — the same key the service worker's
+			// registry and the content script's OPFS accumulation use.
 			const familyKey = (url) => {
-				// origin + pathname with any detected token blanked out, so two
-				// admissions of the same shape (differing only in the token)
-				// share a key. Falls back to the raw URL if parsing fails.
-				try {
-					const u = new URL(String(url), 'https://x.invalid/');
-					const found = JWT.findTokenInUrl(String(url));
-					let path = u.pathname;
-					if (found && found.token) path = path.split(found.token).join('\u0000token\u0000');
-					return u.origin + path;
-				} catch { return String(url); }
+				if (typeof JWT.tokenFamilyKey === 'function') return JWT.tokenFamilyKey(url);
+				return String(url);
 			};
 
 			const noteToken = (url) => {

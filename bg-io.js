@@ -182,14 +182,29 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 		// settles (the object URL is tied to its registry).
 		console.log(`[video-dl bg] capture save requested: url="${msg.url}" filename="${msg.filename}" videoId=${msg.videoId != null ? msg.videoId : 'null'} size=${msg.size != null ? msg.size : 'unknown'}`);
 		(async () => {
-			sendResponse(await runDirectDownload(
+			const res = await runDirectDownload(
 				String(msg.url || ''), String(msg.filename || ''),
 				{
 					videoId: msg.videoId != null ? msg.videoId : null,
 					frameId: senderFrameId(sender),
 					tabId: (sender && sender.tab && sender.tab.id != null) ? sender.tab.id : null,
 					kind: 'video',
-				}));
+				});
+			// A token-family accumulation save (stream accumulation only —
+			// an MSE capture carries no familyKey): settle the family. A
+			// resume walk can outlive the worker's 60 s resume wait and save
+			// through this handler; the held downloadStream await (armed by
+			// the hold block) is ONLY released here otherwise — without this,
+			// the row would hang on "Cancel" forever after the save landed.
+			if (res && res.ok && msg.familyKey) {
+				const entry = tokenFamilyRegistry.get(msg.familyKey);
+				if (entry) {
+					entry.completed = true;
+					entry.paused = false;
+					resolveTokenFamilyCompletion(msg.familyKey);
+				}
+			}
+			sendResponse(res);
 		})();
 		return true; // async response
 	}
@@ -354,6 +369,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 					if (flag.abort) flag.abort(); // stop a pending fetch/read at once
 				}
 			}
+			// A tokenized page-context stream accumulates in the CONTENT
+			// SCRIPT's OPFS store, not a chunk job the background can hold:
+			// mark its token family cancelled so no token refresh resumes it,
+			// and settle the held downloadStream await so the row lands on
+			// "canceled" instead of hanging.
+			cancelTokenFamilyForVideo(videoId);
 		}
 		sendResponse({ ok: true });
 		return;
@@ -504,6 +525,36 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 						// user asked for.
 						if (result && isCancelMessage((result && result.error) || '')) {
 							throw new Error(result.error);
+						}
+						// A tokenized accumulation PAUSED on a token expiry:
+						// the content script's OPFS record keeps every byte,
+						// and a token refresh will resume it (forward progress
+						// from the recorded segment count). This is INTERMEDIATE,
+						// not a failure — do NOT fall back to the worker fetch
+						// (which would restart from segment 0 and produce a
+						// second partial file). Hold here until the family's
+						// accumulation completes, then settle.
+						if (result && result.status === 'paused' && plan.familyKey) {
+							markTokenFamilyPageContext(msg.manifestUrl);
+							const completion = armTokenFamilyCompletion(tokenFamilyKey(String(msg.manifestUrl || '')));
+							console.log(`[video-dl bg] page-context accumulation paused (token expiry) for ${plan.familyKey} — holding for a token refresh`);
+							await completion;
+							// The accumulation finished (a resume completed it,
+							// or it was cancelled / definitively failed). Settle
+							// the row from the family's final state.
+							const e = tokenFamilyRegistry.get(tokenFamilyKey(String(msg.manifestUrl || '')));
+							if (e && e.cancelled) {
+								// A user cancel stopped the accumulation: settle
+								// the row as canceled (never a resume).
+								throw new Error(ERR_CANCELED);
+							}
+							if (e && e.completed) {
+								pushDownloadState(frameId, videoId, { state: 'done', filename: e.filename });
+								sendResponse({ ok: true, filename: e.filename });
+							} else {
+								throw new Error(T('popDownloadFailed', 'Download failed'));
+							}
+							return;
 						}
 						console.warn(`[video-dl bg] page-context stream failed (${(result && result.error) || 'unknown'}) — falling back to the worker fetch`);
 					} catch (e) {
@@ -2237,6 +2288,38 @@ function registerTokenFamily(manifestUrl, record) {
 	}
 }
 
+/** Mark a family's download as running through the CONTENT SCRIPT's OPFS
+    accumulation (the tokenized page-context path). A token refresh then resumes
+    it by telling the content script to CONTINUE from its recorded segment count
+    (forward progress — one final file), instead of re-running the worker path
+    from segment 0. */
+function markTokenFamilyPageContext(manifestUrl) {
+	if (!JWT || typeof JWT.findTokenInUrl !== 'function') return;
+	const url = String(manifestUrl == null ? '' : manifestUrl);
+	if (!url) return;
+	if (!JWT.findTokenInUrl(url)) return;
+	const entry = tokenFamilyRegistry.get(tokenFamilyKey(url));
+	if (entry) entry.pageContext = true;
+}
+
+/** A user cancel arrived for a video: mark every token family it belongs to
+    CANCELLED so no later token refresh resumes it (a deliberate stop is final),
+    and settle the held downloadStream await so the row lands on "canceled"
+    instead of hanging. The content script's OPFS accumulation is stopped
+    separately (the popup also sends cancelDownload to the content script, which
+    flags its fetch walk). Identity-free: the family key is derived from the
+    manifest URL. */
+function cancelTokenFamilyForVideo(videoId) {
+	if (videoId == null) return;
+	for (const [key, entry] of tokenFamilyRegistry) {
+		if (entry.videoId === videoId) {
+			entry.cancelled = true;
+			entry.completed = true; // settle any held await as a final stop
+			resolveTokenFamilyCompletion(key);
+		}
+	}
+}
+
 /** Mark a family's download as failed (so a token refresh within the resume
     window can complete it). Identity-free: the family key is derived from the
     manifest URL, and the registry entry is replaced on each download anyway. */
@@ -2251,14 +2334,22 @@ function markTokenFamilyFailed(manifestUrl) {
 }
 
 /** Mark a family's download as COMPLETED (a token refresh must not resume a
-    download that already finished). */
+    download that already finished) AND settle any held await: a completed
+    family has nothing left to wait for, so the downloadStream hold block
+    must be released even when the completion came from a path that did not
+    go through the resume itself (e.g. an orphaned walk that outlived the
+    worker's resume wait and saved via the content script's saveCapture).
+    Safe with no waiter — armTokenFamilyCompletion/resolveTokenFamilyCompletion
+    are both no-ops when nothing is armed. */
 function markTokenFamilyCompleted(manifestUrl) {
 	if (!JWT || typeof JWT.findTokenInUrl !== 'function') return;
 	const url = String(manifestUrl == null ? '' : manifestUrl);
 	if (!url) return;
 	if (!JWT.findTokenInUrl(url)) return;
-	const entry = tokenFamilyRegistry.get(tokenFamilyKey(url));
+	const key = tokenFamilyKey(url);
+	const entry = tokenFamilyRegistry.get(key);
 	if (entry) entry.completed = true;
+	resolveTokenFamilyCompletion(key);
 }
 
 /** A token refresh was observed for a URL family. Decide whether to resume an
@@ -2292,6 +2383,18 @@ function handleTokenRefresh(msg, sender) {
 	entry.resumeAttempts = (entry.resumeAttempts || 0) + 1;
 	entry.lastFailedAt = Date.now();
 	console.log(`[video-dl bg] token refresh resume: retrying "${entry.filename}" for ${key} with a fresh token (attempt ${entry.resumeAttempts}/${TOKEN_RESUME_MAX_ATTEMPTS})`);
+	// A page-context family resumes through the CONTENT SCRIPT's OPFS
+	// accumulation: the worker rebuilds the segment plan with the fresh token
+	// and tells the content script to CONTINUE from its recorded segment count
+	// — forward progress across token lifetimes, so the download lands as ONE
+	// file. Any other family resumes through the worker path (re-run from
+	// segment 0 — the rare case, no page to re-admit from).
+	if (entry.pageContext) {
+		resumeTokenFamilyAccum(key, entry, url).catch((e) => {
+			console.warn(`[video-dl bg] token refresh resume (accumulation) failed for ${key}:`, (e && e.message) || e);
+		});
+		return;
+	}
 	// Resume in the background: re-run the stream pipeline with the fresh
 	// manifest URL. The save funnel (folder, conflict, save-as, audio,
 	// history, notification, sound) is the background's, unchanged. The
@@ -2301,6 +2404,110 @@ function handleTokenRefresh(msg, sender) {
 	resumeTokenFamilyDownload(key, entry, url).catch((e) => {
 		console.warn(`[video-dl bg] token refresh resume failed for ${key}:`, (e && e.message) || e);
 	});
+}
+
+/** Resume a tokenized page-context accumulation with a fresh admission token.
+    The worker rebuilds the segment plan from the fresh manifest URL (its text
+    fetched through the PAGE's context, so a hotlink gate passes), then tells the
+    content script to CONTINUE its OPFS accumulation from the recorded segment
+    count. This is the forward-progress path: each resume adds the segments the
+    previous token lifetime could not fetch, so a download that outlives its
+    token lands as ONE complete file.
+
+    When the accumulation completes, the content script seals + saves it (through
+    the background's save funnel) and the family is marked completed; the
+    downloadStream handler's held await is resolved so the popup's row settles. */
+async function resumeTokenFamilyAccum(key, entry, freshManifestUrl) {
+	const manifestUrl = String(freshManifestUrl || entry.manifestUrl || '');
+	const tabId = entry.tabId != null ? entry.tabId : null;
+	const frameId = (typeof entry.frameId === 'number') ? entry.frameId : 0;
+	if (!pageReachable(tabId)) {
+		// The page is gone: the accumulation cannot continue here. Fall back to
+		// the worker path (restart from segment 0) so the download still has a
+		// chance — the rare case, but never lose the download.
+		console.warn(`[video-dl bg] token refresh resume: page unreachable for ${key} — falling back to the worker path`);
+		return resumeTokenFamilyDownload(key, entry, manifestUrl);
+	}
+	const cancelFlag = makeCancelFlag();
+	if (entry.videoId != null) bgFetchByVideo.set(entry.videoId, cancelFlag);
+	try {
+		// Rebuild the segment plan with the fresh token. The manifest text is
+		// fetched through the PAGE's context (its identity passes a hotlink
+		// gate); the plan's segment URLs inherit the fresh token from the path.
+		const fetchText = async (u) => {
+			if (cancelFlag.cancelled) throw new Error(ERR_CANCELED);
+			const r = await fetchManifestTextViaPage(tabId, frameId, u);
+			if (!r || !r.ok || typeof r.text !== 'string') {
+				throw new Error((r && r.error) || 'The page could not fetch the manifest');
+			}
+			return r.text;
+		};
+		const { segments, total } = await buildStreamPlan({
+			manifestUrl,
+			variantWanted: entry.variant,
+			fetchText,
+		});
+		console.log(`[video-dl bg] token refresh resume (accumulation): "${manifestUrl}" -> ${segments.length} segment(s) -> "${entry.filename}"`);
+		// Tell the content script to continue its accumulation. It appends from
+		// the recorded segment count and saves when complete.
+		const result = await new Promise((resolve) => {
+			let done = false;
+			const finish = (r) => { if (!done) { done = true; resolve(r || { ok: false, error: 'no response' }); } };
+			const timer = setTimeout(() => finish({ ok: false, error: 'timeout waiting for the page' }), 60000);
+			try {
+				chrome.tabs.sendMessage(tabId, {
+					type: 'resumeStreamAccum',
+					familyKey: key,
+					segments,
+					total,
+					mime: /\.(ts)(\?|#|$)/i.test(String((segments[0] && segments[0].url) || '')) ? 'video/mp2t' : 'video/mp4',
+					filename: entry.filename,
+					videoId: entry.videoId != null ? entry.videoId : null,
+					audioOnly: !!entry.audioOnly,
+					alsoAudio: !!entry.alsoAudio,
+				}, { frameId })
+					.then((resp) => { clearTimeout(timer); finish(resp); })
+					.catch((e) => { clearTimeout(timer); finish({ ok: false, error: (e && e.message) || String(e) }); });
+			} catch (e) {
+				clearTimeout(timer);
+				finish({ ok: false, error: (e && e.message) || String(e) });
+			}
+		});
+		const e2 = tokenFamilyRegistry.get(key);
+		if (result && result.ok && result.status === 'complete') {
+			// The accumulation completed and was saved: mark the family
+			// completed and settle the held downloadStream await.
+			if (e2) { e2.completed = true; e2.paused = false; }
+			pushDownloadState(frameId, entry.videoId != null ? entry.videoId : null, { state: 'done', filename: (result && result.filename) || entry.filename });
+			resolveTokenFamilyCompletion(key);
+			return result;
+		}
+		if (result && result.status === 'paused') {
+			// Paused again (the fresh token expired): keep the accumulation,
+			// wait for the next refresh. The held await stays pending.
+			if (e2) e2.paused = true;
+			console.log(`[video-dl bg] token refresh resume (accumulation): paused again for ${key} at ${result.segmentsDone} segment(s) — awaiting the next refresh`);
+			return result;
+		}
+		if (result && result.status === 'walking') {
+			// The content script is ALREADY walking this record: an earlier
+			// resume's walk outlived this wait (a production walk can run
+			// longer than the 60 s message window, so a later refresh can
+			// arrive mid-walk). Do NOT start a second walk against the same
+			// OPFS record — it would duplicate bytes into the file. Keep the
+			// family armed and wait: the in-progress walk settles the family
+			// through its own save (the saveCapture handler marks it
+			// completed and resolves the held await).
+			console.log(`[video-dl bg] token refresh resume (accumulation): content script already walking ${key} — keeping the wait, no second walk`);
+			return result;
+		}
+		// A hard failure: leave the family incomplete so the next refresh can
+		// try again (within the budget).
+		console.warn(`[video-dl bg] token refresh resume (accumulation) failed for ${key}: ${(result && result.error) || 'unknown'}`);
+		return result;
+	} finally {
+		if (entry.videoId != null) deleteIfCurrent(bgFetchByVideo, entry.videoId, cancelFlag);
+	}
 }
 
 /** Re-run a stream download with a fresh manifest URL (a token refresh). The

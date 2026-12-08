@@ -314,6 +314,45 @@ function makeTokenExpiryHls(dir, hlsDir) {
 	].join('\n'));
 }
 
+/* The token-ADMISSION fixture (26-token-expiry accumulation test): a
+   ~31.5 s walk across MANY token lifetimes — the stream the accumulation
+   resume must walk to completion across 2-3 token expiries. A dedicated
+   20 s A/V source (the shared 3 s clip is too short: the walk alone takes
+   ~31.5 s with the server's 1.5 s admission delay per segment), fragmented
+   into ~1 s fMP4 fragments. The /tokenadmit endpoint serves these with a
+   JWT admission token that expires every ~10 s, echoing the token into
+   the init + segment URLs and pausing each response by 1.5 s. The page
+   (tokenadmit.html) re-admits and re-fetches the manifest URL with the
+   fresh token on an interval, which is what the hook observes as the
+   token refresh and the resume keys off. */
+function makeTokenAdmit(dir) {
+	fs.mkdirSync(dir, { recursive: true });
+	// A dedicated 20 s A/V source — the shared 3 s clip is too short: the
+	// walk alone takes ~31.5 s (init + ~20 segments x the server's 1.5 s
+	// admission delay), so the token (10 s lifetime) MUST expire 2-3 times
+	// mid-walk. rate 15 with -g 15 (one keyframe per second) yields ~20
+	// fragments of ~1 s each from the makeMse pattern's fragmenting flags.
+	const src = path.join(dir, 'src20.mp4');
+	makeMp4(src, { audio: true, duration: 20, size: '640x360', rate: 15 });
+	// Fragmented MP4 (muxed A/V) — the makeMse pattern: the accumulation
+	// walk's expected output is exactly init + every segment, in order.
+	const frag = path.join(dir, 'frag.mp4');
+	run('ffmpeg', [
+		'-y', '-i', src,
+		'-c', 'copy',
+		'-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+		frag,
+	]);
+	const { init, frags } = splitFmp4(fs.readFileSync(frag));
+	fs.writeFileSync(path.join(dir, 'init.mp4'), init);
+	// The server maps /tokenadmit/seg/<i> -> seg<i>.m4s and counts the
+	// playlist's segments from the /^seg\d+\.m4s$/ files on disk — NO
+	// hyphen, and the manifest is dynamic (NOT a fixture file).
+	frags.forEach((f, i) => fs.writeFileSync(path.join(dir, `seg${i}.m4s`), f));
+	fs.rmSync(src);
+	fs.rmSync(frag);
+}
+
 function makePages(A) {
 	const pages = path.join(A, 'pages');
 	fs.mkdirSync(pages, { recursive: true });
@@ -571,6 +610,58 @@ function makePages(A) {
 		<h1>Short-lived token stream</h1>
 		<video id="v1" controls preload="none" src="/tokenexpiry/master.m3u8" width="360"></video>`);
 
+	// The "JWT admission token expires mid-download" case: a fMP4-over-HLS
+	// stream whose URL carries a short-lived JWT admission token (?tk=...).
+	// The token expires ~10 s after each admission; the server then 403s
+	// every gated request (manifest AND segments) until the page RE-ADMITs
+	// (~14 s) and the fresh token is minted. The extension's token-family
+	// accumulation must ride out 2-3 expiries and still land ONE complete
+	// file.
+	//
+	// The page drives the token lifecycle itself (a real player re-admits
+	// on a timer): admit -> fetch the manifest with ?tk=<token> -> the
+	// <video> src is set ONCE (the popup reads video.src for the manifest
+	// URL) -> every ~14 s re-admit and re-fetch the manifest so the MAIN-
+	// world hook sees a FRESH token (exp changed) and the worker resumes
+	// the family. The manifest fetch MUST use an ABSOLUTE URL: the hook's
+	// family key resolves relative URLs against a placeholder origin, so
+	// a relative fetch would key differently from the popup's absolute
+	// video.src and the resume would find no entry.
+	write('tokenadmit.html', 'Token admission video page', `
+		<h1>Short-lived JWT admission stream</h1>
+		<video id="v1" controls preload="none" width="360"></video>
+		<script>
+			const v = document.getElementById('v1');
+			let admitted = false;
+			async function admit() {
+				const res = await fetch('/tokenadmit/admit?ttl=10');
+				return (await res.json()).token;
+			}
+			async function manifestUrl(tk) {
+				// ABSOLUTE origin + path: the family key is derived from the
+				// popup's video.src (absolute) and must match.
+				return location.origin + '/tokenadmit/master.m3u8?tk=' + encodeURIComponent(tk);
+			}
+			async function refreshManifest() {
+				const tk = await admit();
+				// A plain fetch (not a Request object) with an absolute URL:
+				// the MAIN-world hook observes it, sees the fresh exp, and
+				// posts the refresh the worker needs to resume.
+				await fetch(await manifestUrl(tk));
+			}
+			admit().then(async (tk) => {
+				// The <video> src: the ABSOLUTE manifest URL with the CURRENT
+				// token. The player has preload="none" and never fetches it —
+				// the popup reads it as the row's manifest source.
+				v.src = await manifestUrl(tk);
+				admitted = true;
+				// The re-admit timer: a real player re-admits while the page
+				// is open; each re-admit mints a fresh exp, which is what
+				// triggers the extension's family resume.
+				setInterval(() => { refreshManifest().catch(() => {}); }, 14000);
+			}).catch(() => {});
+		</script>`);
+
 	// The server FORCES its own name: /cd serves the file's bytes under a
 	// Content-Disposition header ("server-forced-name.mp4"). The page's
 	// own title is the name the extension must pin and land on disk
@@ -790,6 +881,15 @@ export function generateMedia({ force = false } = {}) {
 	if (force || need(path.join(tokenExpiry, 'master.m3u8'))) {
 		fs.rmSync(tokenExpiry, { recursive: true, force: true });
 		makeTokenExpiryHls(tokenExpiry, hls);
+	}
+	// The token-ADMISSION case (26-token-expiry accumulation test): a
+	// dedicated ~31.5 s walk across many 10 s token lifetimes. init.mp4 +
+	// seg<i>.m4s on disk; the /tokenadmit endpoint serves them with the
+	// JWT admission token (the manifest itself is DYNAMIC — not a file).
+	const tokenAdmit = path.join(A, 'tokenadmit');
+	if (force || need(path.join(tokenAdmit, 'init.mp4')) || !fs.existsSync(path.join(tokenAdmit, 'seg0.m4s'))) {
+		fs.rmSync(tokenAdmit, { recursive: true, force: true });
+		makeTokenAdmit(tokenAdmit);
 	}
 	// Gated copies (the hotlink / header gates): the same bytes under the
 	// gated paths — the pages reference only the gated URLs.

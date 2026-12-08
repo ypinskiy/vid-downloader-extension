@@ -31,6 +31,7 @@
 	"errFetchFailed": { "message": "フェッチ失敗: HTTP $1" },
 	"errManifestEmpty": { "message": "ストリームマニフェストが空です。" },
 	"errNoSegments": { "message": "ストリームプレイリストにセグメントがありません。" },
+	"errTokenPaused": { "message": "承認トークンがダウンロードの途中で期限切れになりました — 一時停止中、更新を待っています。" },
 	"errNoVariants": { "message": "マニフェストがダウンロード可能な動画バリアントを提供しません。" },
 	"errRedownload": { "message": "再ダウンロードできませんでした: $1" },
 	"pauseNotActive": { "message": "このダウンロードはアクティブではありません。" },

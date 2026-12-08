@@ -31,6 +31,7 @@
 	"errFetchFailed": { "message": "Abruf fehlgeschlagen: HTTP $1" },
 	"errManifestEmpty": { "message": "Das Stream-Manifest ist leer." },
 	"errNoSegments": { "message": "Die Stream-Playlist hat keine Segmente." },
+	"errTokenPaused": { "message": "Das Admission-Token ist während des Downloads abgelaufen — pausiert, warte auf Erneuerung." },
 	"errNoVariants": { "message": "Das Manifest bietet keine herunterladbaren Video-Varianten." },
 	"errRedownload": { "message": "Erneuter Download nicht möglich: $1" },
 	"pauseNotActive": { "message": "Dieser Download ist nicht aktiv." },

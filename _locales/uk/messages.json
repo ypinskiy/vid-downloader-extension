@@ -31,6 +31,7 @@
 	"errFetchFailed": { "message": "Не вдалося отримати: HTTP $1" },
 	"errManifestEmpty": { "message": "Маніфест потоку порожній." },
 	"errNoSegments": { "message": "У плейлісті потоку немає сегментів." },
+	"errTokenPaused": { "message": "Токен допуску закінчився під час завантаження — призупинено, очікування оновлення." },
 	"errNoVariants": { "message": "Маніфест не пропонує жодного завантажувального варіанту відео." },
 	"errRedownload": { "message": "Не вдалося завантажити знову: $1" },
 	"pauseNotActive": { "message": "Це завантаження не активне." },

@@ -31,6 +31,7 @@
 	"errFetchFailed": { "message": "Échec de la requête : HTTP $1" },
 	"errManifestEmpty": { "message": "Le manifeste du flux est vide." },
 	"errNoSegments": { "message": "La liste de diffusion du flux ne contient aucun segment." },
+	"errTokenPaused": { "message": "Le jeton d'admission a expiré en cours de téléchargement — en pause, en attente d'un renouvellement." },
 	"errNoVariants": { "message": "Le manifeste ne propose aucune variante vidéo téléchargeable." },
 	"errRedownload": { "message": "Impossibilité de retélécharger : $1" },
 	"pauseNotActive": { "message": "Ce téléchargement n'est pas actif." },

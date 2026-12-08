@@ -31,6 +31,7 @@
 	"errFetchFailed": { "message": "Fetch failed: HTTP $1" },
 	"errManifestEmpty": { "message": "The stream manifest is empty." },
 	"errNoSegments": { "message": "The stream playlist has no segments." },
+	"errTokenPaused": { "message": "The admission token expired mid-download — paused, awaiting a refresh." },
 	"errNoVariants": { "message": "The manifest offers no downloadable video variants." },
 	"errRedownload": { "message": "Could not re-download: $1" },
 	"pauseNotActive": { "message": "This download is not active." },

@@ -113,26 +113,58 @@ const frameCounts = new Map();
    site whose player never re-admits simply never triggers a resume, and the
    partial-save path is what the user gets there. */
 const JWT = (typeof globalThis !== 'undefined' ? globalThis : self).PageVideoDlJwt || null;
-/** family key -> { manifestUrl, filename, variant, audioOnly, alsoAudio, tabId, frameId, videoId, lastFailedAt, resumeAttempts } */
+/** family key -> { manifestUrl, filename, variant, audioOnly, alsoAudio, tabId, frameId, videoId, lastFailedAt, resumeAttempts, completed, cancelled, pageContext, paused, completion }
+    - pageContext: the download runs through the CONTENT SCRIPT's OPFS accumulation
+      (the tokenized page-context path). A token refresh then resumes it by telling
+      the content script to CONTINUE from its recorded segment count — forward
+      progress across token lifetimes, so the download lands as ONE file.
+    - paused: the content-script accumulation stopped on a token expiry, awaiting
+      a refresh. completion: { promise, resolve } the downloadStream handler awaits
+      so the popup's row settles when the accumulation finally finishes. */
 const tokenFamilyRegistry = new Map();
 const TOKEN_FAMILY_CAP = 64;
 /** How many token-refresh resumes a single family may attempt (bounded so a
-   pathological re-admit loop cannot spin forever). */
-const TOKEN_RESUME_MAX_ATTEMPTS = 3;
+   pathological re-admit loop cannot spin forever). With forward-progress resume
+   each resume makes REAL progress (the accumulation continues from the recorded
+   segment count), so this is a safety net, not the primary stop condition — the
+   download completes on its own once every segment is received. Set generously
+   so a legitimate large/slow download is never cut short (a 784 MB stream at
+   ~1.5 MB/s needs ~2-3 token lifetimes; a slower connection needs more). */
+const TOKEN_RESUME_MAX_ATTEMPTS = 24;
 
 /** The family key for a URL: origin + pathname with any detected admission
-   token blanked out, so admissions that differ only in the token share a key.
-   Falls back to the raw URL string when parsing fails. */
+    token blanked out, so admissions that differ only in the token share a key.
+    The derivation itself lives in shared/jwt.js (the ONE place that knows how to
+    find and read such a token) — this delegates to it so the worker and the
+    content script always compute the SAME key. Falls back to the raw URL string
+    when the module is unavailable. */
 function tokenFamilyKey(url) {
-	if (!JWT || typeof JWT.findTokenInUrl !== 'function') return String(url == null ? '' : url);
-	try {
-		const u = new URL(String(url), 'https://x.invalid/');
-		const found = JWT.findTokenInUrl(String(url));
-		let path = u.pathname;
-		if (found && found.token) path = path.split(found.token).join('\u0000token\u0000');
-		return u.origin + path;
-	} catch {
-		return String(url == null ? '' : url);
+	if (JWT && typeof JWT.tokenFamilyKey === 'function') return JWT.tokenFamilyKey(url);
+	return String(url == null ? '' : url);
+}
+
+/** Attach a completion waiter to a family's registry entry: the downloadStream
+    handler awaits `entry.completion.promise`, which resolves when the family's
+    accumulation finishes (a resume completed it). Idempotent per entry — a later
+    call replaces the waiter (the newest await wins). Returns the promise. */
+function armTokenFamilyCompletion(key) {
+	const entry = tokenFamilyRegistry.get(key);
+	if (!entry) return Promise.resolve(null);
+	let resolve;
+	const promise = new Promise((r) => { resolve = r; });
+	entry.completion = { promise, resolve };
+	return promise;
+}
+
+/** Resolve a family's completion waiter (the accumulation finished — the
+    download is done or definitively failed). Safe to call when there is no
+    waiter (the downloadStream handler already settled). */
+function resolveTokenFamilyCompletion(key) {
+	const entry = tokenFamilyRegistry.get(key);
+	if (entry && entry.completion && entry.completion.resolve) {
+		const r = entry.completion.resolve;
+		entry.completion = null;
+		try { r(); } catch { }
 	}
 }
 

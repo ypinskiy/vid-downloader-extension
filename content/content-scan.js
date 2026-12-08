@@ -606,6 +606,7 @@ function setSiteBlocked(blocked) {
 		cancelShadowWalk(); // the periodic re-walk is cancelled outright on a blocked site
 		try { window.removeEventListener('message', onMseMessage); } catch { }
 		teardownAllCaptures().catch(() => { });
+		teardownAllStreamAccum().catch(() => { });
 		for (const entry of videoState.values()) cancelThumbWait(entry);
 		videoState.clear();
 		// Clear the badge in case the startup notification got there

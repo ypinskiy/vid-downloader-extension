@@ -224,7 +224,24 @@
 		return original;
 	}
 
-	globalThis.PageVideoDlJwt = {
+	/** The family key for a URL: origin + pathname with any detected
+	    admission token blanked out, so admissions that differ only in the
+	    token share a key. This is the ONE derivation, used by every realm
+	    that keys a download by token family (the service worker's registry,
+	    the content script's OPFS accumulation), so they always agree on the
+	    key. Falls back to the raw URL string when parsing fails. */
+	function tokenFamilyKey(url) {
+		try {
+			const u = new URL(String(url), 'https://x.invalid/');
+			const found = findTokenInUrl(String(url));
+			let path = u.pathname;
+			if (found && found.token) path = path.split(found.token).join('\u0000token\u0000');
+			return u.origin + path;
+		} catch {
+			return String(url == null ? '' : url);
+		}
+	}
+	const JWT = globalThis.PageVideoDlJwt = {
 		b64urlToText,
 		decodeJwtPayload,
 		isAdmissionPayload,
@@ -232,5 +249,6 @@
 		findTokenInUrl,
 		tokenTiming,
 		swapTokenInUrl,
+		tokenFamilyKey,
 	};
 })();

@@ -1264,9 +1264,15 @@ function shipSegmentsViaPage(tabId, frameId, plan, death) {
 /** Resolve the stream to a segment plan the CONTENT SCRIPT can fetch:
     manifest text (page context) -> parse -> variant -> plan. Returns
     the ship plan ({ segments, total, mime, filename, videoId,
-    audioOnly, alsoAudio }); throws when the page path cannot produce
-    it (the caller then falls back to the worker fetch, unless the user
-    canceled). */
+    audioOnly, alsoAudio, familyKey }); throws when the page path cannot
+    produce it (the caller then falls back to the worker fetch, unless the
+    user canceled).
+
+    `familyKey` is set ONLY when the manifest URL carries a short-lived
+    admission token: it tells the content script to route this plan through
+    the OPFS accumulation (a token expiry pauses, a resume continues from
+    the recorded segment count — one final file). A plain URL has no family,
+    so the plan keeps streaming straight to the chunk job. */
 async function downloadStreamViaPage(tabId, frameId, msg, cancelFlag) {
 	const manifestUrl = String(msg.manifestUrl || '');
 	// The path's text fetcher: the PAGE fetches (its identity passes a
@@ -1294,7 +1300,15 @@ async function downloadStreamViaPage(tabId, frameId, msg, cancelFlag) {
 	if (/\.(ts)(\?|#|$)/i.test(firstSeg) && !/\.ts$/i.test(filename)) {
 		filename = NAMING.swapExtension(filename, 'ts', 'video');
 	}
-	console.log(`[video-dl bg] page-context stream plan: "${manifestUrl}" -> ${segments.length} segment(s) (tab ${tabId} / frame ${frameId}) -> "${filename}"`);
+	// The token family key, set ONLY when the manifest URL carries a
+	// short-lived admission token (tokenFamilyKey falls back to the raw URL
+	// for a plain URL, but registerTokenFamily skips those — so we gate on
+	// the token actually being present). The content script routes a
+	// family-keyed plan through the OPFS accumulation.
+	const familyKey = (JWT && typeof JWT.findTokenInUrl === 'function' && JWT.findTokenInUrl(manifestUrl))
+		? tokenFamilyKey(manifestUrl)
+		: '';
+	console.log(`[video-dl bg] page-context stream plan: "${manifestUrl}" -> ${segments.length} segment(s) (tab ${tabId} / frame ${frameId}) -> "${filename}"${familyKey ? ` family=${familyKey}` : ''}`);
 	return {
 		segments,
 		total,
@@ -1305,6 +1319,7 @@ async function downloadStreamViaPage(tabId, frameId, msg, cancelFlag) {
 		videoId: msg.videoId != null ? msg.videoId : null,
 		audioOnly: !!msg.audioOnly,
 		alsoAudio: !!msg.alsoAudio,
+		familyKey,
 	};
 }
 

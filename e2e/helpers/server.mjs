@@ -26,6 +26,15 @@
      token expired mid-download" case: a download that outlives the token
      gets a partial file, not a total loss. The counter lives in the same
      shared state file as /flaky so the test process can arm it.
+   - /tokenadmit/{admit,master.m3u8,init,seg/N} — the thotsauce case as a
+     fixture: /admit mints a fake JWT with a short `exp`; the manifest,
+     the fMP4 init (#EXT-X-MAP) and the segments are ALL gated on one `tk`
+     token (the family's shape — one token authenticates the whole URL
+     family). The tokenadmit.html player re-admits on a timer and
+     re-fetches the manifest URL with the fresh tk. Every gated request is
+     checked at ARRIVAL and 403s are counted to the shared state file
+     (admit403 / admit403Log) so a test can prove the token really
+     EXPIRED mid-stream.
    - /status — JSON of the last observed counter file. */
 import http from 'node:http';
 import fs from 'node:fs';
@@ -91,6 +100,67 @@ function logGateHit(stateFile, entry) {
 	} catch { /* a log failure must never break a request */ }
 }
 
+/* ---------- token-admission JWT fixtures ----------
+   The /tokenadmit/* endpoints mint a FAKE admission JWT whose payload
+   carries a short `exp` (seconds since the epoch). The token is not
+   cryptographically signed (the fixture never verifies a signature — it
+   only checks `exp`), but it is shaped like a real JWT so the extension's
+   detector sees the same structure it sees on the real site: three
+   dot-separated base64url parts, the payload decoding to JSON with a
+   numeric `exp`. Each part is >= 8 base64url characters, which is the
+   minimum the detector's payload scan tolerates. */
+
+/** Mint a fake admission JWT valid for `ttlSec` seconds. Returns a
+    three-part base64url string with `exp` = now + ttl. */
+function mintAdmissionToken(ttlSec) {
+	const now = Math.floor(Date.now() / 1000);
+	const b64url = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+	const header = b64url({ alg: 'none', typ: 'JWT' });
+	const payload = b64url({ iat: now, exp: now + Math.max(1, ttlSec | 0) });
+	// A dummy signature part: >= 8 base64url chars so the detector's
+	// three-part shape check passes (it never verifies the signature).
+	return `${header}.${payload}.c2lnbmF0dXJlLXRlc3Q`;
+}
+
+/** True when `tk` is a well-formed admission JWT whose `exp` is still in
+    the future. Garbage (wrong part count, unparseable payload, no numeric
+    exp) is false — a malformed token is refused like an expired one. */
+function admissionTokenValid(tk) {
+	if (typeof tk !== 'string') return false;
+	const parts = tk.split('.');
+	if (parts.length !== 3) return false;
+	try {
+		const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+		return typeof payload.exp === 'number' && payload.exp > Date.now() / 1000;
+	} catch {
+		return false;
+	}
+}
+
+/** Count one token-gated 403 under /tokenadmit/* in the shared state file
+    (admit403 = count, admit403Log = capped entries), the same read-merge-
+    write pattern /denied uses. `kind` is manifest / init / seg so a test
+    can prove the token actually EXPIRED mid-stream (a 403 on a segment
+    fetch after bytes had already arrived), not just on the first probe. */
+function logAdmit403(stateFile, kind) {
+	try {
+		let st = { admit403: 0, admit403Log: [] };
+		if (fs.existsSync(stateFile)) st = { ...st, ...JSON.parse(fs.readFileSync(stateFile, 'utf8')) };
+		if (!Array.isArray(st.admit403Log)) st.admit403Log = [];
+		st.admit403 = (st.admit403 || 0) + 1;
+		st.admit403Log.push({ kind, at: Date.now() });
+		if (st.admit403Log.length > 40) st.admit403Log = st.admit403Log.slice(-40);
+		fs.writeFileSync(stateFile, JSON.stringify(st));
+	} catch { /* a log failure must never break a request */ }
+}
+
+/** The per-request fetch delay (ms) for the /tokenadmit/ init + segment
+    endpoints: a slow stream so a download genuinely outlives the ~10 s
+    token and the expiry lands mid-transfer. The walk is N segments x this
+    delay; with the fixture page's ~14 s re-admit cadence that yields 2-3
+    pause/resume cycles per download. */
+const ADMIT_DELAY_MS = 1500;
+
 /** Serve assets/<dir>/<rel> through an access gate: `allowed(req)` is
     true for the page's own identity (its Referer / a custom header),
     false for a bare extension-context fetch. A refused request is a 403
@@ -151,6 +221,81 @@ export function startServer({ assetsDir, stateFile, port = 0 }) {
 				return send(403, 'Forbidden', { 'Content-Type': 'text/plain' });
 			}
 			if (u.pathname === '/gone') return send(404, 'Not Found', { 'Content-Type': 'text/plain' });
+
+			// Token-admission endpoints (the 26-token-expiry accumulation
+			// test): a fake admission JWT minted with a short `exp`, a
+			// manifest gated on it, an fMP4 init, and segments that
+			// inherit the same token (the family's shape — one token
+			// authenticates the whole URL family). The tokenadmit.html
+			// player re-admits on a timer and re-fetches the manifest URL
+			// with the fresh tk — what the extension's token observation
+			// picks up as a refresh. Requests are checked at ARRIVAL (a
+			// request that arrives while the token is still valid
+			// succeeds even if its response is delayed), so the
+			// accumulation pause lands cleanly on the first post-expiry
+			// request.
+			if (u.pathname === '/tokenadmit/admit') {
+				const ttl = Number(u.searchParams.get('ttl') || 10);
+				res.writeHead(200, {
+					'Content-Type': 'application/json',
+					'Access-Control-Allow-Origin': '*',
+					'Cache-Control': 'no-store',
+				});
+				return res.end(JSON.stringify({ token: mintAdmissionToken(ttl) }));
+			}
+			const admitMatch = u.pathname.match(/^\/tokenadmit\/(master\.m3u8|init|seg\/(\d+))$/);
+			if (admitMatch) {
+				const tk = u.searchParams.get('tk') || '';
+				if (!admissionTokenValid(tk)) {
+					logAdmit403(stateFile, admitMatch[1] === 'init' ? 'init' : (admitMatch[2] != null ? 'seg' : 'manifest'));
+					res.writeHead(403, { 'Access-Control-Allow-Origin': '*' });
+					return res.end('Forbidden');
+				}
+				if (admitMatch[1] === 'master.m3u8') {
+					// The segment count comes from the generated fixtures
+					// on disk (init.mp4 + seg<N>.m4s), not a query param —
+					// the fixture is what the test asserts the saved bytes
+					// against. The init (#EXT-X-MAP) leads the stream.
+					const dir = path.join(assetsDir, 'tokenadmit');
+					let segCount = 0;
+					try {
+						segCount = fs.readdirSync(dir).filter((f) => /^seg\d+\.m4s$/.test(f)).length;
+					} catch { /* missing dir: an empty playlist */ }
+					const lines = ['#EXTM3U', '#EXT-X-VERSION:7', '#EXT-X-TARGETDURATION:2', '#EXT-X-MEDIA-SEQUENCE:0',
+						`#EXT-X-MAP:URI="/tokenadmit/init?tk=${encodeURIComponent(tk)}"`];
+					for (let i = 0; i < segCount; i++) {
+						lines.push('#EXTINF:2,');
+						lines.push(`/tokenadmit/seg/${i}?tk=${encodeURIComponent(tk)}`);
+					}
+					lines.push('#EXT-X-ENDLIST', '');
+					res.writeHead(200, {
+						'Content-Type': 'application/vnd.apple.mpegurl',
+						'Access-Control-Allow-Origin': '*',
+						'Cache-Control': 'no-store',
+					});
+					return res.end(lines.join('\n'));
+				}
+				// The init and the segments are the byte-gated fetches,
+				// delayed so the download genuinely outlives the ~10 s
+				// token and the expiry lands mid-transfer. The handler is
+				// synchronous, so the delay is a scheduled response (the
+				// token was already checked at arrival — same pattern as
+				// /slow's chunked writes). The client may abort during the
+				// delay (a cancel): an unguarded res.end() on a destroyed
+				// response would throw inside the timer and take the
+				// server down, so the write is guarded.
+				const file = path.join(assetsDir, 'tokenadmit',
+					admitMatch[1] === 'init' ? 'init.mp4' : `seg${admitMatch[2]}.m4s`);
+				if (!fs.existsSync(file)) {
+					res.writeHead(404);
+					return res.end('Not Found');
+				}
+				setTimeout(() => {
+					if (res.writableEnded || res.destroyed || req.destroyed) return;
+					try { serveFile(req, res, file); } catch { /* aborted mid-write */ }
+				}, ADMIT_DELAY_MS);
+				return;
+			}
 
 			if (u.pathname === '/expire') {
 				// The "short-lived admission token expired mid-download" case:

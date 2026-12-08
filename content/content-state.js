@@ -40,6 +40,16 @@ try {
    are streamed back for an audio decode. The bucket is per-origin and
    survives page loads, so stale capture files are cleaned at startup. */
 const mseStore = new Map(); // blobUrl -> { mimeType, mimeTypes, chunks, bytes, cap, capOpening }
+/* Stream accumulation (tokenized page-context streams): familyKey -> record.
+   A record has the SAME shape as an MSE-capture record ({ mimeType, mimeTypes,
+   chunks, bytes, cap, capOpening }) so the disk machinery (ensureCapture /
+   sealCapture / dropCapture) manages its OPFS file, PLUS the stream-specific
+   fields below. The content script OWNS this accumulation: segment bytes are
+   appended to the OPFS file as they arrive, and a token expiry mid-transfer
+   PAUSES the transfer (the file keeps every byte) instead of sealing a partial.
+   A resume continues from the recorded segment count — forward progress across
+   token lifetimes, so a download that outlives its token lands as ONE file. */
+const streamAccum = new Map(); // familyKey -> stream accumulation record
 // Page-level DRM flag: the MAIN-world hook sets it the moment the page
 // asks the browser for a media key system (EME). It cannot say WHICH
 // player — only that something on the page is DRM-protected, so every
@@ -150,6 +160,108 @@ async function teardownAllCaptures() {
 		try { await dropCapture(rec); } catch { }
 	}
 	mseStore.clear();
+}
+
+/* ---------- stream accumulation (tokenized page-context streams) ----------
+   The content script OWNS the accumulation for a tokenized stream download:
+   segment bytes are appended to an OPFS file (the page's storage bucket) as
+   they arrive, keyed by the URL's token-family. A short-lived admission token
+   expiring mid-transfer PAUSES the transfer here — the OPFS file keeps every
+   byte already received — instead of sealing a truncated partial. A resume
+   (the background telling us the page re-admitted with a fresh token) continues
+   from the recorded segment count, so forward progress is made across token
+   lifetimes and the finished download lands as ONE file.
+
+   The record reuses the MSE-capture shape ({ mimeType, mimeTypes, chunks,
+   bytes, cap, capOpening }) so ensureCapture / sealCapture / dropCapture manage
+   its disk file unchanged; the stream-specific fields ride alongside. */
+
+/** Get (or create) the accumulation record for a token family. `meta` carries
+    the download's identity (filename, videoId, audio flags, total segments) —
+    it is stored on the record so a resume (a later message) can finish the
+    save without the caller repeating it. */
+function streamAccumFor(familyKey, meta) {
+	let rec = streamAccum.get(familyKey);
+	if (!rec) {
+		rec = {
+			// capture-record shape (managed by ensureCapture/sealCapture/dropCapture)
+			mimeType: null, mimeTypes: [], chunks: [], bytes: 0, cap: null, capOpening: false,
+			// stream-specific
+			familyKey,
+			segmentsDone: 0,
+			totalSegments: 0,
+			meta: meta || null,
+			state: 'accumulating', // accumulating | paused | complete | canceled
+			cancelled: false,      // a user cancel stops the fetch walk (checked per segment)
+			walking: false,         // a fetch walk is in progress on this record (set synchronously
+			                      // before accumulateStreamPlan's first await; a second resume
+			                      // during a walk is answered 'walking' — never a second walk,
+			                      // which would duplicate bytes into the same OPFS file)
+		};
+		streamAccum.set(familyKey, rec);
+	}
+	if (meta) rec.meta = meta;
+	return rec;
+}
+
+/** Append one segment's bytes to the family's OPFS file (the tail chain keeps
+    the appends in order). Returns once the bytes are queued; the write itself
+    is serialized on the record's tail. Mirrors the MSE-chunk append path. */
+function appendStreamBytes(rec, bytes) {
+	if (!bytes || !bytes.byteLength) return;
+	if (rec.cap && rec.cap.sealed) return; // sealed: nothing more may be written
+	rec.bytes += bytes.byteLength;
+	ensureCapture(rec); // lazily opens the OPFS file (flushes rec.chunks once ready)
+	if (rec.cap) {
+		const b = bytes;
+		rec.cap.tail = rec.cap.tail.then(() => rec.cap.writer.write(b)).catch(() => { });
+		return;
+	}
+	// In-memory fallback (no storage bucket): keep the soft cap so a missing
+	// API degrades to the old behavior instead of unbounded memory.
+	if (rec.bytes > MEM_CAP_BYTES) {
+		console.warn('[video-dl content] stream accumulation hit the in-memory fallback cap — this download will be saved truncated');
+		return;
+	}
+	rec.chunks.push(bytes);
+}
+
+/** Drop a family's accumulation (a cancel, a final failure, a blocked site):
+    close the writer, remove the OPFS file, clear the record. */
+async function dropStreamAccum(familyKey) {
+	const rec = streamAccum.get(familyKey);
+	if (!rec) return;
+	streamAccum.delete(familyKey);
+	try { await dropCapture(rec); } catch { }
+}
+
+/** Shed every stream accumulation (site-blocklist shutdown): same contract as
+    teardownAllCaptures — no accumulated data may outlive a blocked page. */
+async function teardownAllStreamAccum() {
+	for (const familyKey of Array.from(streamAccum.keys())) {
+		try { await dropStreamAccum(familyKey); } catch { }
+	}
+	streamAccum.clear();
+}
+
+/** A user cancel arrived for a video: flag every accumulation record that
+    belongs to it so the in-flight fetch walk stops at its next segment
+    boundary (a deliberate stop is final — no resume follows). The record is
+    NOT dropped here: the walk that is mid-segment still appends, and it is the
+    walk's own completion that drops the record (cancelStreamAccumForVideo only
+    sets the flag; accumulateStreamPlan tears the record down once it observes
+    the cancel). Returns how many records were flagged. */
+function cancelStreamAccumForVideo(videoId) {
+	if (videoId == null) return 0;
+	let n = 0;
+	for (const rec of streamAccum.values()) {
+		if (rec.meta && rec.meta.videoId === videoId) {
+			rec.cancelled = true;
+			rec.state = 'canceled';
+			n++;
+		}
+	}
+	return n;
 }
 
 /* Site-specific extractor findings (YouTube, Vimeo, …): the MAIN-world
