@@ -10,11 +10,14 @@ import { test, expect } from './fixtures.mjs';
 import { waitForRows } from './fixtures.mjs';
 import { setSettings } from '../helpers/browser.mjs';
 
+/* The advanced-mode chrome (all gated by the setting). The row-select
+   checkbox is NOT here on purpose: it rides the LIST's multiplicity
+   instead (visible whenever the popup lists >1 video, in BOTH modes —
+   pinned by the multi-video test below). */
 const CONTROL_SELECTORS = [
 	'.audio-toggle',      // per-row audio options
 	'.also-toggle',
 	'.fullcap-toggle',    // stream rows only (blob kind)
-	'.row-select',        // Download-all include checkbox
 	'.rename-open',       // inline rename button
 	'.thumb-save',        // save-thumbnail button
 	'.badge.filename',    // filename badge
@@ -36,6 +39,9 @@ test('rows are minimal by default: no advanced badges or controls', async ({ ope
 	for (const sel of CONTROL_SELECTORS) {
 		await expect(row.locator(sel), `simple row must not render ${sel}`).toHaveCount(0);
 	}
+	// The select checkbox rides the LIST size, not the setting: a
+	// single-video list hides it in BOTH modes.
+	await expect(row.locator('.row-select')).toBeHidden();
 });
 
 test('with the option on, the badges and controls come back', async ({ openVideo, openPopup, worker }) => {
@@ -53,9 +59,30 @@ test('with the option on, the badges and controls come back', async ({ openVideo
 	await expect(row.locator('.badge').first()).toBeVisible();
 	await expect(row.locator('.audio-toggle')).toHaveCount(1);
 	await expect(row.locator('.also-toggle')).toHaveCount(1);
-	await expect(row.locator('.row-select')).toHaveCount(1);
 	await expect(row.locator('.rename-open')).toHaveCount(1);
 	await expect(row.locator('.thumb-save')).toHaveCount(1);
+	// Single-video list: the checkbox stays hidden even in advanced mode
+	// (it rides the list size, not the setting).
+	await expect(row.locator('.row-select')).toBeHidden();
+});
+
+test('the select checkbox is visible on a multi-video list even with the option off', async ({ openVideo, openPopup }) => {
+	// NO setSettings — the default (advanced OFF). The correction: the
+	// Download-all include checkbox must be usable whenever the popup
+	// lists more than one video.
+	const videoPage = await openVideo('/pages/multi.html');
+	const popup = await openPopup(videoPage);
+	await waitForRows(popup, 2);
+
+	const checkboxes = popup.locator('#list .row .row-select');
+	await expect(checkboxes).toHaveCount(2);
+	for (let i = 0; i < 2; i++) {
+		await expect(checkboxes.nth(i)).toBeVisible();
+	}
+	// And the rest of the simple row stays simple.
+	const row = popup.locator('#list .row').first();
+	await expect(row.locator('.audio-toggle')).toHaveCount(0);
+	await expect(row.locator('.rename-open')).toHaveCount(0);
 });
 
 test('the options page exposes the toggle', async ({ ctx, extId }) => {

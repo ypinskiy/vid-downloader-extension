@@ -218,7 +218,7 @@ The worker has no document-scoped APIs, so `background.js` delegates to `offscre
 | `uiMode` | `'popup'` | `'popup'` \| `'sidePanel'` — applies immediately via `storage.onChanged` |
 | `hideHidden` | `false` | hide hidden / zero-size videos |
 | `hideDuplicates` | `false` | hide duplicate sources |
-| `showAdvanced` | `false` | render the row's advanced chrome (info badges, audio / full-capture toggles, source + quality pickers, rename / thumbnail / subtitle buttons, select checkbox); off = a minimal row (thumbnail, title, length, download/pause/cancel, progress) |
+| `showAdvanced` | `false` | render the row's advanced chrome (info badges, audio / full-capture toggles, source + quality pickers, rename / thumbnail / subtitle buttons); off = a minimal row (thumbnail, title, length, download/pause/cancel, progress). The Download-all select checkbox is NOT gated by it — it rides the list's multiplicity (visible whenever the popup lists >1 video, in both modes) |
 | `liveMode` | `false` | push new `<video>` elements to an open popup |
 | `fullCapture` | `false` | drive the player through the whole MSE timeline before saving |
 | `notifyOnComplete` | `false` | completion/failure notifications (permission is optional) |

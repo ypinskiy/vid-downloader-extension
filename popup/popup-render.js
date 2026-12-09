@@ -45,6 +45,24 @@ function renderList(videos, filteredCount = 0) {
 		list.appendChild(row);
 		hydrateRowExtras(video, row); // cached-first thumbnail + size (async)
 	}
+	syncRowSelects();
+}
+
+/** The per-row select checkbox rides the LIST's multiplicity, not the
+    advanced-option setting: visible when the popup lists more than one
+    video (Download-all's "some rows" selection only means anything from
+    two rows on), hidden on a single-video list in BOTH modes. Runs after
+    every render and after every live add (a live push that grows the list
+    1 → 2 reveals the checkboxes without a re-render). */
+function syncRowSelects() {
+	const list = $('#list');
+	if (!list) return;
+	const rows = list.querySelectorAll('.row');
+	const multi = rows.length > 1;
+	for (const row of rows) {
+		const cb = row.querySelector('.row-select');
+		if (cb) cb.hidden = !multi;
+	}
 }
 
 /** Paint the row's computed values (the URL-video thumbnail and the size
@@ -427,16 +445,15 @@ function makeRow(video) {
 
 	// Per-row select checkbox so Download-all is not all-or-nothing. When
 	// any row is checked, Download-all takes only the checked rows; when
-	// none are, it keeps the old "all idle rows" behavior. Advanced mode
-	// only — a simple row carries no checkbox (Download-all then takes
-	// every idle row, the pre-checkbox behavior).
-	const selCb = showAdvanced ? (() => {
-		const cb = document.createElement('input');
-		cb.type = 'checkbox';
-		cb.className = 'row-select';
-		cb.title = L('popInclude', 'Include this row in Download all');
-		return cb;
-	})() : null;
+	// none are, it keeps the old "all idle rows" behavior. NOT part of the
+	// advanced-option gating: it rides the LIST's multiplicity instead —
+	// visible whenever the popup lists more than one video, hidden on a
+	// single-video list (see syncRowSelects()).
+	const selCb = document.createElement('input');
+	selCb.type = 'checkbox';
+	selCb.className = 'row-select';
+	selCb.title = L('popInclude', 'Include this row in Download all');
+	selCb.hidden = true; // revealed by syncRowSelects() once the list is built
 
 	// "Rename before downloading": an inline editor for the derived
 	// filename, in its own line under the row. Temporary like the audio
@@ -1026,6 +1043,7 @@ function addLiveVideo(video) {
 	const row = makeRow(video);
 	list.appendChild(row);
 	hydrateRowExtras(video, row); // cached-first thumbnail + size (async)
+	syncRowSelects(); // this add may have grown the list 1 → 2: reveal the checkboxes
 	setStatus(L('popLiveAdded', 'Live: added "$1"', video.title || 'video'));
 	log(`live mode: added row for frame ${video.frameId} video ${video.id} "${video.title}"`);
 }
