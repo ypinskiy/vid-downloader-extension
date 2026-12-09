@@ -357,7 +357,19 @@ export function startServer({ assetsDir, stateFile, port = 0 }) {
 			}
 
 			if (u.pathname === '/slow') {
-				const file = path.join(assetsDir, 'media', path.basename(u.searchParams.get('file') || 'video-large.mp4'));
+				// The file resolves relative to assetsDir when it contains '/'
+				// (so ?file=hls/01.ts reaches the HLS fixture's segments — the
+				// slow-HLS reopen fixture routes its playlist's segments
+				// through this endpoint); a bare name falls back to
+				// assets/media/ like the other endpoints.
+				const fileParam = u.searchParams.get('file') || 'video-large.mp4';
+				let file;
+				if (fileParam.includes('/')) {
+					file = path.resolve(assetsDir, fileParam);
+					if (!file.startsWith(path.resolve(assetsDir))) file = path.join(assetsDir, 'media', path.basename(fileParam));
+				} else {
+					file = path.join(assetsDir, 'media', path.basename(fileParam));
+				}
 				const data = fs.readFileSync(file);
 				const chunk = Number(u.searchParams.get('chunk') || 256 * 1024);
 				const delay = Number(u.searchParams.get('delay') || 20);

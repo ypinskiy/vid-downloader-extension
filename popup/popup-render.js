@@ -628,26 +628,59 @@ function makeRow(video) {
 	applyStatusToButton(btn, video.status);
 	if (video.status && video.status.state === 'downloading') {
 		startProgressBar(li);
-		// A download paused BEFORE this popup opened must start its
-		// button in the "resume" state — the background is the truth for
-		// that. (A popup that initiated the download knows its own
-		// button already.) Guarded: no receiver (sandbox, worker asleep)
-		// just leaves the button at "pause".
-		try {
-			const p = chrome.runtime.sendMessage({ type: 'getPauseState', videoId: video.id });
-			if (p && typeof p.then === 'function') {
-				p.then((st) => {
-					if (!st || !st.paused) return;
-					const b = li.querySelector && li.querySelector('.pause-toggle');
-					if (b && !b.classList.contains('busy')) {
-						b.textContent = '▶';
-						b.title = L('popResume', 'Resume');
-						b.classList.add('paused');
-					}
-				}).catch(() => { });
-			}
-		} catch { /* no runtime at all: nothing to probe */ }
 	}
+	// The background is the truth for what is in flight, so EVERY row
+	// probes it once at render time (getPauseState answers { active,
+	// paused } from all three worker registries — browser downloads, chunk
+	// jobs, worker fetch / manifest streams). Two things it fixes:
+	//
+	// 1. A download paused BEFORE this popup opened must start its button
+	//    in the "resume" state — the background is the truth for that.
+	//    (A popup that initiated the download knows its own button already.)
+	// 2. The content script's snapshot status only covers the paths that go
+	//    THROUGH the content script. A manifest (HLS/DASH) download runs
+	//    popup→worker directly (downloadStream) and never touches it, so a
+	//    popup REOPENED mid such a download rendered the row "idle" —
+	//    Download button back, no pause/cancel — while the worker's
+	//    progress pushes still painted the bar (the reported bug). The
+	//    probe restores the in-flight controls on those rows.
+	//
+	// Guards: the probe NEVER demotes (a content-driven in-page fetch
+	// registers in no worker registry — an inactive answer only means "not
+	// mine", the snapshot keeps its say); and if the row SETTLED between
+	// the probe send and its answer, the terminal state wins.
+	// Guarded: no receiver (sandbox, worker asleep) just leaves the row
+	// as the snapshot rendered it.
+	try {
+		const p = chrome.runtime.sendMessage({ type: 'getPauseState', videoId: video.id });
+		if (p && typeof p.then === 'function') {
+			p.then((st) => {
+				if (!st || !st.active) return;
+				log(`in-flight probe: video ${video.id} (frame ${video.frameId}) has a transfer in flight in the worker (paused=${!!st.paused})`);
+				const cur = li.dataset ? li.dataset.state : null;
+				if (cur === 'downloading') {
+					// Already in flight (content-driven path): correct a
+					// pre-open pause only — the state itself stands.
+					if (st.paused) applyPausedButton(li);
+					return;
+				}
+				if (cur && cur !== 'idle') {
+					// Settled (done/error) while the probe was in the air:
+					// the terminal state is the newer truth — do not
+					// resurrect the row as downloading.
+					return;
+				}
+				// The snapshot said idle but the worker HAS this video in
+				// flight (e.g. a manifest download): re-render the row as
+				// in-flight — the button becomes Cancel, the pause handle
+				// appears, the bar shows (indeterminate until the next
+				// progress tick lands).
+				applyStatusToButton(btn, { state: 'downloading' });
+				startProgressBar(li);
+				if (st.paused) applyPausedButton(li);
+			}).catch(() => { });
+		}
+	} catch { /* no runtime at all: nothing to probe */ }
 	return li;
 }
 
@@ -747,6 +780,20 @@ function applyStatusToButton(btn, status) {
 	if (row && row.dataset) {
 		row.dataset.state = st.state;
 		if (st.state !== 'downloading') row.dataset.initiated = '';
+	}
+}
+
+/** Put a row's pause button in the "resume" state: the worker answered
+    that this video's in-flight transfer is PAUSED (it was paused before
+    this popup opened, or paused from another view). Shared by the
+    in-flight probe in makeRow. A button mid-click ('busy') keeps its own
+    pending state — the click's own settle corrects it. */
+function applyPausedButton(li) {
+	const b = li.querySelector && li.querySelector('.pause-toggle');
+	if (b && !b.classList.contains('busy')) {
+		b.textContent = '▶';
+		b.title = L('popResume', 'Resume');
+		b.classList.add('paused');
 	}
 }
 

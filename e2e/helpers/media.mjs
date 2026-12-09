@@ -314,6 +314,36 @@ function makeTokenExpiryHls(dir, hlsDir) {
 	].join('\n'));
 }
 
+/* The "popup reopened mid-download" case: an HLS stream whose SEGMENT
+   urls route through the server's chunked, delayed /slow endpoint — the
+   download takes several seconds, a wide window to close and REOPEN the
+   popup while the manifest (worker-driven) path is still in flight. The
+   master + media playlists are served statically; the segments are the
+   HLS fixture's own TS bytes via /slow?file=hls/<seg>. */
+function makeSlowHls(dir, hlsDir) {
+	fs.mkdirSync(dir, { recursive: true });
+	const segs = fs.readdirSync(hlsDir).filter((f) => /^\d+\.ts$/.test(f)).sort();
+	if (!segs.length) throw new Error('no TS segments to reference for the slow-HLS fixture');
+	// ~32 KiB chunks with a 400 ms delay: a ~170 KiB segment takes ~2 s,
+	// the 3-segment stream ~7 s end to end — far past a popup reopen.
+	const dur = 1;
+	const mediaPlaylist = [
+		'#EXTM3U',
+		'#EXT-X-VERSION:3',
+		'#EXT-X-TARGETDURATION:' + dur,
+		...segs.map((s) => `#EXTINF:${dur},\n/slow?file=hls/${s}&chunk=32768&delay=400`),
+		'#EXT-X-ENDLIST',
+		'',
+	].join('\n');
+	fs.writeFileSync(path.join(dir, 'media.m3u8'), mediaPlaylist);
+	fs.writeFileSync(path.join(dir, 'master.m3u8'), [
+		'#EXTM3U',
+		'#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=640x360,CODECS=avc1.4d001f,mp4a.40.2',
+		'media.m3u8',
+		'',
+	].join('\n'));
+}
+
 /* The token-ADMISSION fixture (26-token-expiry accumulation test): a
    ~31.5 s walk across MANY token lifetimes — the stream the accumulation
    resume must walk to completion across 2-3 token expiries. A dedicated
@@ -642,6 +672,15 @@ function makePages(A) {
 	// /denied hit counter exists to count the EXTENSION's strategy
 	// attempts (a 403 gets exactly one per strategy, never a retry), and
 	// the player's own load retries would pollute it.
+	// The slow-HLS page (popup-reopen-mid-download case): preload="none"
+	// keeps the PLAYER from walking the /slow segments itself — only the
+	// extension's download draws on the delayed endpoint.
+	write('slowhls.html', 'Slow HLS page', `
+		<h1>Slow HLS stream (worker-driven manifest path)</h1>
+		<video id="v1" controls preload="none" width="360">
+			<source src="/slowhls/master.m3u8" type="application/vnd.apple.mpegurl">
+		</video>`);
+
 	write('denied.html', 'Denied video page', `
 		<h1>Server that refuses (403)</h1>
 		<video id="v1" controls preload="none" src="/denied" width="360"></video>`);
@@ -932,6 +971,13 @@ export function generateMedia({ force = false } = {}) {
 	if (force || need(path.join(tokenExpiry, 'master.m3u8'))) {
 		fs.rmSync(tokenExpiry, { recursive: true, force: true });
 		makeTokenExpiryHls(tokenExpiry, hls);
+	}
+	// The slow-HLS case: playlists whose segments route through /slow — the
+	// wide in-flight window the popup-reopen spec needs.
+	const slowHls = path.join(A, 'slowhls');
+	if (force || need(path.join(slowHls, 'master.m3u8'))) {
+		fs.rmSync(slowHls, { recursive: true, force: true });
+		makeSlowHls(slowHls, hls);
 	}
 	// The token-ADMISSION case (26-token-expiry accumulation test): a
 	// dedicated ~31.5 s walk across many 10 s token lifetimes. init.mp4 +
