@@ -141,6 +141,7 @@ button {
 	gap: 6px;
 }
 #settings,
+#help,
 #refresh,
 #downloadAll,
 #history {
@@ -154,6 +155,7 @@ button {
 	line-height: 1;
 }
 #settings:hover,
+#help:hover,
 #refresh:hover,
 #downloadAll:hover,
 #history:hover {

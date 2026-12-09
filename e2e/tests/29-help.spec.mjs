@@ -15,6 +15,17 @@ test('the popup has a Help button that opens the help page', async ({ openVideo,
 	await expect(helpBtn).toBeVisible();
 	// The tooltip is the label — the glyph is decoration (DESIGN.md).
 	await expect(helpBtn).toHaveAttribute('title', 'Help');
+	// The help button carries the SAME icon-button treatment as the other
+	// header buttons (30×30 glyph square) — it was once missing from the
+	// ID selector list that applies it, and fell through to the generic
+	// (wide, padded) button rule. Pin the computed size against #settings.
+	const sizes = await popup.evaluate(() => {
+		const a = document.getElementById('help').getBoundingClientRect();
+		const b = document.getElementById('settings').getBoundingClientRect();
+		return [a.width, a.height, b.width, b.height];
+	});
+	expect(sizes[0]).toBeCloseTo(sizes[2], 0);
+	expect(sizes[1]).toBeCloseTo(sizes[3], 0);
 
 	const [helpPage] = await Promise.all([
 		ctx.context.waitForEvent('page'),
