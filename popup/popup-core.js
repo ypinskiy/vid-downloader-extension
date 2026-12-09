@@ -56,6 +56,7 @@ let subtitleFormat = 'vtt'; // 'vtt' | 'srt' — the options-page choice for sub
 let maxConcurrent = 1;    // Download-all pool size (1..4)
 let hideDuplicates = false; // collapse repeated sources (same file, several frames)
 let fullCapture = false; // drive MSE players through the whole stream (per-row toggle)
+let showAdvanced = false; // OFF: rows show only thumbnail, title, length, download/pause/cancel
 let blockedSites = [];   // hosts where the extension is off (subdomains included)
 let liveMode = false;    // the list keeps growing: new videos are pushed in as they appear
 
@@ -432,6 +433,7 @@ async function loadSettings() {
 		maxConcurrent = Math.max(1, Math.min(4, Number(s.maxConcurrent) || 1));
 		hideDuplicates = !!s.hideDuplicates; // hideHidden is applied by the content script
 		fullCapture = !!s.fullCapture; // default for the per-row stream toggle
+		showAdvanced = !!s.showAdvanced; // gates the row's extra badges and controls
 		blockedSites = Array.isArray(s.blockedSites) ? s.blockedSites : [];
 		liveMode = !!s.liveMode;
 		if (audioNote) audioNote.hidden = !audioOnly;

@@ -69,7 +69,7 @@ test('completionSound on: a completed save dings once', async ({ openVideo, open
 });
 
 test('an "also audio" double save dings ONCE (per-video debounce)', async ({ openVideo, openPopup, worker, downloads }) => {
-	await setSettings(worker, { completionSound: true });
+	await setSettings(worker, { completionSound: true, showAdvanced: true }); // the row's audio toggles are advanced-mode chrome
 	const w = dingWatcher(worker);
 	try {
 		const videoPage = await openVideo('/pages/direct.html');

@@ -2,7 +2,7 @@
    cleared, a single record removed, and the search box filters by name. */
 import { test, expect } from './fixtures.mjs';
 import { waitForRows, clickDownload, waitForSettled, settledState } from './fixtures.mjs';
-import { downloadStates } from '../helpers/browser.mjs';
+import { downloadStates, setSettings } from '../helpers/browser.mjs';
 
 test('a completed download appears in the history as Complete, and Clear empties the list', async ({ openVideo, openPopup, worker }) => {
 	const videoPage = await openVideo('/pages/direct.html');
@@ -42,6 +42,7 @@ test('a completed download appears in the history as Complete, and Clear empties
 });
 
 test('the search box filters the history by name, and a row can be removed', async ({ openVideo, openPopup, worker }) => {
+	await setSettings(worker, { showAdvanced: true }); // the row rename control is advanced-mode chrome
 	const videoPage = await openVideo('/pages/direct.html');
 	const popup = await openPopup(videoPage);
 	await waitForRows(popup, 1);

@@ -19,7 +19,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test, expect } from './fixtures.mjs';
 import { waitForRows, clickDownload, waitForSettled, settledState, MEDIA_BASE } from './fixtures.mjs';
-import { collectDownloads } from '../helpers/browser.mjs';
+import { collectDownloads, setSettings } from '../helpers/browser.mjs';
 import { paths } from '../helpers/paths.mjs';
 import { serveSaved, assertPlayable } from '../helpers/mp4.mjs';
 
@@ -67,6 +67,7 @@ async function waitForVariants(popup, minOptions, timeout = 20000) {
 }
 
 test('gated HLS: the manifest path fetches in the page context (Referer gate)', async ({ ctx, openVideo, openPopup, worker, downloads }) => {
+	await setSettings(worker, { showAdvanced: true }); // the quality picker is advanced-mode chrome
 	resetServerState();
 
 	// The gate is REAL (independent of the extension): a bare request
@@ -124,6 +125,7 @@ test('gated HLS: the manifest path fetches in the page context (Referer gate)', 
 });
 
 test('header-gated MSE: when no re-fetch can pass, the capture fallback saves the stream', async ({ openVideo, openPopup, worker, downloads }) => {
+	await setSettings(worker, { showAdvanced: true }); // keep the row's chrome as the field case had it
 	resetServerState();
 
 	// The gate is REAL and stricter than the Referer one: only the

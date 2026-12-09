@@ -62,6 +62,7 @@ test('with no page title the URL\'s own file name is used (built-in rule 2)', as
 });
 
 test('the row rename control names the file (extension appended)', async ({ openVideo, openPopup, worker, downloads }) => {
+	await setSettings(worker, { showAdvanced: true }); // the rename control is advanced-mode chrome
 	const videoPage = await openVideo('/pages/direct.html');
 	const popup = await openPopup(videoPage);
 	await waitForRows(popup, 1);
@@ -88,6 +89,7 @@ test('the row rename control names the file (extension appended)', async ({ open
 });
 
 test('the rename control keeps the extension the user typed', async ({ openVideo, openPopup, worker, downloads }) => {
+	await setSettings(worker, { showAdvanced: true }); // the rename control is advanced-mode chrome
 	const videoPage = await openVideo('/pages/direct.html');
 	const popup = await openPopup(videoPage);
 	await waitForRows(popup, 1);
@@ -134,7 +136,7 @@ test('an options-page filename pattern with {title} and {ext} names the file', a
 });
 
 test('the rename control beats the configured pattern', async ({ openVideo, openPopup, worker }) => {
-	await setSettings(worker, { filenamePattern: 'clip-{title}-{ext}' });
+	await setSettings(worker, { filenamePattern: 'clip-{title}-{ext}', showAdvanced: true }); // the rename control is advanced-mode chrome
 	const videoPage = await openVideo('/pages/direct.html');
 	const popup = await openPopup(videoPage);
 	await waitForRows(popup, 1);

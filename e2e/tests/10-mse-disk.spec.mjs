@@ -81,6 +81,7 @@ test('an MSE capture saves the FULL stream, byte-exact, with no partial state', 
 });
 
 test('audio-only save of an MSE capture decodes the track (non-silent .wav)', async ({ openVideo, openPopup, worker, downloads }) => {
+	await setSettings(worker, { showAdvanced: true }); // the row's audio toggle is advanced-mode chrome
 	const videoPage = await openVideo('/pages/mse.html');
 	await waitMseAppended(videoPage);
 	const popup = await openPopup(videoPage);
@@ -113,6 +114,7 @@ test('audio-only save of an MSE capture decodes the track (non-silent .wav)', as
 });
 
 test('"also audio" on an MSE capture saves the video AND a separate audio file', async ({ openVideo, openPopup, worker, downloads }) => {
+	await setSettings(worker, { showAdvanced: true }); // the row's audio toggles are advanced-mode chrome
 	const videoPage = await openVideo('/pages/mse.html');
 	await waitMseAppended(videoPage);
 	const popup = await openPopup(videoPage);
@@ -143,7 +145,7 @@ test('cancel during the full-capture drive keeps the capture: a retry completes 
 	// timeline first. On mse-live.html the declared timeline (60 s) far
 	// exceeds the appended data (~2 s) and nothing more can be fetched —
 	// the drive keeps seeking for several seconds: the cancel window.
-	await setSettings(worker, { fullCapture: true });
+	await setSettings(worker, { fullCapture: true, showAdvanced: true }); // the full-capture toggle is advanced-mode chrome
 	const videoPage = await openVideo('/pages/mse-live.html');
 	await videoPage.waitForFunction(() => {
 		const v = document.getElementById('v1');

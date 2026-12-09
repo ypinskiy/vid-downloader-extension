@@ -14,12 +14,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test, expect } from './fixtures.mjs';
 import { waitForRows, clickDownload, waitForSettled, settledState } from './fixtures.mjs';
-import { collectDownloads } from '../helpers/browser.mjs';
+import { collectDownloads, setSettings } from '../helpers/browser.mjs';
 import { paths } from '../helpers/paths.mjs';
 import { serveSaved } from '../helpers/mp4.mjs';
 import { assertValidMedia } from '../helpers/ffprobe.mjs';
 
 test('MPEG-2 video in an HLS stream: the download is never lost (audio-only MP4)', async ({ ctx, openVideo, openPopup, worker, downloads }) => {
+	await setSettings(worker, { showAdvanced: true }); // the quality picker is advanced-mode chrome
 	const videoPage = await openVideo('/pages/mpeg2-hls.html');
 	const popup = await openPopup(videoPage);
 	await waitForRows(popup, 1);

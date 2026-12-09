@@ -27,6 +27,7 @@ const maxConcurrentInput = $('#maxConcurrent');
 const uiModeInput = $('#uiMode');
 const hideHiddenInput = $('#hideHidden');
 const hideDuplicatesInput = $('#hideDuplicates');
+const showAdvancedInput = $('#showAdvanced'); // absent in older test stubs: guarded
 const liveModeInput = $('#liveMode');
 const fullCaptureInput = $('#fullCapture');
 const notifyInput = $('#notifyOnComplete');
@@ -56,6 +57,7 @@ const DEFAULTS = {
 	uiMode: 'popup', // 'popup' | 'sidePanel'
 	hideHidden: false,
 	hideDuplicates: false,
+	showAdvanced: false, // OFF: rows show only thumbnail, title, length, download/pause/cancel
 	liveMode: false,
 	fullCapture: false,
 	notifyOnComplete: false,
@@ -124,6 +126,7 @@ function normalizeSettings(raw) {
 		uiMode: raw.uiMode === 'sidePanel' ? 'sidePanel' : 'popup',
 		hideHidden: !!raw.hideHidden,
 		hideDuplicates: !!raw.hideDuplicates,
+		showAdvanced: !!raw.showAdvanced,
 		liveMode: !!raw.liveMode,
 		fullCapture: !!raw.fullCapture,
 		notifyOnComplete: !!raw.notifyOnComplete,
@@ -160,6 +163,7 @@ function applySettings(s) {
 	if (uiModeInput) uiModeInput.value = s.uiMode === 'sidePanel' ? 'sidePanel' : 'popup';
 	if (hideHiddenInput) hideHiddenInput.checked = !!s.hideHidden;
 	if (hideDuplicatesInput) hideDuplicatesInput.checked = !!s.hideDuplicates;
+	if (showAdvancedInput) showAdvancedInput.checked = !!s.showAdvanced;
 	if (liveModeInput) liveModeInput.checked = !!s.liveMode;
 	if (fullCaptureInput) fullCaptureInput.checked = !!s.fullCapture;
 	if (notifyInput) notifyInput.checked = !!s.notifyOnComplete;
@@ -205,6 +209,7 @@ async function save() {
 		uiMode: uiModeInput ? uiModeInput.value : 'popup',
 		hideHidden: hideHiddenInput ? hideHiddenInput.checked : false,
 		hideDuplicates: hideDuplicatesInput ? hideDuplicatesInput.checked : false,
+		showAdvanced: showAdvancedInput ? showAdvancedInput.checked : false,
 		liveMode: liveModeInput ? liveModeInput.checked : false,
 		fullCapture: fullCaptureInput ? fullCaptureInput.checked : false,
 		notifyOnComplete: notifyInput ? notifyInput.checked : false,
@@ -231,7 +236,7 @@ if (blockedInput) blockedInput.addEventListener('input', scheduleSave); // one h
 const changeEls = [
 	siteFoldersInput, saveAsInput, audioOnlyInput, conflictInput, audioFormatInput, subtitleFormatInput,
 	mp3BitrateInput, maxConcurrentInput, uiModeInput, hideHiddenInput, hideDuplicatesInput,
-	liveModeInput, fullCaptureInput, soundInput,
+	showAdvancedInput, liveModeInput, fullCaptureInput, soundInput,
 ].filter(Boolean);
 for (const el of changeEls) el.addEventListener('change', scheduleSave);
 

@@ -213,6 +213,8 @@
 	"optBatchHint": { "message": "Used by the \"Download all\" button in the popup. More at once is faster but uses more bandwidth and memory." },
 	"optList": { "message": "List" },
 	"optListDesc": { "message": "Which of the videos found on a page are shown in the popup, and how the list stays up to date. The filters are off by default — everything found is listed." },
+	"optShowAdvanced": { "message": "Erweiterte Optionen anzeigen" },
+	"optShowAdvancedDesc": { "message": "Zeigt die zusätzlichen Details und Steuerelemente jedes Videos an — Informations-Badges (Auflösung, Audio, Codecs, Größe, DRM), die Audio- und Vollcapture-Schalter, die Quell- und Qualitätsauswahl sowie die Schaltflächen zum Umbenennen, für Vorschaubild und Untertitel. Ist sie deaktiviert, zeigt eine Zeile nur das Vorschaubild, den Titel, die Länge und die Download-Schaltfläche." },
 	"optLiveMode": { "message": "Live-Modus" },
 	"optLiveModeDesc": { "message": "Neue <video>-Elemente werden automatisch zur Liste hinzugefügt, während sie auf der Seite erscheinen." },
 	"optHideHidden": { "message": "Ausgeblendete oder 0-Byte-Videos ausblenden" },

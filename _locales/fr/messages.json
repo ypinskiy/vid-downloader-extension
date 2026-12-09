@@ -213,6 +213,8 @@
 	"optBatchHint": { "message": "Utilisé par le bouton « Tout télécharger » de la fenêtre. Plus à la fois est plus rapide mais utilise plus de bande passante et de mémoire." },
 	"optList": { "message": "Liste" },
 	"optListDesc": { "message": "Quelles des vidéos trouvées sur une page sont affichées dans la fenêtre, et comment la liste reste à jour. Les filtres sont désactivés par défaut — tout ce qui est trouvé est listé." },
+	"optShowAdvanced": { "message": "Afficher les options avancées" },
+	"optShowAdvancedDesc": { "message": "Affiche les détails et commandes supplémentaires de chaque vidéo : badges d'information (résolution, audio, codecs, taille, DRM), bascules audio et capture complète, sélecteurs de source et de qualité, et boutons de renommage, de vignette et de sous-titres. Lorsqu'elle est désactivée, une ligne n'affiche que la vignette, le titre, la durée et le bouton de téléchargement." },
 	"optLiveMode": { "message": "Mode direct — ajouter les nouvelles vidéos à leur apparition" },
 	"optLiveModeDesc": { "message": "Continuez à surveiller la page pendant que la fenêtre ou le panneau est ouvert : les vidéos ajoutées plus tard (un lecteur qui se charge, un clip en lecture auto) apparaissent dans la liste automatiquement au lieu d'attendre une re-scan. Désactivé par défaut." },
 	"optHideHidden": { "message": "Masquer les vidéos invisibles ou de taille nulle" },

@@ -88,7 +88,7 @@ test('download all with concurrency=4 saves videos at maximum parallelism', asyn
 });
 
 test('download all respects the include checkbox', async ({ openVideo, openPopup, worker, downloads }) => {
-	await setSettings(worker, { maxConcurrent: 2 });
+	await setSettings(worker, { maxConcurrent: 2, showAdvanced: true }); // the row checkboxes are advanced-mode chrome
 	
 	const videoPage = await openVideo('/pages/multi.html');
 	const popup = await openPopup(videoPage);

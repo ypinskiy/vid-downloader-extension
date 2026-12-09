@@ -71,7 +71,7 @@ async function hydrateRowExtras(video, row) {
 			maybeFetchThumbnail(video, thumb);
 		}
 	}
-	if (!video.size && badges) {
+	if (!video.size && badges && showAdvanced) { // simple rows carry no size badge (and skip the probe)
 		const cached = await rowCache.get(rowCache.sizeStore, k);
 		if (cached && cached.src === video.src && cached.size) {
 			if (!badges.isConnected) return; // popup closed / row re-rendered meanwhile
@@ -217,46 +217,56 @@ function makeRow(video) {
 	title.textContent = video.title;
 	title.title = video.title; // hover caption with the full title when it's clipped
 
-	// The filename badge always exists (a rename can un-hide it later) but
-	// is only shown when it differs from the title above — otherwise it
-	// just repeats the title. A different name (e.g. a direct file URL that
-	// will need renaming after the download) is worth showing on its own.
-	const filename = displayedFilename(li, video);
-	const filenameBadgeEl = badge(filename, 'filename');
-	filenameBadgeEl.hidden = filenameIsTitle(filename, video.title);
-	if (filenameBadgeEl.hidden) {
-		log(`filename badge hidden: "${filename}" repeats the title`);
-	}
-	/* Richer row metadata: besides kind / duration / size, the row now
-	   carries the decoded resolution, whether the video has an audio track
-	   (so an audio-only save can be ruled out UP FRONT instead of failing
-	   mid-download), the codecs detected in an MSE stream, and a DRM flag
-	   when the page uses EME (a captured stream of such a player would be
-	   encrypted garbage). All of it is reported by the content script;
-	   unknown values simply show no badge. */
+	/* The row's badges. With "Show advanced options" OFF (the default) the
+	   row stays minimal: only the LENGTH is shown (the one detail the
+	   Download button cannot say), and every other badge — kind,
+	   resolution, audio/no-audio, codecs, DRM, size, filename — is not
+	   rendered at all. With it ON, the full metadata line: kind / duration
+	   / size plus the decoded resolution, whether the video has an audio
+	   track (so an audio-only save can be ruled out UP FRONT instead of
+	   failing mid-download), the codecs detected in an MSE stream, and a
+	   DRM flag when the page uses EME (a captured stream of such a player
+	   would be encrypted garbage). All of it is reported by the content
+	   script; unknown values simply show no badge. The filename badge
+	   always exists in advanced mode (a rename can un-hide it later) but
+	   is only shown when it differs from the title — otherwise it just
+	   repeats the title. */
 	const badges = document.createElement('div');
 	badges.className = 'badges';
-	badges.append(
-		badge(kindLabel(video.kind)),
-		...(video.duration ? [badge(formatDuration(video.duration))] : []),
-		...(video.resolution ? [badge(video.resolution, 'info')] : []),
-		...(video.hasAudio === true ? [badge(L('popAudioBadge', '♪ audio'), 'info')] : []),
-		...(video.hasAudio === false ? [badge(L('popNoAudioBadge', 'no audio'), 'warn')] : []),
-		...(() => { const c = codecLabel(video.mimeTypes); return c ? [badge(c, 'info')] : []; })()
-	);
-	if (video.drm) {
-		const drm = badge(L('popDrmBadge', 'DRM'), 'warn');
-		drm.title = L('popDrmTip', 'This page uses DRM (EME). Stream data captured from a DRM-protected player is encrypted and will not play — only non-DRM videos on the page can be saved.');
-		badges.appendChild(drm);
+	let filenameBadgeEl = null;
+	if (showAdvanced) {
+		const filename = displayedFilename(li, video);
+		filenameBadgeEl = badge(filename, 'filename');
+		filenameBadgeEl.hidden = filenameIsTitle(filename, video.title);
+		if (filenameBadgeEl.hidden) {
+			log(`filename badge hidden: "${filename}" repeats the title`);
+		}
+		badges.append(
+			badge(kindLabel(video.kind)),
+			...(video.duration ? [badge(formatDuration(video.duration))] : []),
+			...(video.resolution ? [badge(video.resolution, 'info')] : []),
+			...(video.hasAudio === true ? [badge(L('popAudioBadge', '♪ audio'), 'info')] : []),
+			...(video.hasAudio === false ? [badge(L('popNoAudioBadge', 'no audio'), 'warn')] : []),
+			...(() => { const c = codecLabel(video.mimeTypes); return c ? [badge(c, 'info')] : []; })()
+		);
+		if (video.drm) {
+			const drm = badge(L('popDrmBadge', 'DRM'), 'warn');
+			drm.title = L('popDrmTip', 'This page uses DRM (EME). Stream data captured from a DRM-protected player is encrypted and will not play — only non-DRM videos on the page can be saved.');
+			badges.appendChild(drm);
+		}
+		badges.append(
+			...(video.size ? [badge(formatBytes(video.size), 'size')] : []),
+			filenameBadgeEl
+		);
+	} else if (video.duration) {
+		badges.append(badge(formatDuration(video.duration)));
 	}
-	badges.append(
-		...(video.size ? [badge(formatBytes(video.size), 'size')] : []),
-		filenameBadgeEl
-	);
 
 	/** Re-point the badge at whatever the row's name is now (a rename
-	    committed in the inline editor wins over the derived one). */
+	    committed in the inline editor wins over the derived one). No-op
+	    in simple mode (there is no filename badge to re-point). */
 	function refreshFilenameBadge() {
+		if (!filenameBadgeEl) return;
 		const name = displayedFilename(li, video);
 		filenameBadgeEl.textContent = name;
 		filenameBadgeEl.title = name;
@@ -296,7 +306,7 @@ function makeRow(video) {
 	let audioCb = null;
 	let alsoToggle = null;
 	let alsoCb = null;
-	if (video.hasAudio !== false) {
+	if (showAdvanced && video.hasAudio !== false) {
 		audioToggle = document.createElement('label');
 		audioToggle.className = 'audio-toggle';
 		audioCb = document.createElement('input');
@@ -341,7 +351,7 @@ function makeRow(video) {
 	// audio toggle. It asks the content script to drive the player
 	// through the remaining timeline before shipping the capture.
 	let fullCapToggle = null;
-	if (video.kind === 'blob') {
+	if (showAdvanced && video.kind === 'blob') {
 		fullCapToggle = document.createElement('label');
 		fullCapToggle.className = 'fullcap-toggle';
 		const fcCb = document.createElement('input');
@@ -357,7 +367,7 @@ function makeRow(video) {
 	// source): resolveSrc silently takes the first, so offer the rest and
 	// let the user choose. The chosen URL rides the download as srcOverride.
 	let sourcePick = null;
-	if (Array.isArray(video.sources) && video.sources.length > 1) {
+	if (showAdvanced && Array.isArray(video.sources) && video.sources.length > 1) {
 		sourcePick = document.createElement('select');
 		sourcePick.className = 'source-pick';
 		sourcePick.title = L('popSourcePick', 'Choose which source to download');
@@ -375,7 +385,7 @@ function makeRow(video) {
 	// bandwidth. The choice rides the downloadStream message instead of
 	// the content-script path.
 	let qualityPick = null;
-	const manifestUrl = manifestUrlFor(video);
+	const manifestUrl = showAdvanced ? manifestUrlFor(video) : null;
 	if (manifestUrl) {
 		qualityPick = document.createElement('select');
 		qualityPick.className = 'quality-pick';
@@ -395,30 +405,38 @@ function makeRow(video) {
 	// video has textTracks) — small icon buttons next to the row. The
 	// subtitles are read from the page (only the content script can see the
 	// element's cues) and saved as .vtt through the background.
-	const extra = document.createElement('div');
-	extra.className = 'row-extras';
-	const thumbSave = document.createElement('button');
-	thumbSave.className = 'thumb-save';
-	thumbSave.textContent = '🖼';
-	thumbSave.title = L('popSaveThumb', 'Save thumbnail');
-	thumbSave.addEventListener('click', () => saveThumbnail(li, video, thumbSave));
-	extra.appendChild(thumbSave);
-	if (video.hasSubtitles) {
-		const ccSave = document.createElement('button');
-		ccSave.className = 'cc-save';
-		ccSave.textContent = 'CC';
-		ccSave.title = L('popSaveSubs', 'Save subtitles (.vtt)');
-		ccSave.addEventListener('click', () => saveSubtitles(li, video, ccSave));
-		extra.appendChild(ccSave);
+	let extra = null;
+	if (showAdvanced) {
+		extra = document.createElement('div');
+		extra.className = 'row-extras';
+		const thumbSave = document.createElement('button');
+		thumbSave.className = 'thumb-save';
+		thumbSave.textContent = '🖼';
+		thumbSave.title = L('popSaveThumb', 'Save thumbnail');
+		thumbSave.addEventListener('click', () => saveThumbnail(li, video, thumbSave));
+		extra.appendChild(thumbSave);
+		if (video.hasSubtitles) {
+			const ccSave = document.createElement('button');
+			ccSave.className = 'cc-save';
+			ccSave.textContent = 'CC';
+			ccSave.title = L('popSaveSubs', 'Save subtitles (.vtt)');
+			ccSave.addEventListener('click', () => saveSubtitles(li, video, ccSave));
+			extra.appendChild(ccSave);
+		}
 	}
 
 	// Per-row select checkbox so Download-all is not all-or-nothing. When
 	// any row is checked, Download-all takes only the checked rows; when
-	// none are, it keeps the old "all idle rows" behavior.
-	const selCb = document.createElement('input');
-	selCb.type = 'checkbox';
-	selCb.className = 'row-select';
-	selCb.title = L('popInclude', 'Include this row in Download all');
+	// none are, it keeps the old "all idle rows" behavior. Advanced mode
+	// only — a simple row carries no checkbox (Download-all then takes
+	// every idle row, the pre-checkbox behavior).
+	const selCb = showAdvanced ? (() => {
+		const cb = document.createElement('input');
+		cb.type = 'checkbox';
+		cb.className = 'row-select';
+		cb.title = L('popInclude', 'Include this row in Download all');
+		return cb;
+	})() : null;
 
 	// "Rename before downloading": an inline editor for the derived
 	// filename, in its own line under the row. Temporary like the audio
@@ -460,15 +478,18 @@ function makeRow(video) {
 	});
 	renameInput.addEventListener('blur', () => closeRename(true));
 
-	const renameBtn = document.createElement('button');
-	renameBtn.className = 'rename-open';
-	renameBtn.textContent = '✎';
-	renameBtn.title = L('popRename', 'Rename before downloading');
-	renameBtn.addEventListener('click', () => {
-		renameInput.value = displayedFilename(li, video);
-		renameWrap.hidden = false;
-		if (renameInput.focus) renameInput.focus();
-	});
+	let renameBtn = null;
+	if (showAdvanced) {
+		renameBtn = document.createElement('button');
+		renameBtn.className = 'rename-open';
+		renameBtn.textContent = '✎';
+		renameBtn.title = L('popRename', 'Rename before downloading');
+		renameBtn.addEventListener('click', () => {
+			renameInput.value = displayedFilename(li, video);
+			renameWrap.hidden = false;
+			if (renameInput.focus) renameInput.focus();
+		});
+	}
 
 	// Progress bar below the video's row. Hidden unless this video is
 	// downloading (and briefly after, to show the end state). Its width
@@ -498,7 +519,8 @@ function makeRow(video) {
 	if (fullCapToggle) controls.appendChild(fullCapToggle); // stream rows only
 	if (sourcePick) controls.appendChild(sourcePick);
 	if (qualityPick) controls.appendChild(qualityPick); // manifest rows only
-	controls.append(extra, renameBtn);
+	if (extra) controls.appendChild(extra);
+	if (renameBtn) controls.appendChild(renameBtn);
 
 	// Pause / resume the in-flight download (the background is the
 	// authority and answers whether the pause applied — a path that
@@ -521,7 +543,10 @@ function makeRow(video) {
 	main.className = 'row-main';
 	main.append(head, controls, action);
 
-	const children = [selCb, thumb, main, renameWrap, progressMeta, progress];
+	// Simple mode (showAdvanced off): no select checkbox and no rename
+	// editor — the row is thumbnail, title (+ length badge), the
+	// download/pause/cancel line and the progress bar.
+	const children = [selCb, thumb, main, renameWrap, progressMeta, progress].filter(Boolean);
 	li.append(...children);
 	applyStatusToButton(btn, video.status);
 	if (video.status && video.status.state === 'downloading') {
@@ -554,12 +579,19 @@ function makeRow(video) {
     The row's per-video toggles win over the global audio-only setting; the
     "also audio" toggle is always off by default. The two toggles are
     mutually exclusive, so at most one of audio/both is ever active. A row
-    WITHOUT audio options (a known no-audio video) always saves the video,
-    whatever the global audio-only setting says. */
+    WITHOUT a per-row toggle the GLOBAL audio-only setting is the only
+    voice (simple mode renders no toggles at all): a row whose video is
+    KNOWN to have no audio track still always saves the video (an audio
+    save of it would fail), but every other toggle-less row follows the
+    global setting. */
 function saveModeFor(btn) {
 	const row = btn.closest && btn.closest('.row');
 	const audioCb = row && row.querySelector('.audio-toggle input');
-	if (!audioCb) return 'video'; // no audio options on this row
+	if (!audioCb) {
+		const v = row && rowVideo.get(row);
+		if (v && v.hasAudio === false) return 'video'; // known silent: audio would fail
+		return audioOnly ? 'audio' : 'video'; // no toggle on this row: the global setting rules
+	}
 	const audioOn = audioCb.checked;
 	const alsoCb = row && row.querySelector('.also-toggle input');
 	const alsoOn = !!(alsoCb && alsoCb.checked);

@@ -12,7 +12,7 @@ const dict = (lang) => JSON.parse(
 
 for (const lang of ['fr', 'es', 'uk']) {
 	test(`the ${lang} locale is applied to the popup`, async ({ openVideo, openPopup, worker }) => {
-		await setSettings(worker, { language: lang });
+		await setSettings(worker, { language: lang, showAdvanced: true }); // the audio-toggle label is checked below
 		const m = dict(lang);
 
 		const videoPage = await openVideo('/pages/direct.html');

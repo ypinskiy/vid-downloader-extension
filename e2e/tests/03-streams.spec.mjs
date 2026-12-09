@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import { test, expect } from './fixtures.mjs';
 import { waitForRows, clickDownload, waitForSettled, settledState } from './fixtures.mjs';
-import { collectDownloads } from '../helpers/browser.mjs';
+import { collectDownloads, setSettings } from '../helpers/browser.mjs';
 import { paths } from '../helpers/paths.mjs';
 import { assertPlayable, serveSaved } from '../helpers/mp4.mjs';
 
@@ -22,7 +22,8 @@ async function waitForVariants(popup, minOptions, timeout = 20000) {
 	);
 }
 
-test('HLS: the quality picker lists the master\'s variants', async ({ openVideo, openPopup }) => {
+test('HLS: the quality picker lists the master\'s variants', async ({ openVideo, openPopup, worker }) => {
+	await setSettings(worker, { showAdvanced: true }); // the quality picker is advanced-mode chrome
 	const videoPage = await openVideo('/pages/hls.html');
 	const popup = await openPopup(videoPage);
 	await waitForRows(popup, 1);
@@ -37,6 +38,7 @@ test('HLS: the quality picker lists the master\'s variants', async ({ openVideo,
 });
 
 test('HLS: "Best available" downloads the highest-bandwidth variant (remuxed to .mp4)', async ({ ctx, openVideo, openPopup, worker, downloads }) => {
+	await setSettings(worker, { showAdvanced: true }); // the quality picker is advanced-mode chrome
 	const videoPage = await openVideo('/pages/hls.html');
 	const popup = await openPopup(videoPage);
 	await waitForRows(popup, 1);
@@ -60,6 +62,7 @@ test('HLS: "Best available" downloads the highest-bandwidth variant (remuxed to 
 });
 
 test('HLS: a picked variant downloads too', async ({ openVideo, openPopup, worker, downloads }) => {
+	await setSettings(worker, { showAdvanced: true }); // the quality picker is advanced-mode chrome
 	const videoPage = await openVideo('/pages/hls.html');
 	const popup = await openPopup(videoPage);
 	await waitForRows(popup, 1);
@@ -78,7 +81,8 @@ test('HLS: a picked variant downloads too', async ({ openVideo, openPopup, worke
 	expect(mp4.size).toBeGreaterThan(400_000);
 });
 
-test('DASH: the quality picker lists the Representations', async ({ openVideo, openPopup }) => {
+test('DASH: the quality picker lists the Representations', async ({ openVideo, openPopup, worker }) => {
+	await setSettings(worker, { showAdvanced: true }); // the quality picker is advanced-mode chrome
 	const videoPage = await openVideo('/pages/dash.html');
 	const popup = await openPopup(videoPage);
 	await waitForRows(popup, 1);
@@ -93,6 +97,7 @@ test('DASH: the quality picker lists the Representations', async ({ openVideo, o
 });
 
 test('DASH: "Best available" downloads init + segments as an .mp4', async ({ openVideo, openPopup, worker, downloads }) => {
+	await setSettings(worker, { showAdvanced: true }); // the quality picker is advanced-mode chrome
 	const videoPage = await openVideo('/pages/dash.html');
 	const popup = await openPopup(videoPage);
 	await waitForRows(popup, 1);

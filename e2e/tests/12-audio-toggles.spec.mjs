@@ -12,7 +12,7 @@ import { paths } from '../helpers/paths.mjs';
 const en = JSON.parse(fs.readFileSync(path.join(paths.repo, '_locales', 'en', 'messages.json'), 'utf8'));
 
 test('the audio toggles rename and disable each other', async ({ openVideo, openPopup, worker }) => {
-	await setSettings(worker, { language: 'en' });
+	await setSettings(worker, { language: 'en', showAdvanced: true }); // the toggles ARE the test's subject
 	const videoPage = await openVideo('/pages/direct.html');
 	const popup = await openPopup(videoPage);
 	await waitForRows(popup, 1);

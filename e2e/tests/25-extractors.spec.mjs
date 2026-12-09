@@ -7,10 +7,11 @@
    MediaSource capture path covers it (pinned by 10-mse-disk / 16-cmaf). */
 import { test, expect } from './fixtures.mjs';
 import { waitForRows, clickDownload, waitForSettled, settledState } from './fixtures.mjs';
-import { collectDownloads } from '../helpers/browser.mjs';
+import { collectDownloads, setSettings } from '../helpers/browser.mjs';
 
 test.describe('Site-specific extractors', () => {
 	test('YouTube extractor surfaces the player-response title and sources', async ({ openVideo, openPopup, worker, downloads }) => {
+		await setSettings(worker, { showAdvanced: true }); // the source picker is advanced-mode chrome
 		const videoPage = await openVideo('/pages/youtube.html');
 		const popup = await openPopup(videoPage);
 		await waitForRows(popup, 1);
@@ -35,6 +36,7 @@ test.describe('Site-specific extractors', () => {
 	});
 
 	test('Vimeo extractor surfaces progressive, DASH and HLS sources', async ({ openVideo, openPopup, worker, downloads }) => {
+		await setSettings(worker, { showAdvanced: true }); // the source picker is advanced-mode chrome
 		const videoPage = await openVideo('/pages/vimeo.html');
 		const popup = await openPopup(videoPage);
 		await waitForRows(popup, 1);

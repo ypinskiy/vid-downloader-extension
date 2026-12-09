@@ -22,7 +22,7 @@ import { test, expect, waitForRows, clickDownload, waitForSettled, settledState,
 import fs from 'node:fs';
 import path from 'node:path';
 import { paths } from '../helpers/paths.mjs';
-import { collectDownloads } from '../helpers/browser.mjs';
+import { collectDownloads, setSettings } from '../helpers/browser.mjs';
 import { boxes, moovDurationSeconds, serveSaved, assertPlayable } from '../helpers/mp4.mjs';
 
 const A = paths.assetsDir;
@@ -43,6 +43,7 @@ function extinfTotal() {
 }
 
 test('CMAF HLS: the manifest path saves init + segments, byte-exact and playable', async ({ ctx, worker, downloads, openVideo, openPopup }) => {
+	await setSettings(worker, { showAdvanced: true }); // the quality picker is advanced-mode chrome
 	const videoPage = await openVideo('/pages/cmaf.html');
 	const popup = await openPopup(videoPage);
 	await waitForRows(popup, 1);
@@ -101,6 +102,7 @@ test('CMAF HLS: the manifest path saves init + segments, byte-exact and playable
 });
 
 test('CMAF capture: appends racing the content script are not lost (byte-exact, audio badge)', async ({ ctx, worker, downloads, openVideo, openPopup }) => {
+	await setSettings(worker, { showAdvanced: true }); // the audio badge is advanced-mode chrome
 	const videoPage = await openVideo('/pages/early-mse.html');
 	const popup = await openPopup(videoPage);
 	await waitForRows(popup, 1);

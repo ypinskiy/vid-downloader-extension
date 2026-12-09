@@ -32,6 +32,7 @@ function wavMeanAbs(p) {
 }
 
 test('audio-only save produces a .wav (RIFF/WAVE header)', async ({ openVideo, openPopup, worker, downloads }) => {
+	await setSettings(worker, { showAdvanced: true }); // the row's audio toggle is advanced-mode chrome
 	const videoPage = await openVideo('/pages/direct.html');
 	const popup = await openPopup(videoPage);
 	await waitForRows(popup, 1);
@@ -55,7 +56,7 @@ test('audio-only save produces a .wav (RIFF/WAVE header)', async ({ openVideo, o
 });
 
 test('audio-only save honors the mp3 format setting (MPEG frame sync)', async ({ openVideo, openPopup, worker, downloads }) => {
-	await setSettings(worker, { audioFormat: 'mp3' });
+	await setSettings(worker, { audioFormat: 'mp3', showAdvanced: true });
 	const videoPage = await openVideo('/pages/direct.html');
 	const popup = await openPopup(videoPage);
 	await waitForRows(popup, 1);
@@ -86,7 +87,7 @@ test('audio-only save honors the mp3 format setting (MPEG frame sync)', async ({
 });
 
 test('audio-only save honors the opus format setting (WebM/Opus, real audio)', async ({ ctx, openVideo, openPopup, worker, downloads }) => {
-	await setSettings(worker, { audioFormat: 'opus' });
+	await setSettings(worker, { audioFormat: 'opus', showAdvanced: true });
 	const videoPage = await openVideo('/pages/direct.html');
 	const popup = await openPopup(videoPage);
 	await waitForRows(popup, 1);
@@ -133,6 +134,7 @@ test('audio-only save honors the opus format setting (WebM/Opus, real audio)', a
 });
 
 test('"also audio" saves the video AND a separate audio file', async ({ openVideo, openPopup, worker, downloads }) => {
+	await setSettings(worker, { showAdvanced: true }); // the row's audio toggles are advanced-mode chrome
 	const videoPage = await openVideo('/pages/direct.html');
 	const popup = await openPopup(videoPage);
 	await waitForRows(popup, 1);
@@ -153,6 +155,7 @@ test('"also audio" saves the video AND a separate audio file', async ({ openVide
 });
 
 test('audio-only on a video with NO audio track fails cleanly', async ({ openVideo, openPopup, worker, downloads }) => {
+	await setSettings(worker, { showAdvanced: true }); // the row's audio toggle is advanced-mode chrome
 	const videoPage = await openVideo('/pages/silent.html');
 	const popup = await openPopup(videoPage);
 	await waitForRows(popup, 1);

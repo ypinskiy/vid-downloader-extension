@@ -9,6 +9,7 @@
    from its own state and that path is not exercised.) */
 import { test, expect } from './fixtures.mjs';
 import { waitForRows } from './fixtures.mjs';
+import { setSettings } from '../helpers/browser.mjs';
 
 const sizeBadge = (popup, i = 0) =>
 	popup.locator('#list .row').nth(i).locator('.badge.size');
@@ -44,6 +45,7 @@ async function cachedSizeEntry(worker) {
 }
 
 test('the probed file size is written to the session cache', async ({ openVideo, openPopup, worker }) => {
+	await setSettings(worker, { showAdvanced: true }); // the size badge is advanced-mode chrome
 	const videoPage = await openVideo('/pages/direct.html');
 	const popup = await openPopup(videoPage);
 	await waitForRows(popup, 1);
@@ -58,6 +60,7 @@ test('the probed file size is written to the session cache', async ({ openVideo,
 });
 
 test('a re-opened popup restores the cached size (no re-probe)', async ({ openVideo, openPopup, worker, ctx, extId }) => {
+	await setSettings(worker, { showAdvanced: true }); // the size badge is advanced-mode chrome
 	const videoPage = await openVideo('/pages/direct.html');
 
 	// First open: the size is probed and cached.

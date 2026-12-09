@@ -14,7 +14,7 @@ const historyEntries = (worker) => worker.evaluate(async () =>
 	((await chrome.storage.local.get('downloadHistory')).downloadHistory) || []);
 
 test('subtitle save produces a .vtt file', async ({ openVideo, openPopup, worker, downloads }) => {
-	await setSettings(worker, { subtitleFormat: 'vtt' });
+	await setSettings(worker, { subtitleFormat: 'vtt', showAdvanced: true }); // the CC button is advanced-mode chrome
 	
 	const videoPage = await openVideo('/pages/subs.html');
 	const popup = await openPopup(videoPage);
@@ -46,7 +46,7 @@ test('subtitle save produces a .vtt file', async ({ openVideo, openPopup, worker
 });
 
 test('subtitle save produces a .srt file when configured', async ({ openVideo, openPopup, worker, downloads }) => {
-	await setSettings(worker, { subtitleFormat: 'srt' });
+	await setSettings(worker, { subtitleFormat: 'srt', showAdvanced: true }); // the CC button is advanced-mode chrome
 	
 	const videoPage = await openVideo('/pages/subs.html');
 	const popup = await openPopup(videoPage);
@@ -78,6 +78,7 @@ test('subtitle save produces a .srt file when configured', async ({ openVideo, o
 });
 
 test('thumbnail save produces a .jpg file', async ({ openVideo, openPopup, worker, downloads }) => {
+	await setSettings(worker, { showAdvanced: true }); // the thumbnail button is advanced-mode chrome
 	const videoPage = await openVideo('/pages/direct.html');
 	const popup = await openPopup(videoPage);
 	await waitForRows(popup, 1);
@@ -111,7 +112,8 @@ test('thumbnail save produces a .jpg file', async ({ openVideo, openPopup, worke
 test('subtitle save with site folders', async ({ openVideo, openPopup, worker, downloads }) => {
 	await setSettings(worker, { 
 		subtitleFormat: 'vtt',
-		siteFolders: true 
+		siteFolders: true,
+		showAdvanced: true // the CC button is advanced-mode chrome
 	});
 	
 	const videoPage = await openVideo('/pages/subs.html');
@@ -134,7 +136,7 @@ test('subtitle save with site folders', async ({ openVideo, openPopup, worker, d
 });
 
 test('thumbnail save with site folders', async ({ openVideo, openPopup, worker, downloads }) => {
-	await setSettings(worker, { siteFolders: true });
+	await setSettings(worker, { siteFolders: true, showAdvanced: true }); // the thumbnail button is advanced-mode chrome
 	
 	const videoPage = await openVideo('/pages/direct.html');
 	const popup = await openPopup(videoPage);
@@ -156,7 +158,7 @@ test('thumbnail save with site folders', async ({ openVideo, openPopup, worker, 
 });
 
 test('multiple subtitle saves work correctly', async ({ openVideo, openPopup, worker, downloads }) => {
-	await setSettings(worker, { subtitleFormat: 'vtt' });
+	await setSettings(worker, { subtitleFormat: 'vtt', showAdvanced: true }); // the CC button is advanced-mode chrome
 	
 	const videoPage = await openVideo('/pages/subs.html');
 	const popup = await openPopup(videoPage);
@@ -181,7 +183,10 @@ test('multiple subtitle saves work correctly', async ({ openVideo, openPopup, wo
 	expect(vttFiles.length).toBeGreaterThanOrEqual(1);
 });
 
-test('videos without subtitles do not show the CC button', async ({ openVideo, openPopup }) => {
+test('videos without subtitles do not show the CC button', async ({ openVideo, openPopup, worker }) => {
+	// Advanced mode ON: the CC button is offered for videos WITH tracks —
+	// a video without them still shows none (the absence is the test).
+	await setSettings(worker, { showAdvanced: true });
 	// The direct.html page has a video without subtitles
 	const videoPage = await openVideo('/pages/direct.html');
 	const popup = await openPopup(videoPage);

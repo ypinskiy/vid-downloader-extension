@@ -213,6 +213,8 @@
 	"optBatchHint": { "message": "Usado por el botón «Descargar todo» de la ventana. Más a la vez es más rápido pero usa más ancho de banda y memoria." },
 	"optList": { "message": "Lista" },
 	"optListDesc": { "message": "Cuáles de los vídeos encontrados en una página se muestran en la ventana, y cómo la lista se mantiene al día. Los filtros están desactivados por defecto — todo lo encontrado se lista." },
+	"optShowAdvanced": { "message": "Mostrar opciones avanzadas" },
+	"optShowAdvancedDesc": { "message": "Muestra los detalles y controles adicionales de cada vídeo: insignias de información (resolución, audio, códecs, tamaño, DRM), los interruptores de audio y captura completa, los selectores de fuente y calidad, y los botones de renombrar, miniatura y subtítulos. Si está desactivado, una fila solo muestra la miniatura, el título, la duración y el botón de descarga." },
 	"optLiveMode": { "message": "Modo en vivo — añadir nuevos vídeos a medida que aparecen" },
 	"optLiveModeDesc": { "message": "Sigue vigilando la página mientras la ventana o el panel estén abiertos: los vídeos añadidos más tarde (un reproductor que carga, un clip de reproducción automática) aparecen en la lista automáticamente en lugar de esperar a un nuevo análisis. Desactivado por defecto." },
 	"optHideHidden": { "message": "Ocultar vídeos ocultos o de tamaño cero" },

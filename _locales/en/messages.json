@@ -213,6 +213,8 @@
 	"optBatchHint": { "message": "Used by the \"Download all\" button in the popup. More at once is faster but uses more bandwidth and memory." },
 	"optList": { "message": "List" },
 	"optListDesc": { "message": "Which of the videos found on a page are shown in the popup, and how the list stays up to date. The filters are off by default — everything found is listed." },
+	"optShowAdvanced": { "message": "Show advanced options" },
+	"optShowAdvancedDesc": { "message": "Show each video's extra details and controls — info badges (resolution, audio, codecs, size, DRM), the audio and full-capture toggles, the source and quality pickers, and the rename, thumbnail and subtitle buttons. When off, a row shows only the thumbnail, title, length and the download button." },
 	"optLiveMode": { "message": "Live mode — add new videos as they appear" },
 	"optLiveModeDesc": { "message": "Keep watching the page while the popup or panel is open: videos that are added later (a player that loads in, an autoplay clip) appear in the list automatically instead of waiting for a re-scan. Off by default." },
 	"optHideHidden": { "message": "Hide hidden or zero-size videos" },
