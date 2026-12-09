@@ -216,6 +216,61 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 		return true; // async response
 	}
 
+	if (msg.type === 'accumWalkSettled') {
+		// How an accumulation walk ENDED (the content script's resume walk
+		// answers 'walking' immediately — a production walk runs for minutes,
+		// far beyond any message-reply window — and reports its end here).
+		// 'complete' needs nothing: the walk's save settles the family
+		// (saveCapture carries the familyKey; the re-ship fallback sends
+		// tokenFamilySettle). 'paused' keeps the family armed and consumes a
+		// refresh parked mid-walk (the freshest token rides it without
+		// waiting for a third re-admit). 'failed'/'canceled' settle the held
+		// downloadStream await — a GENUINE end only, never a message timeout.
+		const key = String(msg.familyKey || '');
+		const entry = key ? tokenFamilyRegistry.get(key) : null;
+		const status = String(msg.status || 'failed');
+		console.log(`[video-dl bg] accumulation walk settled for ${key}: status=${status}${msg.error ? ` error="${msg.error}"` : ''}${typeof msg.segmentsDone === 'number' ? ` at ${msg.segmentsDone} segment(s)` : ''}`);
+		if (entry && !entry.cancelled && !entry.completed) {
+			if (status === 'paused') {
+				entry.paused = true;
+				const pending = entry.pendingRefresh;
+				if (pending) {
+					entry.pendingRefresh = null;
+					console.log(`[video-dl bg] accumulation paused again for ${key} — applying a refresh parked mid-walk`);
+					resumeTokenFamilyAccum(key, entry, pending).catch((e) => {
+						console.warn(`[video-dl bg] parked token-refresh resume (accumulation) failed for ${key}:`, (e && e.message) || e);
+					});
+				}
+			} else if (status === 'failed') {
+				entry.lastFailedAt = Date.now();
+				entry.completed = false;
+				resolveTokenFamilyCompletion(key);
+			} else if (status === 'canceled') {
+				resolveTokenFamilyCompletion(key);
+			}
+		}
+		sendResponse({ ok: true });
+		return;
+	}
+
+	if (msg.type === 'tokenFamilySettle') {
+		// A token family's accumulation saved through a path that does NOT
+		// ride the saveCapture message (the blob-URL-failed chunk-port
+		// re-ship, the audio-only re-stream, the in-memory fallback): mark
+		// the family completed and settle any held downloadStream await.
+		// Idempotent — a family the saveCapture path already settled is
+		// untouched, and a completed/cancelled family is never rewritten.
+		const key = String(msg.familyKey || '');
+		const entry = key ? tokenFamilyRegistry.get(key) : null;
+		if (entry && !entry.completed && !entry.cancelled) {
+			entry.completed = true;
+			entry.paused = false;
+			resolveTokenFamilyCompletion(key);
+		}
+		sendResponse({ ok: true });
+		return;
+	}
+
 	if (msg.type === 'getDownloadHistory') {
 		// The popup's history view: the recorded entries with their LIVE
 		// state (a download that is still running / was canceled shows as
@@ -2615,18 +2670,27 @@ async function resumeTokenFamilyAccum(key, entry, freshManifestUrl) {
 			return result;
 		}
 		if (result && result.status === 'walking') {
-			// The content script is ALREADY walking this record: an earlier
-			// resume's walk outlived this wait (a production walk can run
-			// longer than the 60 s message window, so a later refresh can
-			// arrive mid-walk). Do NOT start a second walk against the same
-			// OPFS record — it would duplicate bytes into the file. Park
-			// this refresh's fresh URL (the 'paused' branch consumes it when
-			// the walk stops, so the token is never lost) and keep waiting:
-			// the in-progress walk settles the family through its own save
-			// (the saveCapture handler marks it completed and resolves the
-			// held await).
-			if (e2 && !e2.cancelled && !e2.completed) e2.pendingRefresh = manifestUrl;
-			console.log(`[video-dl bg] token refresh resume (accumulation): content script already walking ${key} — keeping the wait, no second walk`);
+			// Two cases answer 'walking':
+			// (a) started === true — the content script JUST started this
+			//     resume's walk (the normal case: a production walk runs for
+			//     MINUTES, far beyond any message-reply window). Keep the
+			//     family armed; the walk's end arrives as accumWalkSettled
+			//     and its save settles the family. Do NOT park this resume's
+			//     own URL — consuming it after the walk pauses would retry
+			//     with the very token that just failed (a fast 403/pause
+			//     loop).
+			// (b) otherwise — the content script is ALREADY walking (an
+			//     earlier resume's walk outlived this wait). Do NOT start a
+			//     second walk against the same OPFS record — it would
+			//     duplicate bytes. Park this refresh's fresh URL (the
+			//     accumWalkSettled 'paused' handler consumes it when the
+			//     walk stops, so the token is never lost) and keep waiting.
+			if (result.started !== true && e2 && !e2.cancelled && !e2.completed) {
+				e2.pendingRefresh = manifestUrl;
+				console.log(`[video-dl bg] token refresh resume (accumulation): content script already walking ${key} — refresh parked, no second walk`);
+			} else {
+				console.log(`[video-dl bg] token refresh resume (accumulation): walk started for ${key} — the family stays armed; the walk's save settles it`);
+			}
 			return result;
 		}
 		// A hard failure: leave the family incomplete so the next refresh can

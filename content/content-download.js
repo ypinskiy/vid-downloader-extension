@@ -483,6 +483,53 @@ async function accumulateSegments(rec, segments, startSegment, totalBytes, onPro
 	return { status: complete ? 'complete' : 'paused', segmentsDone: receivedSegments, bytes: rec.bytes, lastStatus };
 }
 
+/** Tombstones for families whose accumulation ENDED (complete — the file is
+    sealed and on its way to disk — or canceled — deliberately dropped). The
+    OPFS record is deleted at both moments, and a resume arriving in that
+    window would otherwise answer 'no-accumulation' — which the background
+    reads as a hard failure and settles the held row as FAILED even though
+    the save is succeeding. Bounded FIFO (a family key is short-lived). */
+const streamAccumTombstones = new Map();
+function tombstoneStreamAccum(familyKey, state) {
+	streamAccumTombstones.set(String(familyKey || ''), state);
+	while (streamAccumTombstones.size > 32) {
+		streamAccumTombstones.delete(streamAccumTombstones.keys().next().value);
+	}
+}
+
+/** Report how an accumulation walk ENDED to the background (fire-and-forget).
+    The resumeStreamAccum reply already went out as 'walking' the moment the
+    walk started (a production walk outlives any message-reply window), so the
+    background learns the outcome here:
+      - 'complete' — nothing to do: the walk's save (saveCapture / the
+        re-ship fallback) settles the family through its own message;
+      - 'paused'   — the token expired again: the background keeps the family
+        armed and consumes any refresh parked mid-walk;
+      - 'failed'   — settle the held downloadStream await (a genuine failure);
+      - 'canceled' — settle the held await as the final stop. */
+function notifyWalkSettled(familyKey, result) {
+	try {
+		chrome.runtime.sendMessage({
+			type: 'accumWalkSettled',
+			familyKey: String(familyKey || ''),
+			ok: !!(result && result.ok),
+			status: String((result && result.status) || 'failed'),
+			error: (result && result.error) || null,
+			segmentsDone: (result && typeof result.segmentsDone === 'number') ? result.segmentsDone : null,
+		});
+	} catch { /* a lost notice only delays the next refresh's resume */ }
+}
+
+/** Settle a token family after a save that did NOT ride the saveCapture
+    message (the blob-URL-failed re-ship, the audio-only re-stream, the
+    in-memory fallback): the background marks the family completed and
+    resolves the held downloadStream await. Idempotent on the worker side —
+    a family the saveCapture path already settled is untouched. */
+function settleTokenFamily(familyKey) {
+	if (!familyKey) return;
+	try { chrome.runtime.sendMessage({ type: 'tokenFamilySettle', familyKey: String(familyKey) }); } catch { }
+}
+
 /** Drive a tokenized page-context stream download through the family's
     OPFS accumulation. The first call starts from segment 0; each resume
     continues from the recorded segment count with a fresh segment plan
@@ -538,6 +585,7 @@ async function accumulateStreamPlan(plan, entry, familyKey) {
 			// file goes away — a deliberate stop keeps nothing) and report the
 			// cancel so the caller settles the row as canceled (never a resume).
 			console.log(`[video-dl content] stream accumulation [${familyKey}] canceled by the user at ${rec.segmentsDone} segment(s) — dropping the accumulation`);
+			tombstoneStreamAccum(familyKey, 'canceled');
 			await dropStreamAccum(familyKey);
 			return { ok: false, status: 'canceled', error: ERR_CANCELED, segmentsDone: rec.segmentsDone };
 		}
@@ -554,6 +602,12 @@ async function accumulateStreamPlan(plan, entry, familyKey) {
 		// walk over a record that is already on its way to disk.)
 		rec.state = 'complete';
 		const sealed = await sealCapture(rec);
+		// The tombstone goes down BEFORE the record is deleted (the save can
+		// still be in flight for seconds): a resume that lands in this window
+		// must learn 'complete' — answering 'no-accumulation' would make the
+		// background settle the held row as FAILED while the file is on its
+		// way to disk (the observed error-after-success race).
+		tombstoneStreamAccum(familyKey, 'complete');
 		streamAccum.delete(familyKey);
 		const result = await saveCaptured(rec, sealed, rec.meta.mime, rec.meta.filename, entry, rec.meta.audioOnly, rec.meta.alsoAudio);
 		return { ok: true, status: 'complete', ...(result || {}) };
@@ -840,8 +894,12 @@ async function saveCaptured(rec, sealed, mime, filename, entry, audioOnly, alsoA
 	if (sealed.onDisk) {
 		if (audioOnly) {
 			// Audio-only: the background decodes the track — it
-			// needs the bytes, so they are streamed back.
+			// needs the bytes, so they are streamed back. (No saveCapture
+			// message rides this path, so the family settle is sent
+			// explicitly — otherwise a later token refresh would dispatch
+			// a phantom resume for a family that already saved.)
 			const r = await streamFileDownload(sealed.file, sealed.size, mime, filename, entry.id, true, entry, false);
+			if (r && r.ok) settleTokenFamily(rec && rec.familyKey);
 			return withAudioError({ ok: true, source: 'media-source' }, r);
 		}
 		// The video save: hand the capture file's object URL to the
@@ -883,8 +941,12 @@ async function saveCaptured(rec, sealed, mime, filename, entry, audioOnly, alsoA
 			// document's), a different registry than the page's. This
 			// carries the audio flags too, so an also-audio save is not
 			// lost — the separate audio file is produced from the same
-			// shipped bytes.
+			// shipped bytes. The saveCapture message never settled the
+			// family (its save failed), so the settle is sent here once
+			// the re-shipped save lands — otherwise the family looks
+			// unfinished and a later token refresh resumes a phantom.
 			const r = await streamFileDownload(sealed.file, sealed.size, mime, filename, entry.id, false, entry, alsoAudio);
+			if (r && r.ok) settleTokenFamily(rec && rec.familyKey);
 			return withAudioError({ ok: true, source: 'media-source' }, r);
 		}
 		if (alsoAudio) {
@@ -909,6 +971,7 @@ async function saveCaptured(rec, sealed, mime, filename, entry, audioOnly, alsoA
 		chunks.push(new Uint8Array(buffer, i, Math.min(CHUNK_SIZE, buffer.byteLength - i)));
 	}
 	const result = await streamDownload(chunks, buffer.byteLength, mime, filename, entry.id, audioOnly, entry, alsoAudio);
+	if (result && result.ok) settleTokenFamily(rec && rec.familyKey);
 	return withAudioError({ ok: true, source: 'media-source' }, result);
 }
 
@@ -1336,8 +1399,22 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 		const familyKey = (typeof msg.familyKey === 'string') ? msg.familyKey : '';
 		const rec = familyKey ? streamAccum.get(familyKey) : null;
 		if (!rec) {
-			// No accumulation for this family (it completed, was dropped, or
-			// never started here): nothing to resume.
+			// A TOMBSTOMED family ended while this resume was in flight:
+			// answer its true end state (NOT 'no-accumulation', which the
+			// background reads as a hard failure) — the background settles
+			// the held row from the completion/cancel, and the save path's
+			// own settle (saveCapture / tokenFamilySettle) is the authority.
+			const tomb = familyKey ? streamAccumTombstones.get(familyKey) : null;
+			if (tomb === 'complete') {
+				sendResponse({ ok: true, status: 'complete', alreadySaved: true });
+				return;
+			}
+			if (tomb === 'canceled') {
+				sendResponse({ ok: false, status: 'canceled', error: ERR_CANCELED });
+				return;
+			}
+			// No accumulation for this family (it was dropped, cleaned at
+			// page load, or never started here): nothing to resume.
 			sendResponse({ ok: false, error: 'no-accumulation', status: 'none' });
 			return;
 		}
@@ -1354,9 +1431,19 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 		const entry = (msg.videoId != null) ? videoState.get(msg.videoId) : (rec.meta && rec.meta.entry);
 		// Merge the fresh plan into the record and continue the walk.
 		const plan = { segments: msg.segments, total: msg.total, mime: msg.mime, filename: msg.filename, videoId: msg.videoId, audioOnly: msg.audioOnly, alsoAudio: msg.alsoAudio };
+		// ANSWER IMMEDIATELY with 'walking' — a production walk runs for
+		// MINUTES (a 1008-segment stream), far beyond any message-reply
+		// window: waiting for the walk's end here made the background time
+		// out on a HEALTHY walk and collapse the download into its fallback
+		// chain (the field's scrub-and-double-save cascade). The walk's
+		// eventual end is reported through the accumWalkSettled message
+		// below instead: 'complete' rides the accumulation's own save
+		// (saveCapture carries the familyKey), 'paused'/'failed'/'canceled'
+		// tell the background what to arm or settle.
 		accumulateStreamPlan(plan, entry, familyKey)
-			.then((result) => sendResponse({ ok: true, ...(result || {}) }))
-			.catch((e) => sendResponse({ ok: false, error: (e && e.message) || String(e) }));
+			.then((result) => { notifyWalkSettled(familyKey, result); })
+			.catch((e) => { notifyWalkSettled(familyKey, { ok: false, status: 'failed', error: (e && e.message) || String(e) }); });
+		sendResponse({ ok: true, status: 'walking', started: true, segmentsDone: rec.segmentsDone });
 		return true; // async response
 	}
 
