@@ -627,14 +627,20 @@ function makePages(A) {
 	// family key resolves relative URLs against a placeholder origin, so
 	// a relative fetch would key differently from the popup's absolute
 	// video.src and the resume would find no entry.
+	// The cadence is PARAMETERIZED (?ttl=, ?reAdmit=) so a test can drive the
+	// field race: two re-admissions ~4 s apart arriving while the original
+	// page-context walk is still in flight (?reAdmit=4000&ttl=10).
 	write('tokenadmit.html', 'Token admission video page', `
 		<h1>Short-lived JWT admission stream</h1>
 		<video id="v1" controls preload="none" width="360"></video>
 		<script>
 			const v = document.getElementById('v1');
+			const Q = new URLSearchParams(location.search);
+			const TTL = Number(Q.get('ttl') || 10);
+			const RE_ADMIT = Number(Q.get('reAdmit') || 14000);
 			let admitted = false;
 			async function admit() {
-				const res = await fetch('/tokenadmit/admit?ttl=10');
+				const res = await fetch('/tokenadmit/admit?ttl=' + TTL);
 				return (await res.json()).token;
 			}
 			async function manifestUrl(tk) {
@@ -658,7 +664,7 @@ function makePages(A) {
 				// The re-admit timer: a real player re-admits while the page
 				// is open; each re-admit mints a fresh exp, which is what
 				// triggers the extension's family resume.
-				setInterval(() => { refreshManifest().catch(() => {}); }, 14000);
+				setInterval(() => { refreshManifest().catch(() => {}); }, RE_ADMIT);
 			}).catch(() => {});
 		</script>`);
 

@@ -113,13 +113,23 @@ const frameCounts = new Map();
    site whose player never re-admits simply never triggers a resume, and the
    partial-save path is what the user gets there. */
 const JWT = (typeof globalThis !== 'undefined' ? globalThis : self).PageVideoDlJwt || null;
-/** family key -> { manifestUrl, filename, variant, audioOnly, alsoAudio, tabId, frameId, videoId, lastFailedAt, resumeAttempts, completed, cancelled, pageContext, paused, completion }
+/** family key -> { manifestUrl, filename, variant, audioOnly, alsoAudio, tabId, frameId, videoId, lastFailedAt, resumeAttempts, completed, cancelled, pageContext, paused, walking, pendingRefresh, saveClaimed, completion }
     - pageContext: the download runs through the CONTENT SCRIPT's OPFS accumulation
       (the tokenized page-context path). A token refresh then resumes it by telling
       the content script to CONTINUE from its recorded segment count — forward
       progress across token lifetimes, so the download lands as ONE file.
     - paused: the content-script accumulation stopped on a token expiry, awaiting
-      a refresh. completion: { promise, resolve } the downloadStream handler awaits
+      a refresh.
+    - walking: the downloadStream handler's page-context attempt is STILL in
+      flight (plan walk / segment shipping). A token refresh that arrives now is
+      DEFERRED into pendingRefresh (never dispatched to the worker restart path
+      — it would race the active walk) and consumed in the paused branch.
+    - pendingRefresh: the freshest deferred refresh's manifest URL (a superseded
+      one is dropped; newest wins).
+    - saveClaimed: this family's save slot is taken — a family saves AT MOST
+      ONCE, no matter how many paths reach the save funnel (the field's double
+      partial save). claimTokenFamilySave/claimTokenFamilySaveRelease own it.
+    - completion: { promise, resolve } the downloadStream handler awaits
       so the popup's row settles when the accumulation finally finishes. */
 const tokenFamilyRegistry = new Map();
 const TOKEN_FAMILY_CAP = 64;

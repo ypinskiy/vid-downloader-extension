@@ -526,7 +526,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 						// segment 0 via the worker fetch: a second partial
 						// file). See rearmPagePathWatcher in bg-downloads.js.
 						if (plan && plan.familyKey && watcher) watcher.tokenFamily = true;
+						// The page-context walk is IN FLIGHT: a token refresh
+						// that arrives from here until this attempt settles is
+						// DEFERRED (pendingRefresh on the family entry —
+						// handleTokenRefresh checks entry.walking), never
+						// dispatched to the worker restart path: it would race
+						// this walk and can land a second partial file (the
+						// field's double-partial save). The paused branch
+						// below consumes the deferral with the fresh token.
+						markTokenFamilyWalking(msg.manifestUrl, true);
 						const result = await shipSegmentsViaPage(tabId, frameId, plan, watcher ? watcher.death : null);
+						markTokenFamilyWalking(msg.manifestUrl, false);
 						if (result && result.ok) {
 							pushDownloadState(frameId, videoId, { state: 'done', filename: plan.filename });
 							sendResponse({
@@ -552,8 +562,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 						// accumulation completes, then settle.
 						if (result && result.status === 'paused' && plan.familyKey) {
 							markTokenFamilyPageContext(msg.manifestUrl);
-							const completion = armTokenFamilyCompletion(tokenFamilyKey(String(msg.manifestUrl || '')));
+							const famKey = tokenFamilyKey(String(msg.manifestUrl || ''));
+							const completion = armTokenFamilyCompletion(famKey);
 							console.log(`[video-dl bg] page-context accumulation paused (token expiry) for ${plan.familyKey} — holding for a token refresh`);
+							// Consume a refresh DEFERRED while the walk was
+							// still in flight: its fresh token resumes the
+							// accumulation NOW (forward progress from the
+							// OPFS record), instead of being lost while the
+							// hold waits.
+							{
+								const ef = tokenFamilyRegistry.get(famKey);
+								const pending = ef && ef.pendingRefresh;
+								if (pending) {
+									ef.pendingRefresh = null;
+									console.log(`[video-dl bg] applying a refresh deferred during the walk: resuming the accumulation for ${famKey} with a fresh token`);
+									resumeTokenFamilyAccum(famKey, ef, pending).catch((e) => {
+										console.warn(`[video-dl bg] deferred token-refresh resume (accumulation) failed for ${famKey}:`, (e && e.message) || e);
+									});
+								}
+							}
 							await completion;
 							// The accumulation finished (a resume completed it,
 							// or it was cancelled / definitively failed). Settle
@@ -572,8 +599,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 							}
 							return;
 						}
+						markTokenFamilyWalking(msg.manifestUrl, false); // not paused: the walk is over (idempotent if already cleared)
 						console.warn(`[video-dl bg] page-context stream failed (${(result && result.error) || 'unknown'}) — falling back to the worker fetch`);
 					} catch (e) {
+						// The attempt is over: never leave the family flagged
+						// as walking (a stuck flag would defer every later
+						// refresh and it would never be consumed).
+						markTokenFamilyWalking(msg.manifestUrl, false);
 						if (cancelFlag && cancelFlag.cancelled) throw e;
 						console.warn(`[video-dl bg] page-context stream unavailable (${errMsg(e)}) — falling back to the worker fetch`);
 					}
@@ -605,6 +637,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 					return { ...out, firstSeg: String((segments[0] && segments[0].url) || '') };
 				};
 				const { blob, mime, firstSeg } = await withTransientRetry(fetchStream, 'the stream download');
+				// Save-slot claim: a token family saves AT MOST ONCE. If a
+				// token-refresh resume already claimed (or took) the family's
+				// save, this fetch would land a SECOND file for the same
+				// download (the field's double partial save) — the row settles
+				// through the claiming path's own state push instead.
+				if (JWT && typeof JWT.findTokenInUrl === 'function' && JWT.findTokenInUrl(manifestUrl)
+					&& !claimTokenFamilySave(tokenFamilyKey(manifestUrl))) {
+					console.warn(`[video-dl bg] stream fallback: the token family for "${manifestUrl}" is already being saved by another path — not saving a second file`);
+					sendResponse({ ok: false, error: T('popDownloadFailed', 'Download failed') });
+					return;
+				}
 				// TS segments (HLS) save as a .ts file regardless of the
 				// row's extension (the popup keeps its naming for the rest).
 				let fname = filename;
@@ -621,7 +664,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 					result && result.ok
 						? { state: 'done', filename: (result && result.filename) || fname }
 						: { state: 'error', error: (result && result.error) || T('popDownloadFailed', 'Download failed') });
-				if (result && result.ok) markTokenFamilyCompleted(msg.manifestUrl);
+				if (result && result.ok) {
+					markTokenFamilyCompleted(msg.manifestUrl);
+				} else if (JWT && typeof JWT.findTokenInUrl === 'function' && JWT.findTokenInUrl(manifestUrl)) {
+					// The save failed: nothing landed — give the family's
+					// claim back so a later token-refresh resume may still
+					// try (within the budget).
+					claimTokenFamilySaveRelease(tokenFamilyKey(manifestUrl));
+				}
 				sendResponse(result);
 			} catch (e) {
 				// A stream failure is FINAL (the manifest path has no
@@ -2368,6 +2418,40 @@ function markTokenFamilyCompleted(manifestUrl) {
 	resolveTokenFamilyCompletion(key);
 }
 
+/** Mark a family's page-context walk IN FLIGHT (the downloadStream handler's
+    attempt from plan walk until it settles). A token refresh that arrives
+    during a walk is DEFERRED (handleTokenRefresh stores it as pendingRefresh)
+    instead of dispatched to the worker restart path — a restart races the
+    active walk and can save a second partial file (the field's double
+    partial save). Non-tokenized URLs are ignored (no family). */
+function markTokenFamilyWalking(manifestUrl, walking) {
+	if (!JWT || typeof JWT.findTokenInUrl !== 'function') return;
+	const url = String(manifestUrl == null ? '' : manifestUrl);
+	if (!url) return;
+	if (!JWT.findTokenInUrl(url)) return;
+	const entry = tokenFamilyRegistry.get(tokenFamilyKey(url));
+	if (entry) entry.walking = !!walking;
+}
+
+/** Claim a family's SAVE slot: a token family saves AT MOST ONCE — no path
+    (worker fallback, token-refresh resume, re-dispatch) may land a second
+    file for the same download. Returns false when the slot is already taken
+    (or the family is unknown). A failed save releases the claim so a later
+    resume may still try (claimTokenFamilySaveRelease). */
+function claimTokenFamilySave(key) {
+	const entry = tokenFamilyRegistry.get(key);
+	if (!entry || entry.saveClaimed) return false;
+	entry.saveClaimed = true;
+	return true;
+}
+
+/** Release a family's save claim after a FAILED save (nothing landed, so the
+    family may still be saved — a later resume gets its one shot back). */
+function claimTokenFamilySaveRelease(key) {
+	const entry = tokenFamilyRegistry.get(key);
+	if (entry) entry.saveClaimed = false;
+}
+
 /** A token refresh was observed for a URL family. Decide whether to resume an
     incomplete download for it.
 
@@ -2394,6 +2478,19 @@ function handleTokenRefresh(msg, sender) {
 	if (entry.cancelled) return; // a deliberate stop is final
 	if ((entry.resumeAttempts || 0) >= TOKEN_RESUME_MAX_ATTEMPTS) {
 		console.log(`[video-dl bg] token refresh resume skipped: ${key} reached the attempt budget (${TOKEN_RESUME_MAX_ATTEMPTS})`);
+		return;
+	}
+	// A refresh that arrives WHILE the downloadStream handler's page-context
+	// attempt is still in flight is DEFERRED, never dispatched: the worker
+	// restart path would race the active walk (two walks, two saves — the
+	// field's double partial save), and a resume against the still-active
+	// accumulation answers 'walking' and loses the fresh token. Store the
+	// freshest manifest URL on the entry (a superseded one is dropped) and
+	// consume it in the paused branch, where pageContext is marked and the
+	// hold is armed.
+	if (entry.walking && pageReachable(entry.tabId != null ? entry.tabId : null)) {
+		entry.pendingRefresh = url;
+		console.log(`[video-dl bg] token refresh DEFERRED for ${key} (the page-context walk is in flight) — the freshest token rides the paused-branch resume`);
 		return;
 	}
 	entry.resumeAttempts = (entry.resumeAttempts || 0) + 1;
@@ -2503,6 +2600,18 @@ async function resumeTokenFamilyAccum(key, entry, freshManifestUrl) {
 			// wait for the next refresh. The held await stays pending.
 			if (e2) e2.paused = true;
 			console.log(`[video-dl bg] token refresh resume (accumulation): paused again for ${key} at ${result.segmentsDone} segment(s) — awaiting the next refresh`);
+			// A refresh that landed while THIS walk was running is parked as
+			// pendingRefresh (the 'walking' branch below) — its token is
+			// fresher than this walk's: resume with it now instead of
+			// waiting for a third re-admit.
+			if (e2 && e2.pendingRefresh && !e2.cancelled && !e2.completed) {
+				const pending = e2.pendingRefresh;
+				e2.pendingRefresh = null;
+				console.log(`[video-dl bg] token refresh resume (accumulation): applying a refresh parked mid-walk for ${key}`);
+				resumeTokenFamilyAccum(key, e2, pending).catch((e) => {
+					console.warn(`[video-dl bg] parked token-refresh resume (accumulation) failed for ${key}:`, (e && e.message) || e);
+				});
+			}
 			return result;
 		}
 		if (result && result.status === 'walking') {
@@ -2510,16 +2619,30 @@ async function resumeTokenFamilyAccum(key, entry, freshManifestUrl) {
 			// resume's walk outlived this wait (a production walk can run
 			// longer than the 60 s message window, so a later refresh can
 			// arrive mid-walk). Do NOT start a second walk against the same
-			// OPFS record — it would duplicate bytes into the file. Keep the
-			// family armed and wait: the in-progress walk settles the family
-			// through its own save (the saveCapture handler marks it
-			// completed and resolves the held await).
+			// OPFS record — it would duplicate bytes into the file. Park
+			// this refresh's fresh URL (the 'paused' branch consumes it when
+			// the walk stops, so the token is never lost) and keep waiting:
+			// the in-progress walk settles the family through its own save
+			// (the saveCapture handler marks it completed and resolves the
+			// held await).
+			if (e2 && !e2.cancelled && !e2.completed) e2.pendingRefresh = manifestUrl;
 			console.log(`[video-dl bg] token refresh resume (accumulation): content script already walking ${key} — keeping the wait, no second walk`);
 			return result;
 		}
 		// A hard failure: leave the family incomplete so the next refresh can
-		// try again (within the budget).
-		console.warn(`[video-dl bg] token refresh resume (accumulation) failed for ${key}: ${(result && result.error) || 'unknown'}`);
+		// try again (within the budget) — but SETTLE any held downloadStream
+		// await first: the resume is this family's settling attempt, so the
+		// held handler must not leak on it (a resume that never resolves the
+		// completion leaves the row hanging on "Cancel" and pins the
+		// keep-alive). A cancel/completion takes precedence (the hold block
+		// settles those itself).
+		const e3 = tokenFamilyRegistry.get(key);
+		if (e3 && !e3.cancelled && !e3.completed) {
+			e3.lastFailedAt = Date.now();
+			e3.completed = false;
+			console.warn(`[video-dl bg] token refresh resume (accumulation) failed for ${key}: ${(result && result.error) || 'unknown'} — settling the held downloadStream await`);
+			resolveTokenFamilyCompletion(key);
+		}
 		return result;
 	} finally {
 		if (entry.videoId != null) deleteIfCurrent(bgFetchByVideo, entry.videoId, cancelFlag);
@@ -2560,16 +2683,43 @@ async function resumeTokenFamilyDownload(key, entry, freshManifestUrl) {
 			if (!/\.ts$/i.test(fname)) fname = NAMING.swapExtension(fname, 'ts');
 		}
 		const tags = { title: entry.title || null, artist: entry.host || null };
-		const result = await saveMediaBlob(out.blob, fname, audioOnly, videoId, tags, alsoAudio, ctx);
+		// The save slot: this family may save at most ONCE (the field's
+		// double partial save — two worker re-walks each saving a truncated
+		// blob). A slot already claimed (a re-dispatch, or a fallback that
+		// got there first) means the family is settling elsewhere: do NOT
+		// save a second file.
+		if (!claimTokenFamilySave(key)) {
+			console.warn(`[video-dl bg] token refresh resume (worker path): the family for "${key}" already claimed its save — not saving a second file`);
+			return { ok: false, error: 'the family is already being saved by another path' };
+		}
+		let result;
+		try {
+			result = await saveMediaBlob(out.blob, fname, audioOnly, videoId, tags, alsoAudio, ctx);
+		} catch (e) {
+			// The save itself failed: nothing landed — give the claim back so
+			// a later refresh can still try.
+			claimTokenFamilySaveRelease(key);
+			throw e;
+		}
 		pushDownloadState(frameId, videoId,
 			result && result.ok
 				? { state: 'done', filename: (result && result.filename) || fname }
 				: { state: 'error', error: (result && result.error) || T('popDownloadFailed', 'Download failed') });
 		// A successful resume marks the family completed (a later refresh
 		// must not resume a finished download); a failed one leaves it
-		// incomplete so the next refresh can try again (within the budget).
+		// incomplete (and unclaimed) so the next refresh can try again
+		// within the budget. EITHER way the held downloadStream await is
+		// settled: the resume is this family's settling attempt, so the
+		// held handler must not leak on it.
 		const e2 = tokenFamilyRegistry.get(key);
-		if (e2) e2.completed = !!(result && result.ok);
+		if (e2) {
+			e2.completed = !!(result && result.ok);
+			if (!e2.completed) {
+				claimTokenFamilySaveRelease(key);
+				e2.lastFailedAt = Date.now();
+			}
+		}
+		resolveTokenFamilyCompletion(key);
 		return result;
 	} finally {
 		if (videoId != null) deleteIfCurrent(bgFetchByVideo, videoId, cancelFlag);
