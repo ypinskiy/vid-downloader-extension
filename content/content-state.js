@@ -346,6 +346,14 @@ const onMseMessage = (event) => {
 			// Keep the full set (video + audio buffers): the popup's
 			// codec badge and the "has audio" check read it.
 			if (!rec.mimeTypes.includes(d.mimeType)) rec.mimeTypes.push(d.mimeType);
+			// A new SourceBuffer type can flip the row's hasAudio answer —
+			// the video buffer's type lands BEFORE the audio buffer's (the
+			// field's false "no audio" badge that never corrected itself).
+			// Types are not DOM mutations, so the mutation watcher never
+			// fires for them: re-run the refresh pass NOW so its change
+			// detection sees the flip and the debounced videosMetaChanged
+			// push reaches an open popup. (Function declaration — hoisted.)
+			refreshVideoState();
 		}
 		return;
 	}
@@ -622,8 +630,28 @@ scheduleShadowWalk(); // arm at load (the tick's siteBlocked read is deferred �
 
 /** Rebuild/refresh every entry from the live DOM. Called at page load,
     when the video set changes, and before every list response. */
+/* Row-metadata freshness: the popup's rows are snapshots, but row values
+   keep arriving after the render — the audio SourceBuffer's type lands a
+   beat after the video buffer's (the field's false "no audio" badge that
+   never corrected itself), a capture seals mid-view, a player swaps its
+   src. refreshVideoState compares each entry's meaningful fields across
+   passes and flags any change; the debounced push below tells an open
+   popup to re-scan (the same path the refresh button takes). */
+let metaPushTimer = 0;
+function scheduleMetaPush() {
+	if (metaPushTimer) return; // a push is already scheduled: this change rides it
+	metaPushTimer = setTimeout(() => {
+		metaPushTimer = 0;
+		try {
+			const p = chrome.runtime.sendMessage({ type: 'videosMetaChanged' });
+			if (p && typeof p.catch === 'function') p.catch(() => { });
+		} catch { /* no runtime (sandbox): nothing to notify */ }
+	}, 800);
+}
+
 function refreshVideoState() {
 	let index = 0;
+	let metaDirty = false;
 	const seen = new Set();
 	const vids = allVideos();
 	/* Batch every video's geometry read into one loop BEFORE the scan:
@@ -647,6 +675,13 @@ function refreshVideoState() {
 		index++;
 		const entry = entryFor(video);
 		seen.add(entry.id);
+		// The entry's meaningful values BEFORE this pass's update — compared
+		// after it to decide whether an open popup needs a re-scan.
+		const prevMeta = {
+			hasAudio: entry.hasAudio, size: entry.size, kind: entry.kind,
+			src: entry.src, duration: entry.duration,
+			subtitleCount: entry.subtitleCount, manifestUrl: entry.manifestUrl,
+		};
 
 		const src = resolveSrc(video);
 		const kind = classify(src);
@@ -655,7 +690,16 @@ function refreshVideoState() {
 		let mimeTypes = [];
 		if (kind === 'blob') {
 			const rec = mseStore.get(src);
-			if (rec) { size = rec.bytes || null; mime = rec.mimeType; mimeTypes = rec.mimeTypes || []; }
+			if (rec) {
+				// The captured bytes are the file size ONLY once the capture is
+				// SEALED (final). An in-progress capture is "bytes captured so
+				// far" — showing that as the row's size under-reports the
+				// download and goes stale (the .m3u8 row field report: a small
+				// partial number that never grew). Unsealed → unknown (no badge).
+				size = (rec.cap && rec.cap.sealed) ? (rec.bytes || null) : null;
+				mime = rec.mimeType;
+				mimeTypes = rec.mimeTypes || [];
+			}
 		}
 		const cands = collectTitleCandidates(video, rects.get(video) || null, queryCache);
 		const poster = (video.getAttribute('data-poster') || '').trim() || video.poster || null;
@@ -694,15 +738,32 @@ function refreshVideoState() {
 		   metadata has loaded (readyState >= 1); before that it reads
 		   0 even for a file that has audio, so that is "unknown", not
 		   "no". A browser WITHOUT the API (Chrome) cannot answer at
-		   all: that is "unknown" too — never a false "no audio". */
+		   all: that is "unknown" too — never a false "no audio".
+		   The "no" inference needs an INFORMATIVE type: a video/* type
+		   with a declared codecs= list and no audio codec in it (the
+		   list is that buffer's complete codec set), or a non-video
+		   content type. A BARE container type (video/mp4, video/webm —
+		   no codecs=) proves NOTHING: a muxed A/V stream can ride a
+		   video-typed buffer whose type string cannot show the audio
+		   (the field's false "no audio" on .m3u8 rows) — that stays
+		   "unknown". */
 		const hasMuxedAudio = (m) => {
 			const s = String(m || '').toLowerCase();
 			return /(^|[\s;,])mp4a\./.test(s) || /(^|[\s;,])aac/.test(s) || /(^|[\s;,])opus/.test(s);
 		};
+		const isInformativeType = (m) => {
+			const s = String(m || '').toLowerCase();
+			if (!s) return false;
+			if (s.startsWith('audio/')) return true; // an audio buffer: audio proven
+			if (hasMuxedAudio(s)) return true;       // muxed audio in the codec list
+			// A video type WITH a codec list and no audio codec in it proves
+			// the absence; a bare container type proves nothing.
+			return s.startsWith('video/') && /codecs=/.test(s);
+		};
 		entry.hasAudio = kind === 'blob'
 			? (mimeTypes.some((m) => String(m || '').toLowerCase().startsWith('audio/') || hasMuxedAudio(m))
 				? true
-				: (mimeTypes.length ? false : null))
+				: (mimeTypes.some(isInformativeType) ? false : null))
 			: (video.readyState >= 1
 				? (video.audioTracks ? video.audioTracks.length > 0 : null)
 				: null);
@@ -758,8 +819,17 @@ function refreshVideoState() {
 		try { subCount = (video.textTracks && video.textTracks.length) || 0; } catch { subCount = 0; }
 		entry.subtitleCount = subCount;
 
+		if (entry.hasAudio !== prevMeta.hasAudio || entry.size !== prevMeta.size
+			|| entry.kind !== prevMeta.kind || entry.src !== prevMeta.src
+			|| entry.duration !== prevMeta.duration
+			|| entry.subtitleCount !== prevMeta.subtitleCount
+			|| entry.manifestUrl !== prevMeta.manifestUrl) {
+			metaDirty = true;
+		}
+
 		startThumbnailCapture(entry);
 	}
+	if (metaDirty) scheduleMetaPush();
 	for (const id of [...videoState.keys()]) {
 		if (!seen.has(id)) {
 			const gone = videoState.get(id);

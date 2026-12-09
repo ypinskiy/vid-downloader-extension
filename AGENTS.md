@@ -140,6 +140,7 @@ All messages are plain objects `{ type, ... }` sent with `chrome.runtime.sendMes
 | `videoDownloadState` | `id, status` | download started/finished/failed; relayed so a re-opened popup settles correctly |
 | `videoLiveAdded` | `video` | live mode: a new `<video>` appeared; relayed so the popup appends a row |
 | `extractorFindings` | `platform, videoId` | the content script merged site-specific extractor findings (YouTube, Vimeo, …) into its video entries; relayed so an ALREADY-OPEN popup re-scans (findings typically arrive ~2 s after load — after the popup rendered) |
+| `videosMetaChanged` | — | a video entry's ROW-VISIBLE values changed after the popup rendered (a late SourceBuffer type flipping `hasAudio`, a capture sealing, a swapped src): relayed (frameId-tagged) so an open popup re-scans — rows are snapshots, and without this a wrong early value (the field's false "no audio" badge on .m3u8 rows) never corrected itself. Change-detected inside `refreshVideoState` (content-state.js), debounced 800 ms (`scheduleMetaPush`); SourceBuffer types are NOT DOM mutations, so `onMseMessage` re-runs the refresh pass on every `mse-type` |
 | `downloadFailedNotify` | `videoId, filename, error` | backstop: final failure on a path the background never saved (deduped against the background's own notice) |
 | `saveCapture` | `url, size, mime, filename, videoId, title, host` | strategy-1 save: a `blob:` object URL over the content script's SEALED storage-bucket capture file; the background reuses the `runDirectDownload` funnel (subfolder, filename pin + conflict, save-as, history, progress, notify, sound). The tab must stay alive until the save settles — the object URL is tied to its registry |
 | `downloadDirect` | `url, filename, videoId` | browser-driven download (strategy 2) |
@@ -162,7 +163,7 @@ All messages are plain objects `{ type, ... }` sent with `chrome.runtime.sendMes
 
 ### Background → popup (broadcast; the popup listens on `runtime.onMessage`)
 
-`videoThumbnailReady`, `videoDownloadProgress`, `videoDownloadState`, `videoLiveAdded` — all tagged with `frameId` + `id` so the popup can match the row. `extractorFindings` is tagged with `frameId` + `platform`/`videoId` (no row id — the popup re-scans the whole list on it, the same path its refresh button takes).
+`videoThumbnailReady`, `videoDownloadProgress`, `videoDownloadState`, `videoLiveAdded` — all tagged with `frameId` + `id` so the popup can match the row. `extractorFindings` is tagged with `frameId` + `platform`/`videoId` (no row id — the popup re-scans the whole list on it, the same path its refresh button takes). `videosMetaChanged` is tagged with `frameId` only (same whole-list re-scan path).
 
 ### Background → content (broadcast to all frames of a tab)
 

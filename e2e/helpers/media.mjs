@@ -543,6 +543,51 @@ function makePages(A) {
 	write('mse.html', 'MSE video page', msePage('MSE stream (MediaSource capture)', ['/mse/init.mp4', '/mse/seg-1.m4s', '/mse/seg-2.m4s'], null));
 	write('mse-live.html', 'MSE live-edge page', msePage('MSE stream (live edge)', ['/mse/init.mp4', '/mse/seg-1.m4s'], 60));
 
+	// The LATE-AUDIO row-metadata race: the VIDEO SourceBuffer is added
+	// first (informative codec string — so the row's "has audio" check
+	// infers "no" from it alone), and the AUDIO buffer arrives ~8 s later
+	// — the field race that painted a false "no audio" badge on .m3u8
+	// rows before the videosMetaChanged push existed. Nothing is appended:
+	// the hook records a buffer's TYPE at addSourceBuffer time, which is
+	// all the badges read — and appending a MUXED init into a video-only
+	// buffer is what killed an earlier draft of this fixture (the failed
+	// append closed the MediaSource, so the late addSourceBuffer threw
+	// InvalidStateError and the late type never arrived).
+	write('lateaudio.html', 'Late audio-buffer MSE page', `
+		<h1>Late audio buffer</h1>
+		<video id="v1" controls muted width="360"></video>
+		<script>
+		(function () {
+			var v = document.getElementById('v1');
+			function whenIdle(fn, delay) {
+				if (document.readyState === 'loading') {
+					document.addEventListener('DOMContentLoaded', function () { setTimeout(fn, delay); });
+				} else { setTimeout(fn, delay); }
+			}
+			whenIdle(function () {
+				var ms = new MediaSource();
+				v.src = URL.createObjectURL(ms);
+				ms.addEventListener('sourceopen', function () {
+					try { ms.addSourceBuffer('video/mp4;codecs=avc1.4d001f'); } catch (e) {}
+					// The audio buffer arrives LATE (8 s — a wide window for the
+					// interim "no audio" badge to be observed): the popup must
+					// correct its badge when it does, without a manual refresh.
+					setTimeout(function () {
+						try { ms.addSourceBuffer('audio/mp4;codecs=mp4a.40.2'); } catch (e) {}
+					}, 8000);
+				});
+			}, 300);
+		})();
+		</script>`);
+
+	// A manifest-as-src row: <video src> pointing straight at the .m3u8
+	// (kind 'url'). Its Content-Length is the PLAYLIST's bytes — the
+	// field's "incorrect filesize" report. The row must show NO size
+	// badge for it (a wrong size is worse than no size).
+	write('manifestsrc.html', 'Manifest-as-src page', `
+		<h1>Video with a manifest src</h1>
+		<video id="v1" controls muted width="360" src="/hls/master.m3u8"></video>`);
+
 	// The EARLY-APPEND capture race, made deterministic: a fast real
 	// player (hls.js on a CDN) appends the init segment and the first
 	// segments within milliseconds of page load. Here the appends start

@@ -22,6 +22,24 @@ const rowVideo = new WeakMap();         // row (li) -> video object
 
 function renderList(videos, filteredCount = 0) {
 	const list = $('#list');
+	// Snapshot the in-flight rows' download state BEFORE the DOM is
+	// rebuilt: row state lives in the DOM (dataset.state + the button's
+	// classes/title) and a render only reconstructs it from video.status —
+	// which the content script never updates for worker-driven downloads
+	// (the stream/manifest paths). A re-render during an active download
+	// (the videosMetaChanged push, a manual refresh click) would otherwise
+	// silently reset the row to idle mid-flight and orphan its state.
+	// Restored per row below, keyed by frameId:vidId.
+	const prevStates = new Map();
+	for (const old of list.querySelectorAll('.row')) {
+		if (!old.dataset) continue;
+		const btn = old.querySelector('.download');
+		prevStates.set(`${old.dataset.frameId}:${old.dataset.vidId}`, {
+			state: old.dataset.state || '',
+			initiated: !!old.dataset.initiated,
+			title: (btn && btn.title) || ''
+		});
+	}
 	list.innerHTML = '';
 	if (!videos.length) {
 		list.hidden = true;
@@ -44,8 +62,45 @@ function renderList(videos, filteredCount = 0) {
 		const row = makeRow(video);
 		list.appendChild(row);
 		hydrateRowExtras(video, row); // cached-first thumbnail + size (async)
+		// Restore the row's in-flight/settled download state across the
+		// re-render (see the snapshot above). The "initiated" mark rides
+		// along: it is what tells applyPushedState a late terminal push is
+		// a duplicate for a row THIS popup is driving.
+		// Restore the row's SETTLED state across the re-render (see the
+		// snapshot above). Only terminal-ish states are restored: an
+		// in-flight row is never re-rendered in the first place (the
+		// videosMetaChanged handler defers its re-scan while any row is
+		// downloading — restoring 'downloading' here would resurrect the
+		// initiated mark on a fresh row, and the terminal-push dedup in
+		// applyPushedState would then skip the real settle forever).
+		const snap = prevStates.get(`${video.frameId}:${video.id}`);
+		if (snap && snap.state && snap.state !== 'downloading') {
+			const btn = row.querySelector('.download');
+			if (btn) {
+				// The settled title (filename / error text) lived on the old
+				// button — carry it so a done/error row keeps its tooltip.
+				applyStatusToButton(btn, { state: snap.state, filename: snap.title, error: snap.title });
+			}
+		}
 	}
 	syncRowSelects();
+}
+
+/** Re-scan for row-metadata changes (the videosMetaChanged push), deferred
+    while any row is mid-download. A re-render during an active download
+    detaches the row from its settle path — downloadRow's response applies
+    to the row element captured at click time, and restoring an in-flight
+    snapshot would resurrect the initiated mark so the terminal-push dedup
+    skips the real settle — so the re-scan waits for the transfer to end
+    (retrying every 3 s, capped at ~2 min; a longer download simply picks
+    the fresh metadata up on its next scan/open). */
+function rescanForMeta(attempt = 0) {
+	const list = $('#list');
+	if (list && list.querySelector('.row[data-state="downloading"]')) {
+		if (attempt < 40) setTimeout(() => rescanForMeta(attempt + 1), 3000);
+		return;
+	}
+	main().catch(() => { });
 }
 
 /** The per-row select checkbox rides the LIST's multiplicity, not the
@@ -89,7 +144,12 @@ async function hydrateRowExtras(video, row) {
 			maybeFetchThumbnail(video, thumb);
 		}
 	}
-	if (!video.size && badges && showAdvanced) { // simple rows carry no size badge (and skip the probe)
+	/* Simple rows carry no size badge (and skip the probe entirely). A
+	   MANIFEST url (src is the .m3u8/.mpd itself) is never probed either:
+	   its Content-Length is the PLAYLIST's bytes — a few KB shown as the
+	   video's size is the field's "incorrect filesize" report — so a wrong
+	   size is worse than no size. No probe, no cache read. */
+	if (!video.size && badges && showAdvanced && !MANIFEST_URL_RE.test(String(video.src || ''))) {
 		const cached = await rowCache.get(rowCache.sizeStore, k);
 		if (cached && cached.src === video.src && cached.size) {
 			if (!badges.isConnected) return; // popup closed / row re-rendered meanwhile
@@ -1000,6 +1060,15 @@ chrome.runtime.onMessage.addListener((msg) => {
 		if (!msg.video || msg.video.id == null) return;
 		if (msg.frameId != null) msg.video.frameId = msg.frameId;
 		addLiveVideo(msg.video);
+	} else if (msg.type === 'videosMetaChanged') {
+		// Row metadata changed after this popup rendered (a late SourceBuffer
+		// type, a sealed capture, a swapped src): re-scan — the same path the
+		// refresh button and the extractor findings take. The rows are
+		// snapshots; without this a wrong early value (the field's false
+		// "no audio" badge on .m3u8 rows) never corrected itself. Deferred
+		// while a row is mid-download — re-rendering mid-flight detaches the
+		// row from its settle path (rescanForMeta).
+		rescanForMeta();
 	} else if (msg.type === 'extractorFindings') {
 		// Site-specific extractor findings (YouTube, Vimeo, …) arrived in
 		// the content script AFTER this popup rendered: the rows carry the

@@ -109,6 +109,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 		return;
 	}
 
+	if (msg.type === 'videosMetaChanged' && sender.tab) {
+		// A content script's video entries changed in a way the ROWS show
+		// (the audio SourceBuffer's type landed after the render, a capture
+		// sealed, a player swapped its src): relay the signal and let an
+		// open popup re-scan — its rows are snapshots, and without this a
+		// late-arriving value (the field's false "no audio" badge) never
+		// corrected itself. Debounced content-side (scheduleMetaPush).
+		chrome.runtime.sendMessage({
+			type: 'videosMetaChanged',
+			frameId: senderFrameId(sender),
+		}).catch(() => { });
+		return;
+	}
+
 	if (msg.type === 'extractorFindings' && sender.tab) {
 		// A content script merged site-specific extractor findings (YouTube,
 		// Vimeo, …) into its video entries. Findings usually arrive AFTER an
