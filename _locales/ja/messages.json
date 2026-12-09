@@ -249,7 +249,25 @@
 	"optResetDone": { "message": "デフォルトにリセットされました。" },
 	"optResetError": { "message": "設定をリセットできませんでした: $1" },
 	"optResetConfirm": { "message": "すべての設定をデフォルトにリセットしますか?" },
-	"cmdOpenPopup": { "message": "動画リストポップアップを開く" }
+	"cmdOpenPopup": { "message": "動画リストポップアップを開く" },
 
-
+	"popHelp": { "message": "ヘルプ" },
+	"helpTitle": { "message": "ヘルプ — Page Video Downloader" },
+	"helpH1": { "message": "ヘルプ" },
+	"helpIntro": { "message": "Page Video Downloader の使い方と、知っておくと便利なポイント。" },
+	"helpKeysH2": { "message": "キーボードショートカット" },
+	"helpKeysDesc": { "message": "最初の2つは、ポップアップまたはサイドパネルを開いてフォーカスがある間に機能します。" },
+	"helpKeyAll": { "message": "リスト内のすべての動画をダウンロード" },
+	"helpKeyFirst": { "message": "リストの最初の動画をダウンロード" },
+	"helpKeyOpen": { "message": "どのページからでもポップアップを開く" },
+	"helpMacHint": { "message": "Mac では Ctrl の代わりに Command (⌘) を使ってください。" },
+	"helpCasesH2": { "message": "知っておきたいこと" },
+	"helpStayTitle": { "message": "ダウンロードが完了するまでページから離れないでください" },
+	"helpStay": { "message": "一部のサイトは動画 URL に有効期間の短いトークンを付けます — 数分すると期限切れになります。拡張子はページ自身のプレイヤーを読み直すことでこのトークンを更新しますが、ページが開いている間だけです。ダウンロード中に別のページへ移動したりタブを閉じたりすると、ダウンロードが途中で失敗することがあります。" },
+	"helpDrmTitle": { "message": "DRM 保護された動画は保存できません" },
+	"helpDrm": { "message": "DRM バッジの付いた行は暗号化されたストリーム (Widevine など) を再生します。これらをキャプチャできる拡張機能はありません — これはブラウザの仕様であり、この拡張機能の制限ではありません。" },
+	"helpShadowTitle": { "message": "見えないプレイヤーがあります" },
+	"helpShadow": { "message": "閉じた shadow root 内の動画はブラウザ自体によってすべての拡張機能から遮断されているため、一覧表示もダウンロードもできません。" },
+	"helpGateTitle": { "message": "ダウンロードが拒否された場合" },
+	"helpGate": { "message": "一部のサイトは直接ダウンロードをブロックします (403)。拡張子はページ自身の身元で再試行し、再生中のプレイヤーが出力しているバイトをフォールバックとして保存できます。再生自体がブロックされる場合は、行はすべての試行を示すエラーで終了します。" }
 }

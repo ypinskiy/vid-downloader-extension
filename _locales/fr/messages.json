@@ -249,7 +249,25 @@
 	"optResetDone": { "message": "Paramètres réinitialisés." },
 	"optResetError": { "message": "Impossible de réinitialiser les paramètres : $1" },
 	"optResetConfirm": { "message": "Réinitialiser tous les paramètres à leurs valeurs par défaut ?" },
-	"cmdOpenPopup": { "message": "Open the video list popup" }
+	"cmdOpenPopup": { "message": "Open the video list popup" },
 
-
+	"popHelp": { "message": "Aide" },
+	"helpTitle": { "message": "Aide — Page Video Downloader" },
+	"helpH1": { "message": "Aide" },
+	"helpIntro": { "message": "Comment utiliser Page Video Downloader, et quelques éléments à connaître." },
+	"helpKeysH2": { "message": "Raccourcis clavier" },
+	"helpKeysDesc": { "message": "Les deux premiers fonctionnent quand la fenêtre contextuelle ou le panneau latéral est ouvert et a le focus." },
+	"helpKeyAll": { "message": "Télécharger toutes les vidéos de la liste" },
+	"helpKeyFirst": { "message": "Télécharger la première vidéo de la liste" },
+	"helpKeyOpen": { "message": "Ouvrir la fenêtre contextuelle depuis n’importe quelle page" },
+	"helpMacHint": { "message": "Sur Mac, utilisez Commande (⌘) au lieu de Ctrl." },
+	"helpCasesH2": { "message": "Bon à savoir" },
+	"helpStayTitle": { "message": "Restez sur la page jusqu’à la fin du téléchargement" },
+	"helpStay": { "message": "Certains sites placent un jeton éphémère dans l’URL de la vidéo — il expire au bout de quelques minutes. L’extension actualise ces jetons en relisant le lecteur de la page, mais uniquement tant que la page reste ouverte. Si vous quittez la page ou fermez l’onglet en cours de téléchargement, celui-ci peut échouer partiellement." },
+	"helpDrmTitle": { "message": "Les vidéos protégées par DRM ne peuvent pas être enregistrées" },
+	"helpDrm": { "message": "Les lignes avec un badge DRM lisent des flux chiffrés (Widevine et autres). Aucune extension ne peut les capturer — c’est le choix du navigateur, pas une limitation de celle-ci." },
+	"helpShadowTitle": { "message": "Certains lecteurs sont invisibles" },
+	"helpShadow": { "message": "Une vidéo dans une ombre fermée (closed shadow root) est isolée de toute extension par le navigateur lui-même : elle ne peut ni être listée ni téléchargée." },
+	"helpGateTitle": { "message": "Si un téléchargement est refusé" },
+	"helpGate": { "message": "Certains sites bloquent les téléchargements directs (une erreur 403). L’extension réessaie avec l’identité de la page elle-même et peut enregistrer en secours les octets que le lecteur est en train de lire. Si même la lecture est bloquée, la ligne s’arrête sur une erreur listant toutes les tentatives." }
 }

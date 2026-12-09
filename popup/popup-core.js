@@ -67,6 +67,9 @@ const logErr = (...args) => console.error('[video-dl popup]', ...args);
 const audioNote = $('#audioNote'); // absent in test stubs: guarded where used
 $('#refresh').addEventListener('click', () => main());
 $('#settings').addEventListener('click', () => chrome.runtime.openOptionsPage());
+// The help page opens as a tab (works in popup AND side-panel mode — the
+// panel embeds this same page, and a tab lands in the current window).
+$('#help').addEventListener('click', () => chrome.tabs.create({ url: chrome.runtime.getURL('help/help.html') }));
 const downloadAllBtn = $('#downloadAll');
 // NB: the listener must be an ARROW WRAPPER, not the bare `downloadAll`
 // identifier. An element with id="downloadAll" creates a NAMED-ACCESS

@@ -1,0 +1,39 @@
+/* Help-page additions — everything else (the token set, the dark-mode
+   remap, the page column, the section cards, the code-chip `code` styling
+   the key caps use) comes from options/options.css, linked first. No new
+   tokens: this page introduces none (DESIGN.md). */
+
+.key-row {
+	display: flex;
+	gap: 10px;
+	align-items: baseline;
+	margin: 10px 0;
+}
+
+.key-row .keys {
+	flex: 0 0 185px;
+	white-space: nowrap;
+}
+
+.key-desc {
+	font-size: 13px;
+}
+
+.case {
+	margin: 14px 0 0;
+	font-size: 13px;
+}
+
+.case:first-of-type {
+	margin-top: 6px;
+}
+
+.case strong {
+	display: block;
+	margin-bottom: 3px;
+	font-size: 13.5px;
+}
+
+.case .desc {
+	margin: 0;
+}

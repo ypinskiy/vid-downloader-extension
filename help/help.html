@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+	<meta charset="utf-8" />
+	<title data-i18n="helpTitle">Help — Page Video Downloader</title>
+	<!-- options.css carries the whole token set (light + dark), the page
+	     column, the section cards, and the code-chip `code` styling the
+	     keyboard key caps use — the help page is a settings-column twin. -->
+	<link rel="stylesheet" href="../options/options.css" />
+	<link rel="stylesheet" href="help.css" />
+</head>
+
+<body>
+	<main>
+		<h1 data-i18n="helpH1">Help</h1>
+		<p class="intro" data-i18n="helpIntro">
+			How to use Page Video Downloader, and a few things worth knowing.
+		</p>
+
+		<section>
+			<h2 data-i18n="helpKeysH2">Keyboard shortcuts</h2>
+			<p class="desc" data-i18n="helpKeysDesc">
+				The first two work while the popup or side panel is open and focused.
+			</p>
+			<div class="key-row">
+				<span class="keys"><code>Ctrl</code> + <code>Enter</code></span>
+				<span class="key-desc" data-i18n="helpKeyAll">Download every video in the list</span>
+			</div>
+			<div class="key-row">
+				<span class="keys"><code>Ctrl</code> + <code>Shift</code> + <code>D</code></span>
+				<span class="key-desc" data-i18n="helpKeyFirst">Download the first video in the list</span>
+			</div>
+			<div class="key-row">
+				<span class="keys"><code>Ctrl</code> + <code>Shift</code> + <code>O</code></span>
+				<span class="key-desc" data-i18n="helpKeyOpen">Open the popup from any page</span>
+			</div>
+			<p class="hint" data-i18n="helpMacHint">On a Mac, use Command (⌘) instead of Ctrl.</p>
+		</section>
+
+		<section>
+			<h2 data-i18n="helpCasesH2">Good to know</h2>
+			<p class="case">
+				<strong data-i18n="helpStayTitle">Stay on the page until a download finishes</strong>
+				<span class="desc" data-i18n="helpStay">
+					Some sites put a short-lived token in the video URL — it expires
+					after a few minutes. The extension refreshes such tokens by
+					re-reading the page's own player, but only while the page is still
+					open. If you navigate away or close the tab mid-download, the
+					download can fail partway through.
+				</span>
+			</p>
+			<p class="case">
+				<strong data-i18n="helpDrmTitle">DRM-protected videos can't be saved</strong>
+				<span class="desc" data-i18n="helpDrm">
+					Rows with a DRM badge play encrypted streams (Widevine and
+					friends). No extension can capture those — it's the browser's
+					design, not a limitation of this one.
+				</span>
+			</p>
+			<p class="case">
+				<strong data-i18n="helpShadowTitle">Some players can't be seen</strong>
+				<span class="desc" data-i18n="helpShadow">
+					A video inside a closed shadow root is sealed away from every
+					extension by the browser itself, so it can't be listed or
+					downloaded.
+				</span>
+			</p>
+			<p class="case">
+				<strong data-i18n="helpGateTitle">If a download is refused</strong>
+				<span class="desc" data-i18n="helpGate">
+					Some sites block direct downloads (a 403). The extension retries
+					through the page's own identity and can fall back to saving the
+					bytes the player itself is playing. If even playback is blocked,
+					the row settles with an error naming every attempt.
+				</span>
+			</p>
+		</section>
+	</main>
+
+	<script src="../shared/i18n.js"></script>
+	<script src="help.js"></script>
+</body>
+
+</html>

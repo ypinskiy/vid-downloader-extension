@@ -249,7 +249,25 @@
 	"optResetDone": { "message": "Ajustes restablecidos." },
 	"optResetError": { "message": "No se pudieron restablecer los ajustes: $1" },
 	"optResetConfirm": { "message": "¿Restablecer todos los ajustes a sus valores predeterminados?" },
-	"cmdOpenPopup": { "message": "Open the video list popup" }
+	"cmdOpenPopup": { "message": "Open the video list popup" },
 
-
+	"popHelp": { "message": "Ayuda" },
+	"helpTitle": { "message": "Ayuda — Page Video Downloader" },
+	"helpH1": { "message": "Ayuda" },
+	"helpIntro": { "message": "Cómo usar Page Video Downloader y algunas cosas que conviene saber." },
+	"helpKeysH2": { "message": "Atajos de teclado" },
+	"helpKeysDesc": { "message": "Los dos primeros funcionan mientras el cuadro emergente o el panel lateral estén abiertos y con el foco." },
+	"helpKeyAll": { "message": "Descargar todos los vídeos de la lista" },
+	"helpKeyFirst": { "message": "Descargar el primer vídeo de la lista" },
+	"helpKeyOpen": { "message": "Abrir el cuadro emergente desde cualquier página" },
+	"helpMacHint": { "message": "En Mac, usa Comando (⌘) en lugar de Ctrl." },
+	"helpCasesH2": { "message": "Conviene saber" },
+	"helpStayTitle": { "message": "Permanece en la página hasta que termine la descarga" },
+	"helpStay": { "message": "Algunos sitios ponen un token de duración corta en la URL del vídeo: caduca a los pocos minutos. La extensión renueva esos tokens volviendo a leer el reproductor de la página, pero solo mientras la página sigue abierta. Si te vas o cierras la pestaña a mitad de la descarga, puede fallar a medias." },
+	"helpDrmTitle": { "message": "Los vídeos con DRM no se pueden guardar" },
+	"helpDrm": { "message": "Las filas con insignia de DRM reproducen flujos cifrados (Widevine y similares). Ninguna extensión puede capturarlos: es el diseño del navegador, no una limitación de esta extensión." },
+	"helpShadowTitle": { "message": "Algunos reproductores son invisibles" },
+	"helpShadow": { "message": "Un vídeo dentro de una shadow root cerrada queda aislado de toda extensión por el propio navegador: no puede listarse ni descargarse." },
+	"helpGateTitle": { "message": "Si una descarga es rechazada" },
+	"helpGate": { "message": "Algunos sitios bloquean las descargas directas (un 403). La extensión lo reintenta con la identidad de la propia página y puede guardar como respaldo los bytes que el reproductor está reproduciendo. Si incluso la reproducción está bloqueada, la fila termina con un error que nombra todos los intentos." }
 }

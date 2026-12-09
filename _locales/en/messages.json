@@ -249,7 +249,25 @@
 	"optResetDone": { "message": "Reset to defaults." },
 	"optResetError": { "message": "Could not reset settings: $1" },
 	"optResetConfirm": { "message": "Reset all settings to their defaults?" },
-	"cmdOpenPopup": { "message": "Open the video list popup" }
+	"cmdOpenPopup": { "message": "Open the video list popup" },
 
-
+	"popHelp": { "message": "Help" },
+	"helpTitle": { "message": "Help — Page Video Downloader" },
+	"helpH1": { "message": "Help" },
+	"helpIntro": { "message": "How to use Page Video Downloader, and a few things worth knowing." },
+	"helpKeysH2": { "message": "Keyboard shortcuts" },
+	"helpKeysDesc": { "message": "The first two work while the popup or side panel is open and focused." },
+	"helpKeyAll": { "message": "Download every video in the list" },
+	"helpKeyFirst": { "message": "Download the first video in the list" },
+	"helpKeyOpen": { "message": "Open the popup from any page" },
+	"helpMacHint": { "message": "On a Mac, use Command (⌘) instead of Ctrl." },
+	"helpCasesH2": { "message": "Good to know" },
+	"helpStayTitle": { "message": "Stay on the page until a download finishes" },
+	"helpStay": { "message": "Some sites put a short-lived token in the video URL — it expires after a few minutes. The extension refreshes such tokens by re-reading the page’s own player, but only while the page is still open. If you navigate away or close the tab mid-download, the download can fail partway through." },
+	"helpDrmTitle": { "message": "DRM-protected videos can’t be saved" },
+	"helpDrm": { "message": "Rows with a DRM badge play encrypted streams (Widevine and friends). No extension can capture those — it’s the browser’s design, not a limitation of this one." },
+	"helpShadowTitle": { "message": "Some players can’t be seen" },
+	"helpShadow": { "message": "A video inside a closed shadow root is sealed away from every extension by the browser itself, so it can’t be listed or downloaded." },
+	"helpGateTitle": { "message": "If a download is refused" },
+	"helpGate": { "message": "Some sites block direct downloads (a 403). The extension retries through the page’s own identity and can fall back to saving the bytes the player itself is playing. If even playback is blocked, the row settles with an error naming every attempt." }
 }

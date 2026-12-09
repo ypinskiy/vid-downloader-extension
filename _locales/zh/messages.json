@@ -249,7 +249,25 @@
 	"optResetDone": { "message": "已重置为默认值。" },
 	"optResetError": { "message": "无法重置设置: $1" },
 	"optResetConfirm": { "message": "将所有设置重置为其默认值?" },
-	"cmdOpenPopup": { "message": "打开视频列表弹出窗口" }
+	"cmdOpenPopup": { "message": "打开视频列表弹出窗口" },
 
-
+	"popHelp": { "message": "帮助" },
+	"helpTitle": { "message": "帮助 — Page Video Downloader" },
+	"helpH1": { "message": "帮助" },
+	"helpIntro": { "message": "Page Video Downloader 的使用方法，以及一些值得了解的事项。" },
+	"helpKeysH2": { "message": "键盘快捷键" },
+	"helpKeysDesc": { "message": "前两个快捷键在弹窗或侧边面板打开并获得焦点时生效。" },
+	"helpKeyAll": { "message": "下载列表中的所有视频" },
+	"helpKeyFirst": { "message": "下载列表中的第一个视频" },
+	"helpKeyOpen": { "message": "从任意页面打开弹窗" },
+	"helpMacHint": { "message": "在 Mac 上，请使用 Command (⌘) 代替 Ctrl。" },
+	"helpCasesH2": { "message": "需要了解的事项" },
+	"helpStayTitle": { "message": "下载完成前请留在页面上" },
+	"helpStay": { "message": "一些网站会在视频 URL 中放入短期令牌——几分钟后即过期。扩展通过重新读取页面自身的播放器来刷新此类令牌，但仅在页面保持打开时有效。如果在中途离开页面或关闭标签页，下载可能会部分失败。" },
+	"helpDrmTitle": { "message": "受 DRM 保护的视频无法保存" },
+	"helpDrm": { "message": "带有 DRM 徽标的行播放的是加密流（Widevine 等）。任何扩展都无法捕获它们——这是浏览器本身的设计，并非本扩展的限制。" },
+	"helpShadowTitle": { "message": "有些播放器不可见" },
+	"helpShadow": { "message": "位于已关闭 shadow root 中的视频被浏览器本身与所有扩展隔离，因此无法列出或下载。" },
+	"helpGateTitle": { "message": "如果下载被拒绝" },
+	"helpGate": { "message": "一些网站会阻止直接下载（403）。扩展会使用页面自身的身份重试，并可以回退为保存播放器正在播放的字节。如果连播放都被阻止，该行会以列出所有尝试的错误结束。" }
 }

@@ -249,7 +249,25 @@
 	"optResetDone": { "message": "Redefinido para padrões." },
 	"optResetError": { "message": "Não foi possível redefinir as configurações: $1" },
 	"optResetConfirm": { "message": "Redefinir todas as configurações para seus padrões?" },
-	"cmdOpenPopup": { "message": "Abrir o popup da lista de vídeos" }
+	"cmdOpenPopup": { "message": "Abrir o popup da lista de vídeos" },
 
-
+	"popHelp": { "message": "Ajuda" },
+	"helpTitle": { "message": "Ajuda — Page Video Downloader" },
+	"helpH1": { "message": "Ajuda" },
+	"helpIntro": { "message": "Como usar o Page Video Downloader e algumas coisas que vale a pena saber." },
+	"helpKeysH2": { "message": "Atalhos de teclado" },
+	"helpKeysDesc": { "message": "Os dois primeiros funcionam enquanto o popup ou o painel lateral estiver aberto e em foco." },
+	"helpKeyAll": { "message": "Baixar todos os vídeos da lista" },
+	"helpKeyFirst": { "message": "Baixar o primeiro vídeo da lista" },
+	"helpKeyOpen": { "message": "Abrir o popup de qualquer página" },
+	"helpMacHint": { "message": "No Mac, use Command (⌘) em vez de Ctrl." },
+	"helpCasesH2": { "message": "Bom saber" },
+	"helpStayTitle": { "message": "Permaneça na página até o download terminar" },
+	"helpStay": { "message": "Alguns sites colocam um token de curta duração na URL do vídeo — ele expira em poucos minutos. A extensão renova esses tokens relendo o player da página, mas apenas enquanto a página continuar aberta. Se você sair ou fechar a aba no meio do download, ele pode falhar parcialmente." },
+	"helpDrmTitle": { "message": "Vídeos com DRM não podem ser salvos" },
+	"helpDrm": { "message": "Linhas com o selo de DRM reproduzem fluxos criptografados (Widevine e similares). Nenhuma extensão consegue capturá-los — é o design do navegador, não uma limitação desta extensão." },
+	"helpShadowTitle": { "message": "Alguns players são invisíveis" },
+	"helpShadow": { "message": "Um vídeo dentro de uma shadow root fechada fica isolado de todas as extensões pelo próprio navegador: não pode ser listado nem baixado." },
+	"helpGateTitle": { "message": "Se um download for recusado" },
+	"helpGate": { "message": "Alguns sites bloqueiam downloads diretos (um 403). A extensão tenta novamente com a identidade da própria página e pode salvar como respaldo os bytes que o player está reproduzindo. Se até a reprodução for bloqueada, a linha termina com um erro listando todas as tentativas." }
 }

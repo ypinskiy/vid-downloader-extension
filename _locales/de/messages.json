@@ -249,7 +249,25 @@
 	"optResetDone": { "message": "Auf Standardwerte zurückgesetzt." },
 	"optResetError": { "message": "Einstellungen konnten nicht zurückgesetzt werden: $1" },
 	"optResetConfirm": { "message": "Alle Einstellungen auf ihre Standardwerte zurücksetzen?" },
-	"cmdOpenPopup": { "message": "Videoliste-Popup öffnen" }
+	"cmdOpenPopup": { "message": "Videoliste-Popup öffnen" },
 
-
+	"popHelp": { "message": "Hilfe" },
+	"helpTitle": { "message": "Hilfe — Page Video Downloader" },
+	"helpH1": { "message": "Hilfe" },
+	"helpIntro": { "message": "So verwenden Sie Page Video Downloader — und ein paar Dinge, die es zu wissen lohnt." },
+	"helpKeysH2": { "message": "Tastenkürzel" },
+	"helpKeysDesc": { "message": "Die ersten beiden funktionieren, während das Popup oder Sidepanel geöffnet ist und den Fokus hat." },
+	"helpKeyAll": { "message": "Alle Videos in der Liste herunterladen" },
+	"helpKeyFirst": { "message": "Das erste Video in der Liste herunterladen" },
+	"helpKeyOpen": { "message": "Das Popup auf jeder Seite öffnen" },
+	"helpMacHint": { "message": "Unter Mac anstelle von Ctrl die Taste Command (⌘) verwenden." },
+	"helpCasesH2": { "message": "Gut zu wissen" },
+	"helpStayTitle": { "message": "Bleiben Sie auf der Seite, bis der Download fertig ist" },
+	"helpStay": { "message": "Manche Websites schreiben einen kurzlebigen Token in die Video-URL — er läuft nach wenigen Minuten ab. Die Erweiterung erneuert solche Tokens, indem sie den Player der Seite erneut liest, aber nur solange die Seite geöffnet bleibt. Wenn Sie die Seite verlassen oder den Tab während des Downloads schließen, kann der Download teilweise fehlschlagen." },
+	"helpDrmTitle": { "message": "DRM-geschützte Videos können nicht gespeichert werden" },
+	"helpDrm": { "message": "Zeilen mit DRM-Symbol spielen verschlüsselte Streams (Widevine und ähnliche). Keine Erweiterung kann diese aufzeichnen — das ist eine Eigenschaft des Browsers, keine Einschränkung dieser Erweiterung." },
+	"helpShadowTitle": { "message": "Manche Player sind unsichtbar" },
+	"helpShadow": { "message": "Ein Video in einer geschlossenen Shadow Root ist vom Browser selbst vor allen Erweiterungen abgeschottet — es kann weder gelistet noch heruntergeladen werden." },
+	"helpGateTitle": { "message": "Wenn ein Download abgelehnt wird" },
+	"helpGate": { "message": "Manche Websites blockieren direkte Downloads (ein 403). Die Erweiterung versucht es erneut mit der Identität der Seite selbst und kann als Fallback die Bytes speichern, die der Player gerade abspielt. Ist sogar die Wiedergabe blockiert, endet die Zeile mit einem Fehler, der alle Versuche nennt." }
 }
