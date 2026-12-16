@@ -53,7 +53,12 @@ function typeFor(file) { return MIME[path.extname(file).toLowerCase()] || 'appli
 
 /** Serve a file with full Range support; `extraHeaders` (e.g. a forced
     Content-Disposition) are added to both the 200 and 206 responses. */
-function serveFile(req, res, file, extraHeaders = {}) {
+function serveFile(req, res, file, extraHeaders = {}, opts = {}) {
+	// opts.noCors: send NO Access-Control-Allow-Origin — the /gatednoacao/
+	// gate (the erome field case: the CDN sends no ACAO, so a page-context
+	// fetch is CORS-blocked no matter the credentials mode). Every other
+	// endpoint keeps the wildcard ACAO.
+	const acao = opts.noCors ? {} : { 'Access-Control-Allow-Origin': '*' };
 	const data = fs.readFileSync(file);
 	const type = typeFor(file);
 	const range = req.headers.range;
@@ -68,7 +73,7 @@ function serveFile(req, res, file, extraHeaders = {}) {
 		}
 		end = Math.min(end, data.length - 1);
 		res.writeHead(206, {
-			'Access-Control-Allow-Origin': '*',
+			...acao,
 			'Content-Type': type,
 			'Content-Range': `bytes ${start}-${end}/${data.length}`,
 			'Content-Length': end - start + 1,
@@ -78,7 +83,7 @@ function serveFile(req, res, file, extraHeaders = {}) {
 		return res.end(data.subarray(start, end + 1));
 	}
 	res.writeHead(200, {
-		'Access-Control-Allow-Origin': '*',
+		...acao,
 		'Content-Type': type,
 		'Content-Length': data.length,
 		'Accept-Ranges': 'bytes',
@@ -457,6 +462,48 @@ export function startServer({ assetsDir, stateFile, port = 0 }) {
 						const loop = new Set(['localhost', '127.0.0.1', '::1']);
 						return (loop.has(a) && loop.has(b)) || (a === b);
 					});
+			}
+			// NO-CORS REFERER GATE: the same Referer hotlink gate as /gated/,
+			// but WITHOUT the Access-Control-Allow-Origin header — the field
+			// case (erome) verbatim: a page-context fetch is CORS-blocked
+			// (the bytes unreadable even though the request itself passes
+			// the gate), so ONLY the extension's privileged fetch can read
+			// the response — and only when it carries the page's Referer
+			// (the temporary-DNR-rule retry). Hits are logged under
+			// d='gatednoacao' like the other gates.
+			if (u.pathname.startsWith('/gatednoacao/')) {
+				const rel = decodeURIComponent(u.pathname.replace(/^\/gatednoacao\/?/, ''));
+				const file = path.resolve(assetsDir, 'gatednoacao', rel);
+				const entry = (status) => ({
+					d: 'gatednoacao',
+					p: `/gatednoacao/${rel}`,
+					ref: !!req.headers.referer,
+					tok: false,
+					status,
+				});
+				// The SAME loopback-equivalence check as /gated/ (the page
+				// may name the server localhost or 127.0.0.1).
+				const ref = String(req.headers.referer || '');
+				const m = /^https?:\/\/([^\/?#]+)/.exec(ref);
+				let allowedReq = false;
+				if (m) {
+					const a = m[1].split(':')[0].toLowerCase();
+					const b = String(req.headers.host || '').split(':')[0].toLowerCase();
+					const loop = new Set(['localhost', '127.0.0.1', '::1']);
+					allowedReq = (loop.has(a) && loop.has(b)) || (a === b);
+				}
+				if (!fs.existsSync(file)) {
+					logGateHit(stateFile, entry(404));
+					res.writeHead(404); // NO ACAO — that is the point of this gate
+					return res.end('Not Found');
+				}
+				if (!allowedReq) {
+					logGateHit(stateFile, entry(403));
+					res.writeHead(403); // NO ACAO
+					return res.end('Forbidden');
+				}
+				logGateHit(stateFile, entry(req.headers.range ? 206 : 200));
+				return serveFile(req, res, file, {}, { noCors: true });
 			}
 			// HEADER GATE: only requests carrying the player's token pass
 			// — NO plain re-fetch (page or worker) can work, so a stream

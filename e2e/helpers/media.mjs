@@ -475,6 +475,42 @@ function makePages(A) {
 	// routed through the manifest path first) is downloadable ONLY via
 	// the capture: the extension must fall back to capturing what the
 	// player itself fetched.
+	// The NO-CORS referer gate (32-gated-noacao): the page loads from
+	// http://localhost:<port>/ and the media lives under the OTHER loopback
+	// name (http://127.0.0.1:<port>/gatednoacao/) — CROSS-ORIGIN, so a
+	// page-context fetch of the media is CORS-blocked (the gate sends NO
+	// Access-Control-Allow-Origin), exactly like the real referer-gated
+	// CDN (a www.erome.com page vs a v98-sbg.erome.com media host). The
+	// <video> element still plays it (media requests carry the page's
+	// Referer and are not CORS-checked) — the "plays fine, downloads 403"
+	// field report, reproduced deterministically.
+	write('gatednoacao.html', 'Referer-gated stream (no CORS)', `
+		<h1>Referer-gated stream (no CORS)</h1>
+		<video id="v1" controls width="360"></video>
+		<script>
+			document.getElementById('v1').src = 'http://127.0.0.1:' + location.port + '/gatednoacao/video.mp4';
+		</script>`);
+
+	// The gated-STREAM twins (33-gated-stream-noacao): the SAME no-CORS
+	// referer gate, but the row is a MANIFEST (.m3u8 / .mpd) — the
+	// page-context manifest read is CORS-blocked (no ACAO), so the
+	// download can only land through the worker's Referer-injected
+	// fetches (the makeRefererGate DNR rule). Cross-origin (localhost
+	// page vs 127.0.0.1 media), like the direct-URL fixture above.
+	write('gated-stream-noacao.html', 'Referer-gated HLS stream (no CORS)', `
+		<h1>Referer-gated HLS stream (no CORS)</h1>
+		<video id="v1" controls width="360"></video>
+		<script>
+			document.getElementById('v1').src = 'http://127.0.0.1:' + location.port + '/gatednoacao/hls/master.m3u8';
+		</script>`);
+
+	write('gated-dash-noacao.html', 'Referer-gated DASH stream (no CORS)', `
+		<h1>Referer-gated DASH stream (no CORS)</h1>
+		<video id="v1" controls width="360"></video>
+		<script>
+			document.getElementById('v1').src = 'http://127.0.0.1:' + location.port + '/gatednoacao/dash/stream.mpd';
+		</script>`);
+
 	write('gatedhdr-mse.html', 'Gated header MSE page', `
 		<h1>Gated header MSE stream</h1>
 		<video id="v1" controls muted width="360">
@@ -1038,6 +1074,22 @@ export function generateMedia({ force = false } = {}) {
 		fs.rmSync(gatedHdr, { recursive: true, force: true });
 		copyTree(hls, path.join(gatedHdr, 'hls'));
 		copyTree(mse, path.join(gatedHdr, 'mse'));
+	}
+	// The NO-CORS referer gate's files (32-gated-noacao + the
+	// gated-STREAM twin 33-gated-stream-noacao): a plain MP4 (the
+	// direct-URL field case — erome: the video plays, every
+	// extension-identity download 403s) AND the HLS/DASH trees (the
+	// page-context manifest read is CORS-blocked there too, so only the
+	// worker's Referer-injected fetches can pass).
+	const gatedNoAcao = path.join(A, 'gatednoacao');
+	if (force || !fs.existsSync(path.join(gatedNoAcao, 'video.mp4'))
+			|| !fs.existsSync(path.join(gatedNoAcao, 'hls', 'master.m3u8'))
+			|| !fs.existsSync(path.join(gatedNoAcao, 'dash', 'stream.mpd'))) {
+		fs.rmSync(gatedNoAcao, { recursive: true, force: true });
+		fs.mkdirSync(gatedNoAcao, { recursive: true });
+		fs.copyFileSync(path.join(media, 'video-withaudio.mp4'), path.join(gatedNoAcao, 'video.mp4'));
+		copyTree(hls, path.join(gatedNoAcao, 'hls'));
+		copyTree(dash, path.join(gatedNoAcao, 'dash'));
 	}
 	// Generate a simple WebVTT subtitle file for the subs.html fixture
 	const subsDir = path.join(A, 'media');

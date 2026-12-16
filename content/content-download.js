@@ -322,6 +322,18 @@ function streamFileDownload(file, size, mime, filename, videoId, audioOnly, entr
     the body is read, so the popup's progress bar tracks the fetch.
     `audioOnly` / `alsoAudio` ride the downloadStart message (the
     background decodes the audio track at the end). */
+/** The page's own Referer (its origin + '/') — the identity a referer-
+    gated CDN accepts where the extension's requests 403. The worker
+    injects it into a refused background fetch via a temporary DNR rule
+    (fetch itself cannot set the forbidden Referer header — Chromium
+    strips it even in the extension context). An opaque origin ('null',
+    e.g. a sandboxed iframe) yields ''. */
+function pageReferer() {
+	try {
+		return /^https?:/i.test(location.origin) ? location.origin + '/' : '';
+	} catch { return ''; }
+}
+
 async function fetchAndShip(url, filename, videoId, report, audioOnly, entry, alsoAudio) {
 	const blob = await fetchVideo(url, report);
 	const mime = blob.type || 'application/octet-stream';
@@ -1139,6 +1151,7 @@ async function performDownload(entry, opts) {
 						alsoAudio,
 						title: entry.title,
 						host: pageHost,
+						pageRef: pageReferer(),
 					});
 					if (resp && resp.ok) return withAudioError({ ok: true, source: 'background' }, resp);
 					throw new Error((resp && resp.error) || 'Background download failed');
@@ -1186,6 +1199,7 @@ async function performDownload(entry, opts) {
 					videoId: entry.id,
 					title: entry.title,
 					host: pageHost,
+					pageRef: pageReferer(),
 				});
 				if (resp && resp.ok) return { ok: true, source: 'background' };
 				throw new Error((resp && resp.error) || 'Background download failed');
@@ -1358,9 +1372,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 			sendResponse({ ok: false, error: L('errBlockedSite', 'The extension is disabled on this site.') });
 			return;
 		}
+		// The reply ALSO carries this frame's origin (pageRef): when the
+		// page-context read is CORS-blocked (a referer-gated CDN with no
+		// Access-Control-Allow-Origin), the worker's fallback fetch needs
+		// it to inject the page's Referer via a temporary DNR rule (the
+		// downloadStream handler captures it even on the failure reply).
 		fetchManifestText(String(msg.url || ''))
-			.then((text) => sendResponse({ ok: true, text }))
-			.catch((e) => sendResponse({ ok: false, error: (e && e.message) || String(e) }));
+			.then((text) => sendResponse({ ok: true, text, pageRef: pageReferer() }))
+			.catch((e) => sendResponse({ ok: false, error: (e && e.message) || String(e), pageRef: pageReferer() }));
 		return true; // async response
 	}
 

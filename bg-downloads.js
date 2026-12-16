@@ -901,18 +901,35 @@ function parseDashManifest(text, baseUrl) {
 
 /** Fetch a manifest's TEXT in the worker context. The cancel flag aborts
     an in-flight fetch (and a cancel before the fetch is a hard stop). */
-async function fetchManifestText(url, cancelFlag) {
+async function fetchManifestText(url, cancelFlag, gate) {
 	if (cancelFlag && cancelFlag.cancelled) throw new Error(ERR_CANCELED);
+	const opts = {
+		credentials: 'include',
+		cache: 'no-store',
+		signal: (cancelFlag && cancelFlag.signal) || undefined,
+	};
 	let res;
 	try {
-		res = await fetch(url, {
-			credentials: 'include',
-			cache: 'no-store',
-			signal: (cancelFlag && cancelFlag.signal) || undefined,
-		});
+		res = await fetch(url, opts);
 	} catch (e) {
 		if (cancelFlag && cancelFlag.cancelled) throw new Error(ERR_CANCELED);
 		throw e;
+	}
+	// A refusal on a REFERER-gated CDN: the page's identity passes where
+	// the extension's does not. Retry once with the page's Referer
+	// injected — `gate` (makeRefererGate in bg-io.js) installs its
+	// origin-scoped DNR session rule on the first ensure and keeps it for
+	// the whole download, so the plain re-fetch below already carries the
+	// Referer (and every later segment fetch is covered for free).
+	if ((res.status === 401 || res.status === 403) && gate && await gate.ensure(url)) {
+		console.log(`[video-dl bg] manifest fetch refused (HTTP ${res.status}) — retrying with the page's Referer via the DNR rule`);
+		try { if (res.body && typeof res.body.cancel === 'function') res.body.cancel().catch(() => { }); } catch { /* nothing to cancel */ }
+		try {
+			res = await fetch(url, opts);
+		} catch (e) {
+			if (cancelFlag && cancelFlag.cancelled) throw new Error(ERR_CANCELED);
+			throw e;
+		}
 	}
 	if (!res.ok) throw new Error(T('errFetchFailed', `Fetch failed: HTTP ${res.status}`, res.status));
 	return res.text();
@@ -944,8 +961,8 @@ function parseManifestText(text, url) {
 
 /** Fetch a manifest (in the worker) and parse it — the worker-context
     half of the manifest path. */
-async function fetchAndParseManifest(url, cancelFlag) {
-	const text = await fetchManifestText(url, cancelFlag);
+async function fetchAndParseManifest(url, cancelFlag, gate) {
+	const text = await fetchManifestText(url, cancelFlag, gate);
 	return parseManifestText(text, url);
 }
 
@@ -1095,7 +1112,7 @@ function makeProgressReporter(frameId, videoId) {
 const SEGMENT_TRANSIENT_RETRIES = 3;
 const SEGMENT_TOKEN_SWAPS = 3;
 
-async function downloadSegmentList(segments, total, report, cancelFlag, tokenRefresher) {
+async function downloadSegmentList(segments, total, report, cancelFlag, tokenRefresher, gate) {
 	if (!segments || !segments.length) {
 		throw new Error(T('errNoSegments', 'The stream playlist has no segments.'));
 	}
@@ -1114,6 +1131,7 @@ async function downloadSegmentList(segments, total, report, cancelFlag, tokenRef
 		let url = segments[i].url;
 		let attempt = 0;   // transient retries spent on this segment
 		let swaps = 0;     // token swaps tried on this segment
+		let refered = false; // the referer-gate retry spent on this segment
 		let res;
 		for (;;) {
 			try {
@@ -1156,6 +1174,39 @@ async function downloadSegmentList(segments, total, report, cancelFlag, tokenRef
 						continue;
 					}
 				}
+			}
+			// A refusal on a REFERER-gated CDN (no admission token in
+			// play): retry with the page's Referer injected via the
+			// gate's origin-scoped DNR rule (installed once for the whole
+			// walk — makeRefererGate in bg-io.js). Once per segment: a
+			// second refusal is final (the gate wants more than a
+			// Referer — e.g. a custom auth header).
+			if ((status === 401 || status === 403) && gate && !refered && await gate.ensure(url)) {
+				refered = true;
+				console.log(`[video-dl bg] segment ${i + 1}/${segments.length}: HTTP ${status} — referer-gated, retrying with the page's Referer`);
+				try { if (res.body && typeof res.body.cancel === 'function') res.body.cancel().catch(() => { }); } catch { /* nothing to cancel */ }
+				const segOpts = {
+					credentials: 'include',
+					cache: 'no-store',
+					signal: (cancelFlag && cancelFlag.signal) || undefined,
+					// A #EXT-X-MAP with BYTERANGE is a slice of a shared
+					// init file: the retry fetches only that slice too.
+					headers: segments[i].initRange
+						? { Range: `bytes=${segments[i].initRange.start}-${segments[i].initRange.end}` }
+						: undefined,
+				};
+				try {
+					res = await fetch(url, segOpts);
+				} catch (e) {
+					if (cancelFlag && cancelFlag.cancelled) throw canceled();
+					if (attempt++ < SEGMENT_TRANSIENT_RETRIES) {
+						console.log(`[video-dl bg] segment ${i + 1}/${segments.length}: referer-retry network error (${errMsg(e)}) — transient retry ${attempt}/${SEGMENT_TRANSIENT_RETRIES}`);
+						await sleep(400 * attempt);
+						continue;
+					}
+					throw e;
+				}
+				if (res.ok) break;
 			}
 			const transient = status === 408 || status === 429 || status >= 500;
 			if (transient && attempt++ < SEGMENT_TRANSIENT_RETRIES) {
@@ -1356,7 +1407,7 @@ function shipSegmentsViaPage(tabId, frameId, plan, death) {
     the OPFS accumulation (a token expiry pauses, a resume continues from
     the recorded segment count — one final file). A plain URL has no family,
     so the plan keeps streaming straight to the chunk job. */
-async function downloadStreamViaPage(tabId, frameId, msg, cancelFlag) {
+async function downloadStreamViaPage(tabId, frameId, msg, cancelFlag, pageRefOut) {
 	const manifestUrl = String(msg.manifestUrl || '');
 	// The path's text fetcher: the PAGE fetches (its identity passes a
 	// hotlink gate). A cancel is checked before every fetch — including the
@@ -1364,6 +1415,14 @@ async function downloadStreamViaPage(tabId, frameId, msg, cancelFlag) {
 	const fetchText = async (u) => {
 		if (cancelFlag && cancelFlag.cancelled) throw new Error(ERR_CANCELED);
 		const r = await fetchManifestTextViaPage(tabId, frameId, u);
+		// The content script piggybacks its frame's origin on EVERY reply
+		// (success or failure): the worker-fetch fallback injects it as
+		// the Referer of a refused fetch (a referer-gated CDN the
+		// page-context fetch cannot read — no ACAO). Capture it even on
+		// the failure reply — that is the common case on this gate.
+		if (pageRefOut && r && typeof r.pageRef === 'string' && r.pageRef && !pageRefOut.ref) {
+			pageRefOut.ref = r.pageRef;
+		}
 		if (!r || !r.ok || typeof r.text !== 'string') {
 			throw new Error((r && r.error) || 'The page could not fetch the manifest');
 		}

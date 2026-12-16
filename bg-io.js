@@ -501,6 +501,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 				}
 				const tabId = msg.tabId != null ? msg.tabId : null;
 				const frameId = (typeof msg.frameId === 'number') ? msg.frameId : 0;
+				let pageRef = '';
 				if (pageReachable(tabId)) {
 					const r = await fetchManifestTextViaPage(tabId, frameId, url, 15000);
 					if (r && r.ok && typeof r.text === 'string') {
@@ -508,13 +509,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 						sendResponse({ ok: true, type: manifest.type, variants: manifest.variants });
 						return;
 					}
+					// The reply piggybacks the frame's origin even on
+					// failure: a referer-gated CDN (no ACAO) CORS-blocks
+					// the page read, and the worker fallback below retries
+					// its refused manifest fetch with that Referer (the
+					// same cure the download path applies).
+					if (r && typeof r.pageRef === 'string' && r.pageRef) pageRef = r.pageRef;
 					console.warn(`[video-dl bg] listStreamVariants: page fetch failed (${(r && r.error) || '?'}) — worker fetch`);
 				}
 				if (!(await hasHostPermission())) {
 					sendResponse({ ok: false, error: 'no-host-permission' });
 					return;
 				}
-				const manifest = await fetchAndParseManifest(url, null);
+				const gate = makeRefererGate(pageRef || null);
+				let manifest;
+				try {
+					manifest = await fetchAndParseManifest(url, null, gate);
+				} finally {
+					if (gate) gate.dispose().catch(() => { });
+				}
 				sendResponse({
 					ok: true,
 					type: manifest.type,
@@ -606,9 +619,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 				// falls through to the worker fetch below — strictly
 				// more capable than the worker path alone.
 				const tabId = msg.tabId != null ? msg.tabId : null;
+				// The content script piggybacks its frame's origin on its
+				// streamFetchText replies: the worker-fetch fallback needs
+				// it to inject the page's Referer into a refused fetch (a
+				// referer-gated CDN with no ACAO CORS-blocks the
+				// page-context read — the erome field case).
+				const pageRefOut = {};
 				if (pageReachable(tabId)) {
 					try {
-						const plan = await downloadStreamViaPage(tabId, frameId, msg, cancelFlag);
+						const plan = await downloadStreamViaPage(tabId, frameId, msg, cancelFlag, pageRefOut);
 						// A tokenized plan routes the content script's walk
 						// through the OPFS accumulation, which NEVER starts a
 						// chunk job — its per-segment progress reports are the
@@ -708,6 +727,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 					sendResponse({ ok: false, error: noPerm });
 					return;
 				}
+				// A referer-gated CDN the page-context fetch cannot read
+				// (no ACAO): the worker's fetches retry refused ones with
+				// the page's Referer injected via a temporary DNR rule
+				// (makeRefererGate — ONE origin-scoped rule for the whole
+				// walk, disposed when the fetch settles).
+				const refererGate = makeRefererGate(pageRefOut.ref || null);
+				if (refererGate) {
+					// Remember it on the token family: a token-refresh
+					// resume re-walks the same gated URLs and needs the
+					// same cure.
+					const fam = tokenFamilyRegistry.get(tokenFamilyKey(String(msg.manifestUrl || '')));
+					if (fam) fam.pageRef = refererGate.pageRef;
+				}
 				// Everything up to and including the segment fetch is
 				// TRANSIENT-retried once (a manifest/segment request that
 				// hiccups is worth one retry). The SAVE is NOT retried:
@@ -720,18 +752,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 					const { segments, total } = await buildStreamPlan({
 						manifestUrl,
 						variantWanted: msg.variant,
-						fetchText: (u) => fetchManifestText(u, cancelFlag),
+						fetchText: (u) => fetchManifestText(u, cancelFlag, refererGate),
 					});
 					console.log(`[video-dl bg] stream download: "${manifestUrl}" -> ${segments.length} segment(s) -> "${filename}"`);
 					// The walk rides the page's token rotations: on a mid-walk
 					// 401/403, the freshest observed admission token is swapped in.
 					const out = await downloadSegmentList(segments, total, report, cancelFlag,
-						() => latestAdmissionToken(manifestUrl));
+						() => latestAdmissionToken(manifestUrl), refererGate);
 					// The first segment's url rides out for the TS-name
 					// rule below (a .ts url or video/mp2t mime saves .ts).
 					return { ...out, firstSeg: String((segments[0] && segments[0].url) || '') };
 				};
-				const { blob, mime, firstSeg } = await withTransientRetry(fetchStream, 'the stream download');
+				let fetched;
+				try {
+					fetched = await withTransientRetry(fetchStream, 'the stream download');
+				} finally {
+					// The rule(s) live only for the fetch walk — the save
+					// phase needs no Referer injection.
+					if (refererGate) refererGate.dispose().catch(() => { });
+				}
+				const { blob, mime, firstSeg } = fetched;
 				// Save-slot claim: a token family saves AT MOST ONCE. If a
 				// token-refresh resume already claimed (or took) the family's
 				// save, this fetch would land a SECOND file for the same
@@ -912,8 +952,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 				// ID3 tags for an audio-only MP3 save: the content script
 				// knows the video's title and the page's host.
 				const tags = { title: msg.title || null, artist: msg.host || null };
+				// The page's own Referer (its origin + '/'): a referer-gated
+				// CDN refuses the extension's identity with a 403 but serves
+				// the page's — backgroundFetchOnce injects it via a temporary
+				// DNR rule when the plain fetch is refused. Only a real
+				// http(s) origin qualifies (an opaque/absent one is ignored).
+				const pageRef = (typeof msg.pageRef === 'string' && /^https?:\/\//i.test(msg.pageRef))
+					? msg.pageRef : '';
 				sendResponse(await backgroundFetchDownload(
-					String(msg.url || ''), filename, report, audioOnly, alsoAudio, videoId, cancelFlag, tags, ctx));
+					String(msg.url || ''), filename, report, audioOnly, alsoAudio, videoId, cancelFlag, tags, ctx, pageRef));
 			} catch (e) {
 				// A throw here is a PRE-save failure (the fetch itself was
 				// refused — e.g. HTTP 403 — or the body was empty) and the
@@ -1476,12 +1523,143 @@ function spliceMp4Head(head, moov) {
     A TRANSIENT failure (the fetch itself, or a read that drops) is
     retried exactly once — the content script does NOT wrap this call,
     so this is the strategy's one retry. */
-async function backgroundFetchDownload(url, filename, report, audioOnly, alsoAudio, videoId, cancelFlag, tags, ctx) {
-	const once = () => backgroundFetchOnce(url, filename, report, audioOnly, alsoAudio, videoId, cancelFlag, tags, ctx);
+async function backgroundFetchDownload(url, filename, report, audioOnly, alsoAudio, videoId, cancelFlag, tags, ctx, pageRef) {
+	const once = () => backgroundFetchOnce(url, filename, report, audioOnly, alsoAudio, videoId, cancelFlag, tags, ctx, pageRef);
 	return withTransientRetry(once, 'the background fetch');
 }
 
-async function backgroundFetchOnce(url, filename, report, audioOnly, alsoAudio, videoId, cancelFlag, tags, ctx) {
+/* ---------- referer-gate bypass (hotlink-guarded CDNs) ----------
+   A CDN that gates on the request's REFERER refuses every extension-
+   identity request with a 403 while the page's own <video> plays fine
+   (its media request carries the page's Referer — the field case: an
+   erome video that downloads as SERVER_FORBIDDEN + HTTP 403 on every
+   fallback). NEITHER fallback can carry the Referer on its own:
+   - fetch() cannot set it — Chromium strips the forbidden Referer
+     header even in the extension context (verified empirically: the
+     server never sees it);
+   - chrome.downloads has no referrer option, and DNR rules do not
+     apply to its requests (also verified).
+   What DOES work: a temporary declarativeNetRequest session rule that
+   injects the Referer into the EXACT url being fetched — DNR rules
+   apply to the extension's own fetch requests (verified: the gated
+   server sees the injected Referer and serves the bytes). The rule is
+   scoped to the one url (regex-escaped, anchored), lives only for the
+   fetch, and is removed in a finally. A rule that leaks (the worker
+   dying between install and removal) is harmless: it only re-adds the
+   same page Referer to that one url, and session rules die with the
+   browser. Requires the declarativeNetRequest permission; without it
+   (or without a pageRef) this degrades to today's plain fetch. */
+
+function dnrAvailable() {
+	return typeof chrome !== 'undefined' && chrome.declarativeNetRequest
+		&& typeof chrome.declarativeNetRequest.updateSessionRules === 'function';
+}
+
+/** A session-rule id that cannot collide with a rule a previous worker
+    instance left behind (session rules outlive the worker): the current
+    maximum + 1, queried from the API (fallback: a time-seeded counter). */
+async function nextDnrRuleId() {
+	try {
+		const rules = await chrome.declarativeNetRequest.getSessionRules();
+		return (rules || []).reduce((m, r) => Math.max(m, r.id | 0), 0) + 1;
+	} catch {
+		return (Date.now() % 1000000000) + 1;
+	}
+}
+
+/** fetch(url) with the page's Referer injected via a temporary DNR rule. */
+async function fetchWithPageReferer(url, pageRef, signal) {
+	if (!dnrAvailable()) return fetch(url, { cache: 'no-store', signal });
+	const id = await nextDnrRuleId();
+	let installed = false;
+	try {
+		await chrome.declarativeNetRequest.updateSessionRules({
+			addRules: [{
+				id,
+				priority: 1,
+				action: {
+					type: 'modifyHeaders',
+					requestHeaders: [{ header: 'Referer', operation: 'set', value: pageRef }],
+				},
+				condition: {
+					// The exact url only — never a broad origin match.
+					regexFilter: '^' + String(url).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+					resourceTypes: ['xmlhttprequest', 'other', 'media'],
+				},
+			}],
+		});
+		installed = true;
+	} catch (e) {
+		console.warn('[video-dl bg] referer rule install failed — plain fetch:', (e && e.message) || e);
+	}
+	try {
+		return await fetch(url, { cache: 'no-store', signal });
+	} finally {
+		if (installed) {
+			try { await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [id] }); } catch { /* session rules die with the browser anyway */ }
+		}
+	}
+}
+
+/** A per-download REFERER-GATE helper for the stream paths (manifest
+    text + segment walk). The first refused (401/403) fetch calls
+    ensure(url): it installs ONE DNR session rule scoped to the url's
+    ORIGIN (regex-anchored) — every later fetch to that origin (the
+    manifest retry, all the segments) then carries the page's Referer
+    for free, no per-URL rule churn (a 1000-segment gated walk would
+    otherwise install and remove a thousand rules). dispose() removes
+    them all when the walk settles. A rule that leaks (the worker dying
+    between install and dispose) is harmless: it only re-adds the same
+    page Referer to that one origin, and session rules die with the
+    browser. Returns null when there is nothing to gate (no pageRef /
+    no DNR) — callers treat null as "plain fetch, as today". */
+function makeRefererGate(pageRef) {
+	if (!pageRef || !dnrAvailable()) return null;
+	const rules = new Map(); // origin -> rule id
+	return {
+		pageRef,
+		/** Make sure the Referer rule for url's origin is installed.
+		    Resolves true when url is covered (a rule is in place). */
+		async ensure(url) {
+			let origin;
+			try { origin = new URL(url).origin; } catch { return false; }
+			if (!origin || origin === 'null') return false;
+			if (rules.has(origin)) return true;
+			const id = await nextDnrRuleId();
+			try {
+				await chrome.declarativeNetRequest.updateSessionRules({
+					addRules: [{
+						id,
+						priority: 1,
+						action: {
+							type: 'modifyHeaders',
+							requestHeaders: [{ header: 'Referer', operation: 'set', value: pageRef }],
+						},
+						condition: {
+							// The url's origin only — never a broader match.
+							regexFilter: '^' + origin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '/',
+							resourceTypes: ['xmlhttprequest', 'other', 'media'],
+						},
+					}],
+				});
+				rules.set(origin, id);
+				console.log(`[video-dl bg] referer-gate: installed a Referer rule for ${origin} (${pageRef})`);
+				return true;
+			} catch (e) {
+				console.warn('[video-dl bg] referer rule install failed — plain fetch:', (e && e.message) || e);
+				return false;
+			}
+		},
+		async dispose() {
+			const ids = Array.from(rules.values());
+			rules.clear();
+			if (!ids.length) return;
+			try { await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: ids }); } catch { /* session rules die with the browser anyway */ }
+		},
+	};
+}
+
+async function backgroundFetchOnce(url, filename, report, audioOnly, alsoAudio, videoId, cancelFlag, tags, ctx, pageRef) {
 	console.log(`[video-dl bg] background fetch started: "${url}" -> "${filename}"${audioOnly ? ' (audio only)' : ''}${alsoAudio ? ' (video + audio)' : ''}`);
 	const canceled = () => new Error(ERR_CANCELED);
 	const signal = (cancelFlag && cancelFlag.signal) || undefined;
@@ -1500,6 +1678,19 @@ async function backgroundFetchOnce(url, filename, report, audioOnly, alsoAudio, 
 		throw e;
 	}
 	if (cancelFlag && cancelFlag.cancelled) throw canceled();
+	// A server refusal on a REFERER-gated CDN: the page's own identity
+	// passes where the extension's does not. Retry once with the page's
+	// Referer injected via a temporary DNR rule (see fetchWithPageReferer)
+	// — without this a gated direct-url download has no path left: the
+	// browser direct download 403s (no Referer, and DNR cannot help its
+	// requests), and the page-context fetch is CORS-blocked on CDNs that
+	// send no Access-Control-Allow-Origin (the field case). 401/403 only:
+	// a cancel or a network error is never "re-sent with a Referer".
+	if ((res.status === 403 || res.status === 401) && pageRef && dnrAvailable()) {
+		console.log(`[video-dl bg] background fetch refused (HTTP ${res.status}) — retrying with the page's Referer (${pageRef}) via a temporary DNR rule`);
+		try { if (res.body && typeof res.body.cancel === 'function') res.body.cancel().catch(() => { }); } catch { /* nothing to cancel */ }
+		res = await fetchWithPageReferer(url, pageRef, signal);
+	}
 	if (!res.ok) throw new Error(T('errFetchFailed', `Fetch failed: HTTP ${res.status}`, res.status));
 
 	const canStream = !!(res.body && typeof res.body.getReader === 'function');
@@ -2856,11 +3047,15 @@ async function resumeTokenFamilyDownload(key, entry, freshManifestUrl) {
 	// is DEFERRED (parked on the entry) instead of dispatching a second
 	// concurrent walk. The finally below consumes the parked refresh.
 	markTokenFamilyWalking(entry.manifestUrl || manifestUrl, true);
+	// The same referer-gate cure as the original download (the family
+	// entry carries the page origin the downloadStream handler captured):
+	// a token-refresh resume re-walks the SAME gated URLs.
+	const refererGate = makeRefererGate(entry.pageRef || null);
 	try {
 		const { segments, total } = await buildStreamPlan({
 			manifestUrl,
 			variantWanted: entry.variant,
-			fetchText: (u) => fetchManifestText(u, cancelFlag),
+			fetchText: (u) => fetchManifestText(u, cancelFlag, refererGate),
 		});
 		console.log(`[video-dl bg] token-refresh resume: "${manifestUrl}" -> ${segments.length} segment(s) -> "${filename}"`);
 		// The walk rides the page's token rotations: on a mid-walk 401/403 the
@@ -2868,7 +3063,7 @@ async function resumeTokenFamilyDownload(key, entry, freshManifestUrl) {
 		// a 919-segment plan outlives a 300 s token, and the first expired
 		// segment used to kill the whole walk).
 		const out = await downloadSegmentList(segments, total, report, cancelFlag,
-			() => latestAdmissionToken(manifestUrl));
+			() => latestAdmissionToken(manifestUrl), refererGate);
 		let fname = filename;
 		const firstSeg = String((segments[0] && segments[0].url) || '');
 		if (out.mime === 'video/mp2t' || /\.ts(\?|#|$)/i.test(firstSeg)) {
@@ -2914,6 +3109,7 @@ async function resumeTokenFamilyDownload(key, entry, freshManifestUrl) {
 		resolveTokenFamilyCompletion(key);
 		return result;
 	} finally {
+		if (refererGate) refererGate.dispose().catch(() => { });
 		if (videoId != null) deleteIfCurrent(bgFetchByVideo, videoId, cancelFlag);
 		markTokenFamilyWalking(entry.manifestUrl || manifestUrl, false);
 		// Consume a refresh parked while this walk ran: its token is fresher

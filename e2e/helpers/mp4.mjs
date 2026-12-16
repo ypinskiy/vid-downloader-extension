@@ -58,8 +58,11 @@ export function serveSaved(assetsDir, subdir, bytes, tag, ext = 'mp4') {
 /** Real playability, not a size check: the file must decode a picture
     (the video track is defined and works) AND carry a NON-SILENT audio
     track. Returns the decoded metadata; asserts via Playwright's expect
-    when `assert` is true (the default). */
-export async function assertPlayable(context, url, { assert = true } = {}) {
+    when `assert` is true (the default). `requireAudio: false` checks the
+    PICTURE only — for fixtures whose source is video-only (the DASH
+    fixture is built from video-silent.mp4, so its saves have no audio
+    track and decodeAudioData rightly refuses them). */
+export async function assertPlayable(context, url, { assert = true, requireAudio = true } = {}) {
 	const page = await context.newPage();
 	const res = await page.evaluate(async (u) => {
 		const video = document.createElement('video');
@@ -92,9 +95,11 @@ export async function assertPlayable(context, url, { assert = true } = {}) {
 	if (assert) {
 		expect(res.width, 'decodes a picture (video track defined)').toBeGreaterThan(0);
 		expect(res.height, 'decodes a picture (video track defined)').toBeGreaterThan(0);
-		expect(res.audioError, 'audio track decodes: ' + (res.audioError || 'ok')).toBeUndefined();
-		expect(res.audio.length, 'audio has samples').toBeGreaterThan(0);
-		expect(res.audio.meanAbs, 'audio is not silence (mean |sample|=' + res.audio.meanAbs + ')').toBeGreaterThan(0.01);
+		if (requireAudio) {
+			expect(res.audioError, 'audio track decodes: ' + (res.audioError || 'ok')).toBeUndefined();
+			expect(res.audio.length, 'audio has samples').toBeGreaterThan(0);
+			expect(res.audio.meanAbs, 'audio is not silence (mean |sample|=' + res.audio.meanAbs + ')').toBeGreaterThan(0.01);
+		}
 	}
 	return res;
 }
