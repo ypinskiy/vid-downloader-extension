@@ -116,7 +116,16 @@ function mintAdmissionToken(ttlSec) {
 	const now = Math.floor(Date.now() / 1000);
 	const b64url = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
 	const header = b64url({ alg: 'none', typ: 'JWT' });
-	const payload = b64url({ iat: now, exp: now + Math.max(1, ttlSec | 0) });
+	// The STABLE identity claims on every minted token (the field shape:
+	// admission_epoch + the video id nested in members) — the cross-shape
+	// family matching and the admission ledger key on these. They stay the
+	// SAME across rotations; only iat/exp change.
+	const payload = b64url({
+		iat: now,
+		exp: now + Math.max(1, ttlSec | 0),
+		admission_epoch: 'e2e-admission-epoch',
+		members: [{ video_id: 'e2e-admission-video' }],
+	});
 	// A dummy signature part: >= 8 base64url chars so the detector's
 	// three-part shape check passes (it never verifies the signature).
 	return `${header}.${payload}.c2lnbmF0dXJlLXRlc3Q`;
@@ -135,6 +144,19 @@ function admissionTokenValid(tk) {
 	} catch {
 		return false;
 	}
+}
+
+/** Count one hit on the RENDITION-shaped re-admit endpoint (/tokenadmit/rend/
+    <n>): a test asserts the observations really came from a URL shape OTHER
+    than the manifest's (the field case: the player rotates tokens on
+    rendition URLs and never re-fetches the master playlist). */
+function noteRendHit(stateFile) {
+	try {
+		let st = {};
+		if (fs.existsSync(stateFile)) st = { ...st, ...JSON.parse(fs.readFileSync(stateFile, 'utf8')) };
+		st.rendHits = (st.rendHits || 0) + 1;
+		fs.writeFileSync(stateFile, JSON.stringify(st));
+	} catch { /* a log failure must never break a request */ }
 }
 
 /** Count one token-gated 403 under /tokenadmit/* in the shared state file
@@ -243,13 +265,27 @@ export function startServer({ assetsDir, stateFile, port = 0 }) {
 				});
 				return res.end(JSON.stringify({ token: mintAdmissionToken(ttl) }));
 			}
-			const admitMatch = u.pathname.match(/^\/tokenadmit\/(master\.m3u8|init|seg\/(\d+))$/);
+			const admitMatch = u.pathname.match(/^\/tokenadmit\/(master\.m3u8|init|seg\/(\d+)|rend\/(\d+))$/);
 			if (admitMatch) {
 				const tk = u.searchParams.get('tk') || '';
+				// The rendition-shaped endpoint: counted on EVERY hit (the test
+				// proves the token observations came from a different URL shape
+				// than the manifest's). Served immediately, no walk delay — the
+				// page only needs the request OBSERVED by the MAIN-world hook.
+				if (admitMatch[3] != null) noteRendHit(stateFile);
 				if (!admissionTokenValid(tk)) {
-					logAdmit403(stateFile, admitMatch[1] === 'init' ? 'init' : (admitMatch[2] != null ? 'seg' : 'manifest'));
+					logAdmit403(stateFile, admitMatch[1] === 'init' ? 'init'
+						: (admitMatch[2] != null ? 'seg' : (admitMatch[3] != null ? 'rend' : 'manifest')));
 					res.writeHead(403, { 'Access-Control-Allow-Origin': '*' });
 					return res.end('Forbidden');
+				}
+				if (admitMatch[3] != null) {
+					const rendFile = path.join(assetsDir, 'tokenadmit', `seg${admitMatch[3]}.m4s`);
+					if (!fs.existsSync(rendFile)) {
+						res.writeHead(404);
+						return res.end('Not Found');
+					}
+					return serveFile(req, res, rendFile);
 				}
 				if (admitMatch[1] === 'master.m3u8') {
 					// The segment count comes from the generated fixtures

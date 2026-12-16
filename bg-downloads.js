@@ -1078,11 +1078,29 @@ function makeProgressReporter(frameId, videoId) {
     Returns { blob, mime } (the mime is the first segment's
     Content-Type). Cancel: checked between segments and via the fetch
     signal (a pending read is aborted at once). */
-async function downloadSegmentList(segments, total, report, cancelFlag) {
+/** Per-segment resilience (the field report that drove this): ONE transient
+    503 on ONE segment used to abort a whole 919-segment walk, and a segment
+    403 after the plan's admission token expired mid-walk was a hard error too
+    — a stream longer than one token lifetime could never finish. Now:
+      - TRANSIENT failures (network throws, 408/429/5xx) retry the SAME segment
+        a bounded number of times with a short backoff before giving up;
+      - a 401/403 consults the optional `tokenRefresher(url)` (the caller wires
+        it to the freshest admission token observed from the page): when a
+        FRESHER token exists, the segment's URL (and every later one's, via the
+        same refresher) is rebuilt with JWT.swapTokenInUrl and the segment is
+        retried — the walk rides the page's token rotations instead of dying on
+        the first one.
+    Hard refusals (404/410, a 401/403 with no fresher token) and cancels still
+    throw at once, and the error keeps the `Fetch failed: HTTP n` shape. */
+const SEGMENT_TRANSIENT_RETRIES = 3;
+const SEGMENT_TOKEN_SWAPS = 3;
+
+async function downloadSegmentList(segments, total, report, cancelFlag, tokenRefresher) {
 	if (!segments || !segments.length) {
 		throw new Error(T('errNoSegments', 'The stream playlist has no segments.'));
 	}
 	const canceled = () => new Error(ERR_CANCELED);
+	const JWTm = (typeof globalThis !== 'undefined' ? globalThis : self).PageVideoDlJwt || null;
 	const parts = [];
 	let received = 0;
 	let mime = 'application/octet-stream';
@@ -1093,23 +1111,60 @@ async function downloadSegmentList(segments, total, report, cancelFlag) {
 		if (cancelFlag && typeof cancelFlag.waitIfPaused === 'function') {
 			await cancelFlag.waitIfPaused();
 		}
+		let url = segments[i].url;
+		let attempt = 0;   // transient retries spent on this segment
+		let swaps = 0;     // token swaps tried on this segment
 		let res;
-		try {
-			res = await fetch(segments[i].url, {
-				credentials: 'include',
-				cache: 'no-store',
-				signal: (cancelFlag && cancelFlag.signal) || undefined,
-				// A #EXT-X-MAP with BYTERANGE is a slice of a shared init
-				// file: fetch only that slice.
-				headers: segments[i].initRange
-					? { Range: `bytes=${segments[i].initRange.start}-${segments[i].initRange.end}` }
-					: undefined,
-			});
-		} catch (e) {
-			if (cancelFlag && cancelFlag.cancelled) throw canceled();
-			throw e;
+		for (;;) {
+			try {
+				res = await fetch(url, {
+					credentials: 'include',
+					cache: 'no-store',
+					signal: (cancelFlag && cancelFlag.signal) || undefined,
+					// A #EXT-X-MAP with BYTERANGE is a slice of a shared init
+					// file: fetch only that slice.
+					headers: segments[i].initRange
+						? { Range: `bytes=${segments[i].initRange.start}-${segments[i].initRange.end}` }
+						: undefined,
+				});
+			} catch (e) {
+				if (cancelFlag && cancelFlag.cancelled) throw canceled();
+				if (attempt++ < SEGMENT_TRANSIENT_RETRIES) {
+					console.log(`[video-dl bg] segment ${i + 1}/${segments.length}: network error (${errMsg(e)}) — transient retry ${attempt}/${SEGMENT_TRANSIENT_RETRIES}`);
+					await sleep(400 * attempt);
+					continue;
+				}
+				throw e;
+			}
+			if (res.ok) break;
+			const status = res.status;
+			// A 401/403 mid-walk is usually the plan's token EXPIRING, not a
+			// refusal: ask the caller for a fresher admission token and swap it
+			// in when there is one (the page's player keeps re-admitting — the
+			// walk rides the rotation).
+			if ((status === 401 || status === 403) && typeof tokenRefresher === 'function' && swaps < SEGMENT_TOKEN_SWAPS) {
+				let fresh = null;
+				try { fresh = await tokenRefresher(url); } catch { fresh = null; }
+				const cur = (JWTm && typeof JWTm.findTokenInUrl === 'function') ? JWTm.findTokenInUrl(url) : null;
+				if (fresh && fresh.token && JWTm && typeof JWTm.swapTokenInUrl === 'function'
+						&& (!cur || typeof cur.exp !== 'number' || typeof fresh.exp !== 'number' || fresh.exp > cur.exp)) {
+					const nextUrl = JWTm.swapTokenInUrl(url, fresh.token);
+					if (nextUrl && nextUrl !== url) {
+						swaps++;
+						console.log(`[video-dl bg] segment ${i + 1}/${segments.length}: HTTP ${status} — admission token expired mid-walk, swapped in a fresher one (exp ${cur && typeof cur.exp === 'number' ? cur.exp : 'unknown'} -> ${fresh.exp}), retrying`);
+						url = nextUrl;
+						continue;
+					}
+				}
+			}
+			const transient = status === 408 || status === 429 || status >= 500;
+			if (transient && attempt++ < SEGMENT_TRANSIENT_RETRIES) {
+				console.log(`[video-dl bg] segment ${i + 1}/${segments.length}: HTTP ${status} — transient, retry ${attempt}/${SEGMENT_TRANSIENT_RETRIES}`);
+				await sleep(400 * attempt);
+				continue;
+			}
+			throw new Error(T('errFetchFailed', `Fetch failed: HTTP ${status}`, status));
 		}
-		if (!res.ok) throw new Error(T('errFetchFailed', `Fetch failed: HTTP ${res.status}`, res.status));
 		const buf = await res.arrayBuffer();
 		if (cancelFlag && cancelFlag.cancelled) throw canceled();
 		if (i === 0) {

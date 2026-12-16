@@ -224,6 +224,36 @@
 		return original;
 	}
 
+	/** The ADMISSION IDENTITY of a URL's token: the claims that stay the
+	    SAME across rotations of one stream's admission (observed in the
+	    field: `admission_id` and `admission_stream` rotate with every
+	    re-admit, while `admission_epoch` and `video_id` do not). The
+	    family key (below) is per URL SHAPE — a rendition segment URL and
+	    the master playlist URL are different shapes, so rendition
+	    observations never matched the registered family even though they
+	    carried the same fresh admission. The identity is the cross-shape
+	    link: two URLs with the same identity are admissions of the same
+	    stream, whatever their paths. Returns a stable string, or null
+	    when the token carries none of the known stable claims. */
+	function admissionIdentity(url) {
+		const found = findTokenInUrl(String(url == null ? '' : url));
+		const p = found && found.payload;
+		if (!p || typeof p !== 'object') return null;
+		// The video id may sit at the top level or nested in the admission's
+		// members list (the real field shape nests it: members[0].video_id).
+		const videoId = (p.video_id != null) ? p.video_id
+			: (Array.isArray(p.members) && p.members.length
+				&& p.members[0] && p.members[0].video_id != null) ? p.members[0].video_id
+			: null;
+		if (p.admission_epoch != null && videoId != null) {
+			return String(p.admission_epoch) + '|' + String(videoId);
+		}
+		if (p.aud != null && videoId != null) {
+			return String(p.aud) + '|' + String(videoId);
+		}
+		return null;
+	}
+
 	/** The family key for a URL: origin + pathname with any detected
 	    admission token blanked out, so admissions that differ only in the
 	    token share a key. This is the ONE derivation, used by every realm
@@ -250,5 +280,6 @@
 		tokenTiming,
 		swapTokenInUrl,
 		tokenFamilyKey,
+		admissionIdentity,
 	};
 })();

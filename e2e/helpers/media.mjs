@@ -752,6 +752,43 @@ function makePages(A) {
 			}).catch(() => {});
 		</script>`);
 
+	// The RENDITION-ONLY token rotation (the field case that hung the walk):
+	// the player sets the manifest src ONCE and NEVER re-fetches the master
+	// playlist — every re-admit rides a rendition-shaped URL (/tokenadmit/rend/
+	// 0, a DIFFERENT token family key) carrying a fresh token with the SAME
+	// stable identity claims (admission_epoch + members[0].video_id). Only
+	// identity-based cross-shape matching can re-arm the download family
+	// from these observations. ?ttl= shortens the token; ?reAdmit= the
+	// rotation cadence. A stale-src variant: open with a ttl shorter than the
+	// test's pre-click wait, so the download starts on a DEAD token and the
+	// admission ledger's fresh rendition token is the only way through.
+	write('tokenrendition.html', 'Rendition token rotation page', `
+		<h1>Rendition-only token rotation</h1>
+		<video id="v1" controls preload="none" width="360"></video>
+		<script>
+			const v = document.getElementById('v1');
+			const Q = new URLSearchParams(location.search);
+			const TTL = Number(Q.get('ttl') || 10);
+			const RE_ADMIT = Number(Q.get('reAdmit') || 5000);
+			async function admit() {
+				const res = await fetch('/tokenadmit/admit?ttl=' + TTL);
+				return (await res.json()).token;
+			}
+			admit().then(async (tk) => {
+				// The row's manifest source with the INITIAL token — fetched
+				// ONCE, never again by this page.
+				v.src = location.origin + '/tokenadmit/master.m3u8?tk=' + encodeURIComponent(tk);
+				// The re-admit timer: a rendition-shaped fetch with a fresh
+				// token (same identity claims, different URL family key).
+				setInterval(async () => {
+					try {
+						const fresh = await admit();
+						await fetch(location.origin + '/tokenadmit/rend/0?tk=' + encodeURIComponent(fresh));
+					} catch { /* the page must never break the test */ }
+				}, RE_ADMIT);
+			}).catch(() => {});
+		</script>`);
+
 	// The server FORCES its own name: /cd serves the file's bytes under a
 	// Content-Disposition header ("server-forced-name.mp4"). The page's
 	// own title is the name the extension must pin and land on disk

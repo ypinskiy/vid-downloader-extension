@@ -139,5 +139,46 @@ const uniFound = J.findTokenInUrl(uniUrl);
 ok(!!uniFound, 'a token with non-ASCII claims is detected');
 eq(uniFound && uniFound.payload.title, 'Ünïcödé 日本語 🎬', 'non-ASCII claims decode correctly');
 
+/* ---------------- admission identity ---------------- */
+/* The identity is the CROSS-SHAPE family link: the claims that stay the same
+   across rotations of one stream's admission (admission_epoch + the video id —
+   the field payload nests it in members[0]), while admission_id /
+   admission_stream / iat / exp rotate with every re-admit. The family key
+   (per URL shape) cannot link a rendition segment URL to the manifest family;
+   the identity does. */
+const ROTATED = Object.assign({}, ADMISSION, {
+	admission_id: 'ffffffff-2c0a-4d73-99f4-a649d2b2b2f3', // rotates per admission
+	iat: 1796669000,
+	exp: 1796669300,
+});
+const ROTATED_TOKEN = makeJwt(ROTATED);
+const RENDITION_URL_OLD = `https://stream-eu-1.site1.thotsauce.ai/v1/g/current.${TOKEN}/media/renditions/h264-standard/segment663.m4s`;
+const RENDITION_URL_NEW = `https://stream-eu-1.site1.thotsauce.ai/v1/g/current.${ROTATED_TOKEN}/media/renditions/h264-standard/segment664.m4s`;
+
+const idOld = J.admissionIdentity(MANIFEST_URL);
+const idRendOld = J.admissionIdentity(RENDITION_URL_OLD);
+const idRendNew = J.admissionIdentity(RENDITION_URL_NEW);
+ok(!!idOld, 'admissionIdentity derives an identity from the real (nested members) shape');
+eq(idRendOld, idOld, 'a rendition URL shares the manifest identity (same admission, different shape)');
+eq(idRendNew, idOld, 'a ROTATED token on a rendition URL still shares the identity');
+// The family keys must DIFFER (per URL shape) — that is exactly why the
+// identity link is needed.
+ok(J.tokenFamilyKey(RENDITION_URL_OLD) !== J.tokenFamilyKey(MANIFEST_URL), 'rendition and manifest family keys differ (shape-scoped)');
+
+// Top-level video_id also works (a simpler payload shape).
+const flatPayload = { admission_epoch: 'ep1', video_id: 'vid1', aud: 'a', iat: 1, exp: 301 };
+const flatUrl = `https://x.example.com/v1/g/current.${makeJwt(flatPayload)}/play/master.m3u8`;
+eq(J.admissionIdentity(flatUrl), 'ep1|vid1', 'admissionIdentity prefers top-level video_id');
+// The aud fallback when there is no admission_epoch.
+const audPayload = { aud: 'worker-9', video_id: 'vid2', iat: 1, exp: 301 };
+const audUrl = `https://x.example.com/v1/g/current.${makeJwt(audPayload)}/m3u8`;
+eq(J.admissionIdentity(audUrl), 'worker-9|vid2', 'admissionIdentity falls back to aud+video_id');
+// No stable claims -> null (no cross-shape matching attempted).
+eq(J.admissionIdentity(`https://x.example.com/v1/g/current.${makeJwt({ iat: 1, exp: 301 })}/v.mp4`), null, 'admissionIdentity is null without stable claims');
+eq(J.admissionIdentity('https://x.example.com/plain.mp4'), null, 'admissionIdentity is null on a tokenless URL');
+let threwId = false;
+try { J.admissionIdentity(undefined); } catch { threwId = true; }
+ok(!threwId, 'admissionIdentity does not throw on undefined input');
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

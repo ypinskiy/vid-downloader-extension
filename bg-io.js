@@ -575,7 +575,30 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 			if (videoId != null) bgFetchByVideo.set(videoId, cancelFlag);
 			const filename = String(msg.filename || 'video');
 			try {
-				const manifestUrl = String(msg.manifestUrl || '');
+				let manifestUrl = String(msg.manifestUrl || '');
+				// Fresh-token start: the popup may hand over a manifest URL whose
+				// admission token has since EXPIRED (the page sat open; the
+				// source's token aged out) — then EVERY fetch 403s, page identity
+				// included (the token itself is dead). If the admission ledger
+				// holds a fresher token for the same admission (observed from the
+				// page's own traffic), swap it in BEFORE starting: the page-context
+				// path can then run from the beginning — its OPFS accumulation is
+				// the forward-progress path that survives token lifetimes — instead
+				// of double-403ing into a worker walk that dies at the first
+				// rotation (the download.log field report).
+				if (JWT && typeof JWT.findTokenInUrl === 'function' && JWT.findTokenInUrl(manifestUrl)) {
+					const timing0 = JWT.tokenTiming(manifestUrl);
+					const fresh0 = latestAdmissionToken(manifestUrl);
+					if (fresh0 && timing0 && typeof timing0.exp === 'number'
+							&& typeof fresh0.exp === 'number' && fresh0.exp > timing0.exp
+							&& typeof JWT.swapTokenInUrl === 'function') {
+						const swapped = JWT.swapTokenInUrl(manifestUrl, fresh0.token);
+						if (swapped && swapped !== manifestUrl) {
+							console.log(`[video-dl bg] stream download: swapped in a fresher admission token at start (exp ${timing0.exp} -> ${fresh0.exp}) — the requested manifest's token was staler`);
+							manifestUrl = swapped;
+						}
+					}
+				}
 				// PAGE-CONTEXT PATH FIRST (see the section above): the
 				// page's own requests carry its identity, so a hotlink
 				// gate (HTTP 403 to the extension's requests) still
@@ -700,7 +723,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 						fetchText: (u) => fetchManifestText(u, cancelFlag),
 					});
 					console.log(`[video-dl bg] stream download: "${manifestUrl}" -> ${segments.length} segment(s) -> "${filename}"`);
-					const out = await downloadSegmentList(segments, total, report, cancelFlag);
+					// The walk rides the page's token rotations: on a mid-walk
+					// 401/403, the freshest observed admission token is swapped in.
+					const out = await downloadSegmentList(segments, total, report, cancelFlag,
+						() => latestAdmissionToken(manifestUrl));
 					// The first segment's url rides out for the TS-name
 					// rule below (a .ts url or video/mp2t mime saves .ts).
 					return { ...out, firstSeg: String((segments[0] && segments[0].url) || '') };
@@ -743,6 +769,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 				}
 				sendResponse(result);
 			} catch (e) {
+				// LOGGED (it used to be silent — a worker-fetch fallback failure
+				// left no trace in the console at all, which made the field
+				// report impossible to diagnose from the log alone).
+				console.warn(`[video-dl bg] stream download FAILED for "${msg.manifestUrl}": ${errMsg(e)}`);
 				// A stream failure is FINAL (the manifest path has no
 				// fallbacks) — notify so a closed popup does not hide it.
 				// UNLESS the popup asked for the capture fallback
@@ -2413,6 +2443,10 @@ function registerTokenFamily(manifestUrl, record) {
 	tokenFamilyRegistry.set(key, Object.assign({
 		lastFailedAt: 0,
 		resumeAttempts: 0,
+		// The admission identity of the manifest's token (the claims stable
+		// across rotations): lets handleTokenRefresh match an observation made
+		// on a DIFFERENT URL shape (a rendition segment) to this family.
+		admissionId: (typeof JWT.admissionIdentity === 'function') ? JWT.admissionIdentity(url) : null,
 	}, record));
 	while (tokenFamilyRegistry.size > TOKEN_FAMILY_CAP) {
 		tokenFamilyRegistry.delete(tokenFamilyRegistry.keys().next().value);
@@ -2538,15 +2572,66 @@ function handleTokenRefresh(msg, sender) {
 	if (!url) return;
 	const found = JWT.findTokenInUrl(url);
 	if (!found) return;
-	const key = tokenFamilyKey(url);
-	const entry = tokenFamilyRegistry.get(key);
+	// Record the freshest token per admission identity FIRST — even an
+	// observation that matches no tracked family is worth keeping: a later
+	// download for the same admission starts with it (the fresh-token start
+	// swap) and an in-flight walk rides it (the mid-walk 403 swap).
+	const rec = noteAdmissionToken(url);
+	const identity = rec && typeof JWT.admissionIdentity === 'function' ? JWT.admissionIdentity(url) : null;
+	let key = tokenFamilyKey(url);
+	let entry = tokenFamilyRegistry.get(key);
+	// The manifest URL a resume would use: the observed one when its shape
+	// matches the family, else the family's OWN manifest rebuilt with the
+	// observed fresh token (a rendition segment URL is not a manifest — it
+	// cannot seed a plan).
+	let manifestUrl = url;
+	let matchedBy = null;
+	if (!entry && identity) {
+		// CROSS-SHAPE family matching: the family registry is keyed per URL
+		// SHAPE (tokenFamilyKey keeps the path), so observations made on the
+		// site's RENDITION urls (`.../segmentN.m4s`) never matched the
+		// registered MANIFEST family (`.../master.m3u8`) — yet they carry the
+		// same fresh admission (the field report: the player rotated tokens
+		// continuously for 20+ minutes while the family sat un-re-armed, and
+		// the download hung). Match on the admission identity instead.
+		for (const [k, e] of tokenFamilyRegistry) {
+			if (e && e.admissionId && e.admissionId === identity) {
+				entry = e;
+				key = k;
+				matchedBy = 'admission identity';
+				manifestUrl = (typeof JWT.swapTokenInUrl === 'function' && e.manifestUrl)
+					? JWT.swapTokenInUrl(String(e.manifestUrl), found.token)
+					: String(e.manifestUrl || url);
+				break;
+			}
+		}
+	}
+	// Log dedupe: the hook relays one observation per distinct URL shape, so a
+	// rendition-heavy site reports EVERY segment (the field log was 700 lines
+	// of these drowning its 8 signal lines). Log once per identity+exp — the
+	// rotation rate, not the request rate.
+	const sig = (identity || key) + ':' + String(found.exp);
+	const firstForSig = noteRefreshLogSig(sig);
 	const timing = JWT.tokenTiming(url);
-	console.log(`[video-dl bg] token refresh observed: ${key} — exp=${msg.exp}${msg.isFirst ? ' (first sighting)' : ''}${timing && typeof timing.lifetimeSec === 'number' ? ` lifetime=${timing.lifetimeSec}s` : ''}`);
+	const timingNote = timing && typeof timing.lifetimeSec === 'number' ? ` lifetime=${timing.lifetimeSec}s` : '';
+	if (firstForSig) {
+		if (entry) {
+			console.log(`[video-dl bg] token refresh observed: ${key}${matchedBy ? ` (matched via ${matchedBy}; observed on ${tokenFamilyKey(url)})` : ''} — exp=${msg.exp}${msg.isFirst ? ' (first sighting)' : ''}${timingNote}`);
+		} else {
+			console.log(`[video-dl bg] token refresh observed (no tracked family${identity ? ' for this admission' : ''} — recorded in the admission ledger): ${key} — exp=${msg.exp}${timingNote}`);
+		}
+	}
 	if (!entry) return; // nothing was downloaded for this family — nothing to resume
-	if (entry.completed) return; // the download already finished — nothing to resume
-	if (entry.cancelled) return; // a deliberate stop is final
+	if (entry.completed) {
+		if (firstForSig) console.log(`[video-dl bg] token refresh for ${key}: the download already finished — nothing to resume`);
+		return;
+	}
+	if (entry.cancelled) {
+		if (firstForSig) console.log(`[video-dl bg] token refresh for ${key}: the download was canceled — a deliberate stop is final`);
+		return;
+	}
 	if ((entry.resumeAttempts || 0) >= TOKEN_RESUME_MAX_ATTEMPTS) {
-		console.log(`[video-dl bg] token refresh resume skipped: ${key} reached the attempt budget (${TOKEN_RESUME_MAX_ATTEMPTS})`);
+		if (firstForSig) console.log(`[video-dl bg] token refresh resume skipped: ${key} reached the attempt budget (${TOKEN_RESUME_MAX_ATTEMPTS})`);
 		return;
 	}
 	// A refresh that arrives WHILE the downloadStream handler's page-context
@@ -2557,9 +2642,16 @@ function handleTokenRefresh(msg, sender) {
 	// freshest manifest URL on the entry (a superseded one is dropped) and
 	// consume it in the paused branch, where pageContext is marked and the
 	// hold is armed.
-	if (entry.walking && pageReachable(entry.tabId != null ? entry.tabId : null)) {
-		entry.pendingRefresh = url;
-		console.log(`[video-dl bg] token refresh DEFERRED for ${key} (the page-context walk is in flight) — the freshest token rides the paused-branch resume`);
+	if (entry.walking) {
+		// A walk is in flight (the page-context walk OR a worker resume walk —
+		// both mark it): DEFER, never dispatch a second concurrent walk. The
+		// freshest manifest URL is parked on the entry and consumed when the
+		// walk settles (the paused branch for the page-context walk, the
+		// finally of resumeTokenFamilyDownload for the worker one).
+		entry.pendingRefresh = manifestUrl;
+		if (firstForSig) {
+			console.log(`[video-dl bg] token refresh DEFERRED for ${key} (a walk is in flight) — the freshest token rides the settling walk's resume`);
+		}
 		return;
 	}
 	entry.resumeAttempts = (entry.resumeAttempts || 0) + 1;
@@ -2572,7 +2664,7 @@ function handleTokenRefresh(msg, sender) {
 	// file. Any other family resumes through the worker path (re-run from
 	// segment 0 — the rare case, no page to re-admit from).
 	if (entry.pageContext) {
-		resumeTokenFamilyAccum(key, entry, url).catch((e) => {
+		resumeTokenFamilyAccum(key, entry, manifestUrl).catch((e) => {
 			console.warn(`[video-dl bg] token refresh resume (accumulation) failed for ${key}:`, (e && e.message) || e);
 		});
 		return;
@@ -2583,9 +2675,22 @@ function handleTokenRefresh(msg, sender) {
 	// popup's row is settled by the normal state push (pushDownloadState)
 	// when the resume finishes — a closed popup reads the pushed state on
 	// its next open.
-	resumeTokenFamilyDownload(key, entry, url).catch((e) => {
+	resumeTokenFamilyDownload(key, entry, manifestUrl).catch((e) => {
 		console.warn(`[video-dl bg] token refresh resume failed for ${key}:`, (e && e.message) || e);
 	});
+}
+
+/** Dedupe gate for the token-refresh logs: true the FIRST time a signature is
+    seen (the signature is identity-or-key + the token's exp — the rotation
+    rate, not the request rate). Bounded like the other registries. */
+const refreshLogSigs = new Set();
+function noteRefreshLogSig(sig) {
+	if (refreshLogSigs.has(sig)) return false;
+	refreshLogSigs.add(sig);
+	while (refreshLogSigs.size > 256) {
+		refreshLogSigs.delete(refreshLogSigs.values().next().value);
+	}
+	return true;
 }
 
 /** Resume a tokenized page-context accumulation with a fresh admission token.
@@ -2747,6 +2852,10 @@ async function resumeTokenFamilyDownload(key, entry, freshManifestUrl) {
 	const report = makeProgressReporter(frameId, videoId);
 	const cancelFlag = makeCancelFlag();
 	if (videoId != null) bgFetchByVideo.set(videoId, cancelFlag);
+	// This resume IS a walk: flag the family so a token refresh arriving mid-walk
+	// is DEFERRED (parked on the entry) instead of dispatching a second
+	// concurrent walk. The finally below consumes the parked refresh.
+	markTokenFamilyWalking(entry.manifestUrl || manifestUrl, true);
 	try {
 		const { segments, total } = await buildStreamPlan({
 			manifestUrl,
@@ -2754,7 +2863,12 @@ async function resumeTokenFamilyDownload(key, entry, freshManifestUrl) {
 			fetchText: (u) => fetchManifestText(u, cancelFlag),
 		});
 		console.log(`[video-dl bg] token-refresh resume: "${manifestUrl}" -> ${segments.length} segment(s) -> "${filename}"`);
-		const out = await downloadSegmentList(segments, total, report, cancelFlag);
+		// The walk rides the page's token rotations: on a mid-walk 401/403 the
+		// freshest observed admission token is swapped in (the field report:
+		// a 919-segment plan outlives a 300 s token, and the first expired
+		// segment used to kill the whole walk).
+		const out = await downloadSegmentList(segments, total, report, cancelFlag,
+			() => latestAdmissionToken(manifestUrl));
 		let fname = filename;
 		const firstSeg = String((segments[0] && segments[0].url) || '');
 		if (out.mime === 'video/mp2t' || /\.ts(\?|#|$)/i.test(firstSeg)) {
@@ -2801,5 +2915,30 @@ async function resumeTokenFamilyDownload(key, entry, freshManifestUrl) {
 		return result;
 	} finally {
 		if (videoId != null) deleteIfCurrent(bgFetchByVideo, videoId, cancelFlag);
+		markTokenFamilyWalking(entry.manifestUrl || manifestUrl, false);
+		// Consume a refresh parked while this walk ran: its token is fresher
+		// than this walk's. Re-dispatch counted as an attempt (the same budget
+		// handleTokenRefresh enforces — a permanently broken stream must not
+		// loop forever). Without this, a parked refresh could sit unconsumed
+		// after a worker walk settled (the accumulation path consumes its own
+		// in the paused branch; the worker path had no consumer at all).
+		const e = tokenFamilyRegistry.get(key);
+		const pending = e && e.pendingRefresh;
+		if (pending && e && !e.cancelled && !e.completed
+				&& (e.resumeAttempts || 0) < TOKEN_RESUME_MAX_ATTEMPTS) {
+			e.pendingRefresh = null;
+			e.resumeAttempts = (e.resumeAttempts || 0) + 1;
+			e.lastFailedAt = Date.now();
+			console.log(`[video-dl bg] token refresh resume (worker path): applying a refresh parked mid-walk for ${key} (attempt ${e.resumeAttempts}/${TOKEN_RESUME_MAX_ATTEMPTS})`);
+			if (e.pageContext) {
+				resumeTokenFamilyAccum(key, e, pending).catch((err) => {
+					console.warn(`[video-dl bg] parked token-refresh resume (accumulation) failed for ${key}:`, (err && err.message) || err);
+				});
+			} else {
+				resumeTokenFamilyDownload(key, e, pending).catch((err) => {
+					console.warn(`[video-dl bg] parked token-refresh resume (worker path) failed for ${key}:`, (err && err.message) || err);
+				});
+			}
+		}
 	}
 }

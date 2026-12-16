@@ -133,6 +133,48 @@ const JWT = (typeof globalThis !== 'undefined' ? globalThis : self).PageVideoDlJ
       so the popup's row settles when the accumulation finally finishes. */
 const tokenFamilyRegistry = new Map();
 const TOKEN_FAMILY_CAP = 64;
+/** Freshest observed admission token per ADMISSION IDENTITY (the stable
+    claims — admission_epoch+video_id, see JWT.admissionIdentity): identity ->
+    { token, exp, iat, at, url }. Why this exists next to the family registry:
+    the family registry is keyed per URL SHAPE (tokenFamilyKey blanks the token
+    but keeps the path), so a rendition segment observation (`.../segmentN.m4s`)
+    never matches the registered manifest family (`.../master.m3u8`) — yet it
+    carries the SAME fresh admission. The ledger is shape-free: every tokenRefresh
+    observation (even one with no tracked download) records the freshest token
+    per identity, so (a) a download whose manifest token is stale can be started
+    with the freshest one, and (b) handleTokenRefresh can match an observation
+    to a registered family ACROSS URL shapes and rebuild its manifest URL. */
+const admissionTokenLedger = new Map();
+const ADMISSION_LEDGER_CAP = 64;
+
+/** Record an observed admission token (from a tokenRefresh relay). Keeps the
+    freshest exp per identity. Best-effort: a URL with no decodable admission
+    token is ignored (no identity — nothing to key on). */
+function noteAdmissionToken(url) {
+	if (!JWT || typeof JWT.admissionIdentity !== 'function') return null;
+	const u = String(url == null ? '' : url);
+	if (!u) return null;
+	const found = JWT.findTokenInUrl(u);
+	if (!found || typeof found.exp !== 'number') return null;
+	const identity = JWT.admissionIdentity(u);
+	if (!identity) return null;
+	const prev = admissionTokenLedger.get(identity);
+	if (prev && prev.exp >= found.exp) return prev; // a staler sighting — keep the fresh one
+	const rec = { token: found.token, exp: found.exp, iat: found.iat != null ? found.iat : null, at: Date.now(), url: u };
+	admissionTokenLedger.set(identity, rec);
+	while (admissionTokenLedger.size > ADMISSION_LEDGER_CAP) {
+		admissionTokenLedger.delete(admissionTokenLedger.keys().next().value);
+	}
+	return rec;
+}
+
+/** The freshest observed token for a URL's admission identity, or null. */
+function latestAdmissionToken(url) {
+	if (!JWT || typeof JWT.admissionIdentity !== 'function') return null;
+	const identity = JWT.admissionIdentity(String(url == null ? '' : url));
+	if (!identity) return null;
+	return admissionTokenLedger.get(identity) || null;
+}
 /** How many token-refresh resumes a single family may attempt (bounded so a
    pathological re-admit loop cannot spin forever). With forward-progress resume
    each resume makes REAL progress (the accumulation continues from the recorded
