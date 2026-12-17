@@ -16,7 +16,9 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 
-const ENTRIES = 'stream=index,codec_type,codec_name,width,height,sample_rate,channels';
+// `format=duration` is requested alongside the stream entries — without it
+// ffprobe omits the whole `format` section and `duration` would always read 0.
+const ENTRIES = 'stream=index,codec_type,codec_name,width,height,sample_rate,channels:format=duration';
 
 /** Run ffprobe on a file. Returns { streams, duration, formatName }.
     Throws when ffprobe fails (non-media bytes, missing file) — the caller

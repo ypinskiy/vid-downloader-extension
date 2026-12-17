@@ -8,8 +8,10 @@ opencode.jsonc
 /e2e/.downloads
 /e2e/.downloads-*
 /e2e/.run
+/e2e/.scratch
 /e2e/test-report
 /e2e/test-results
+toosmall.log
 /.pi
 TODO.md
 PLAN.md

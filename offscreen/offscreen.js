@@ -250,6 +250,89 @@
 			return true; // async response
 		}
 
+		// MULTI-TRACK MERGE: the worker ships N track blobs here (each a
+		// clean single-track fMP4 — the content script reconstructed them
+		// from a multi-SourceBuffer capture's slice log) and asks for ONE
+		// valid multi-track MP4. A capture of separate video+audio
+		// SourceBuffers is two fMP4 tracks interleaved into one byte stream
+		// — malformed (a wrong duration, playback that stops early — the
+		// "13-hour file" report). Each track is demuxed here (Mediabunny
+		// Input; no WebCodecs is needed to demux) and its ENCODED packets
+		// are fed into a single Mp4OutputFormat via addVideoTrack +
+		// addAudioTrack — a lossless packet copy, the same principle as the
+		// TS remux. The merged MP4 is kept as a registered blob with an
+		// object URL (the worker pulls the bytes back / uses the URL); the
+		// source track blobs are freed either way.
+		if (msg.type === 'osMergeTracks') {
+			(async () => {
+				const ids = Array.isArray(msg.blobIds) ? msg.blobIds : [];
+				const recs = [];
+				for (const id of ids) { const r = blobs.get(id); if (r && r.blob) recs.push(r); }
+				const MB = globalThis.Mediabunny;
+				if (!MB || typeof MB.Input !== 'function' || typeof MB.EncodedVideoPacketSource !== 'function' || typeof MB.EncodedAudioPacketSource !== 'function' || typeof MB.Mp4OutputFormat !== 'function') {
+					sendResponse({ ok: false, error: L('errNoMediaToolkit', 'The media toolkit is not available in this browser build.') });
+					return;
+				}
+				if (recs.length < 2) {
+					sendResponse({ ok: false, error: L('errMergeNeedsTracks', 'A merge needs at least two tracks.') });
+					return;
+				}
+				let inputs = [];
+				try {
+					const videoTracks = [];
+					const audioTracks = [];
+					for (const rec of recs) {
+						const input = new MB.Input({ formats: [MB.MP4], source: new MB.BufferSource(new Uint8Array(await rec.blob.arrayBuffer())) });
+						inputs.push(input);
+						for (const t of await input.getVideoTracks()) videoTracks.push(t);
+						for (const t of await input.getAudioTracks()) audioTracks.push(t);
+					}
+					if (!videoTracks.length && !audioTracks.length) {
+						throw new Error(L('errMergeNoTracks', 'The capture contained no decodable media tracks.'));
+					}
+					const output = new MB.Output({ format: new MB.Mp4OutputFormat(), target: new MB.BufferTarget() });
+					// The packet-source constructors take the CODEC STRING
+					// directly (not an options object), and the MP4 muxer
+					// needs each track's decoderConfig (the avcC description)
+					// as the per-packet meta — see FINDINGS / the merge spec.
+					const vSources = videoTracks.map((t) => new MB.EncodedVideoPacketSource(t.codec));
+					const aSources = audioTracks.map((t) => new MB.EncodedAudioPacketSource(t.codec));
+					for (const s of vSources) output.addVideoTrack(s);
+					for (const s of aSources) output.addAudioTrack(s);
+					await output.start();
+					const pump = async (track, source) => {
+						const sink = new MB.EncodedPacketSink(track);
+						const dc = await track.getDecoderConfig();
+						let pkt = await sink.getFirstPacket();
+						while (pkt) {
+							if (!pkt.isMetadataOnly) await source.add(pkt, { decoderConfig: dc });
+							pkt = await sink.getNextPacket(pkt);
+						}
+						await source.close();
+					};
+					const pumps = [];
+					videoTracks.forEach((t, i) => pumps.push(pump(t, vSources[i])));
+					audioTracks.forEach((t, i) => pumps.push(pump(t, aSources[i])));
+					await Promise.all(pumps);
+					await output.finalize();
+					const buf = output.target.buffer;
+					if (!buf || !buf.byteLength) throw new Error(L('errMergeEmpty', 'The merge produced no data.'));
+					const id = newId();
+					const mp4Blob = new Blob([buf], { type: 'video/mp4' });
+					const url = URL.createObjectURL(mp4Blob);
+					blobs.set(id, { parts: [], blob: mp4Blob, url, type: 'video/mp4', size: mp4Blob.size });
+					console.log(`[video-dl offscreen] merged ${recs.length} track(s) (${videoTracks.length}v+${audioTracks.length}a) -> MP4: ${mp4Blob.size} bytes -> ${url}`);
+					sendResponse({ ok: true, blobId: id, url, size: mp4Blob.size });
+				} catch (e) {
+					sendResponse({ ok: false, error: String((e && e.message) || e) });
+				} finally {
+					for (const input of inputs) { try { await input.dispose(); } catch { } }
+					for (const bid of ids) blobs.delete(bid); // the source track blobs' work is done
+				}
+			})();
+			return true; // async response
+		}
+
 		// Opus (WebM) audio encode. The worker ships the SOURCE media blob
 		// here (osBeginBlob/osBlobChunk/osFinishBlob) and asks for its audio
 		// track encoded as Opus in a WebM container. The Opus encoder is

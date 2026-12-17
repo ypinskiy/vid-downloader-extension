@@ -71,6 +71,16 @@
 	// different object wrapper than the MediaSource the page created,
 	// which breaks a Map keyed on that read-back reference.
 	const urlBySourceBuffer = new Map();
+	// SourceBuffer -> its TRACK index within that MediaSource. A player may
+	// append video and audio to SEPARATE SourceBuffers (the common
+	// separate-buffer MSE shape — the eporner "13-hour file" case). Tagging
+	// each appendBuffer with its SourceBuffer's track lets the content script
+	// keep clean per-track byte ranges and merge them into one valid
+	// multi-track MP4 at save time. A single muxed buffer stays track 0
+	// (single-track behavior, byte-exact).
+	const trackIndexBySourceBuffer = new Map();
+	// blob URL -> the next track index (assigned per addSourceBuffer).
+	const trackCountByUrl = new Map();
 
 	/* Safety net for leaky pages: both maps are cleaned by the page's own
 	   URL.revokeObjectURL (hooked below), but an SPA that swaps players
@@ -124,11 +134,15 @@
 			if (u === url) {
 				urlByMediaSource.delete(ms);
 				for (const [sb, su] of urlBySourceBuffer) {
-					if (su === url) urlBySourceBuffer.delete(sb);
+					if (su === url) {
+						urlBySourceBuffer.delete(sb);
+						trackIndexBySourceBuffer.delete(sb);
+					}
 				}
 				break;
 			}
 		}
+		trackCountByUrl.delete(url);
 		return originalRevoke(url, ...rest);
 	};
 
@@ -147,7 +161,12 @@
 			if (url && sb) {
 				urlBySourceBuffer.set(sb, url);
 				capHookMap(urlBySourceBuffer);
-				post({ type: 'mse-type', blobUrl: url, mimeType });
+				const track = trackCountByUrl.get(url) || 0;
+				trackCountByUrl.set(url, track + 1);
+				capHookMap(trackCountByUrl);
+				trackIndexBySourceBuffer.set(sb, track);
+				capHookMap(trackIndexBySourceBuffer);
+				post({ type: 'mse-type', blobUrl: url, mimeType, track });
 			}
 			return sb;
 		};
@@ -165,7 +184,7 @@
 						data = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
 					}
 				} catch { }
-				if (data) post({ type: 'mse-chunk', blobUrl: url, data });
+				if (data) post({ type: 'mse-chunk', blobUrl: url, data, track: trackIndexBySourceBuffer.get(this) || 0 });
 			}
 			return originalAppend.call(this, chunk, ...rest);
 		};

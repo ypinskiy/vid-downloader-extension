@@ -884,6 +884,105 @@ function withAudioError(base, result) {
 		: base;
 }
 
+/** The number of distinct SourceBuffer tracks a capture recorded. 0 or 1 =
+    a single (muxed) track — save raw, byte-exact, via the existing path;
+    >= 2 = separate video/audio tracks that must be merged into one valid
+    multi-track MP4 (the eporner "13-hour file" case). */
+function distinctTrackCount(rec) {
+	if (!rec || !rec.slices || !rec.slices.length) return 0;
+	const seen = new Set();
+	for (const s of rec.slices) seen.add(s.track);
+	return seen.size;
+}
+
+/** Reconstruct the capture's clean per-track fMP4 blobs from the slice log
+    (content-state.js `rec.slices`). Disk path: read each track's byte ranges
+    out of the sealed file. In-memory fallback: the chunks are kept in
+    arrival order, matched to their slice by index. Returns [] unless the
+    capture has >= 2 tracks — a single-track capture saves raw, byte-exact,
+    through the existing path (its slices are ignored). */
+async function reconstructTracks(rec, sealed) {
+	const slices = (rec && rec.slices) || [];
+	if (!slices.length) return [];
+	const byTrack = new Map(); // track -> slice indices (arrival order)
+	for (let i = 0; i < slices.length; i++) {
+		const t = slices[i].track;
+		if (!byTrack.has(t)) byTrack.set(t, []);
+		byTrack.get(t).push(i);
+	}
+	if (byTrack.size < 2) return [];
+	const out = [];
+	for (const [track, idxs] of byTrack) {
+		const parts = [];
+		let size = 0;
+		if (sealed && sealed.onDisk && sealed.file) {
+			for (const i of idxs) {
+				const s = slices[i];
+				const buf = await sealed.file.slice(s.offset, s.offset + s.length).arrayBuffer();
+				parts.push(new Uint8Array(buf));
+				size += s.length;
+			}
+		} else if (rec.chunks) {
+			// In-memory fallback: slice i <-> chunk i (kept in parallel).
+			for (const i of idxs) {
+				const c = rec.chunks[i];
+				if (c) { parts.push(c); size += c.byteLength; }
+			}
+		}
+		if (size > 0) out.push({ track, blob: new Blob(parts), size });
+	}
+	out.sort((a, b) => a.track - b.track);
+	return out;
+}
+
+/** Save a MULTI-track capture: reconstruct the clean per-track fMP4s, ship
+    their bytes to the background, which merges them in the offscreen
+    (Mediabunny — an encoded-packet copy, lossless) into ONE valid
+    multi-track MP4 and saves it through the normal funnel. Returns the save
+    result, or null when the merge is unavailable/fails — the caller then
+    falls through to the EXISTING raw path (the interleaved capture, today's
+    behavior: the download is never lost). A cancel is never worked around:
+    it propagates. */
+async function mergeCaptureTracks(rec, sealed, mime, filename, entry, audioOnly, alsoAudio) {
+	const tracks = await reconstructTracks(rec, sealed);
+	if (!tracks || tracks.length < 2) return null;
+	const mergeId = newJobId();
+	const total = tracks.reduce((a, t) => a + t.size, 0);
+	console.log(`[video-dl content] multi-track capture merge ${mergeId}: ${tracks.length} track(s), ${total} byte(s), videoId=${entry.id}, audioOnly=${!!audioOnly}, alsoAudio=${!!alsoAudio}`);
+	try {
+		const start = await chrome.runtime.sendMessage({
+			type: 'mergeStart', mergeId, total,
+			tracks: tracks.map(t => ({ track: t.track, size: t.size })),
+			mime, filename, videoId: entry.id,
+			audioOnly: !!audioOnly, alsoAudio: !!alsoAudio,
+			title: entry ? entry.title : null, host: pageHost,
+		});
+		if (!start || !start.ok) throw new Error((start && start.error) || 'The merge could not be started.');
+		for (const t of tracks) {
+			for await (const chunk of fileSlices(t.blob, t.size)) {
+				if (entry.cancelRequested) {
+					try { await chrome.runtime.sendMessage({ type: 'mergeCancel', mergeId }); } catch { }
+					throw new Error(ERR_CANCELED);
+				}
+				await chrome.runtime.sendMessage({ type: 'mergeChunk', mergeId, track: t.track, dataB64: bytesToBase64(chunk) });
+			}
+			await chrome.runtime.sendMessage({ type: 'mergeTrackDone', mergeId, track: t.track });
+		}
+		const res = await chrome.runtime.sendMessage({ type: 'mergeDone', mergeId });
+		if (res && res.ok) {
+			settleTokenFamily(rec && rec.familyKey);
+			return withAudioError({ ok: true, source: 'media-source-merge' }, res);
+		}
+		console.warn('[video-dl content] the multi-track merge did not succeed — falling back to the raw capture:', (res && res.error) || 'no result');
+		return null;
+	} catch (e) {
+		if (isCanceledError(e)) throw e; // a deliberate stop is never worked around
+		console.warn('[video-dl content] the multi-track merge threw — falling back to the raw capture:', (e && e.message) || e);
+		try { await chrome.runtime.sendMessage({ type: 'mergeCancel', mergeId }); } catch { }
+		return null;
+	}
+}
+
 /** Save a SEALED capture (see sealCapture). Disk path: the video goes
     through the background's chrome.downloads funnel via the file's
     object URL — a page-origin blob: URL that the downloads API
@@ -903,6 +1002,16 @@ function withAudioError(base, result) {
     different registry). The download is never lost to a single save
     path. A cancel is never worked around: it propagates. */
 async function saveCaptured(rec, sealed, mime, filename, entry, audioOnly, alsoAudio) {
+	// A MULTI-SourceBuffer capture (separate video + audio tracks) is merged
+	// into one valid multi-track MP4 before saving — the raw interleaved
+	// bytes would be malformed (the "13-hour file" report). On any merge
+	// failure this returns null and the existing raw path below saves the
+	// interleaved capture (today's behavior — the download is never lost).
+	// A single-track capture skips this (byte-exact, unchanged).
+	if (distinctTrackCount(rec) > 1) {
+		const merged = await mergeCaptureTracks(rec, sealed, mime, filename, entry, audioOnly, alsoAudio);
+		if (merged) return merged;
+	}
 	if (sealed.onDisk) {
 		if (audioOnly) {
 			// Audio-only: the background decodes the track — it

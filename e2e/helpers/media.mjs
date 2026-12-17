@@ -235,6 +235,36 @@ function concat(parts) {
 	return out;
 }
 
+/** Two SEPARATE fMP4 tracks — the shape a separate-buffer MSE player appends
+    (the eporner field case): a VIDEO-only track and an AUDIO-only track, each
+    its own init + media segments. The fixture page appends each track to its
+    OWN SourceBuffer, so the capture records both into one byte stream — two
+    fMP4 tracks concatenated into a single (malformed) file. This is the
+    fixture the multi-track warning badge is pinned by. */
+function makeMultiTrack(dir, baseMp4) {
+	fs.mkdirSync(dir, { recursive: true });
+	const vfrag = path.join(dir, 'vfrag.mp4');
+	run('ffmpeg', [
+		'-y', '-i', baseMp4, '-an', '-c:v', 'copy',
+		'-movflags', 'frag_keyframe+empty_moov+default_base_moof', vfrag,
+	]);
+	const afrag = path.join(dir, 'afrag.mp4');
+	run('ffmpeg', [
+		'-y', '-i', baseMp4, '-vn', '-c:a', 'copy',
+		'-movflags', 'frag_keyframe+empty_moov+default_base_moof', afrag,
+	]);
+	const v = splitFmp4(fs.readFileSync(vfrag));
+	const a = splitFmp4(fs.readFileSync(afrag));
+	fs.writeFileSync(path.join(dir, 'video-init.mp4'), v.init);
+	const vhalf = Math.max(1, Math.ceil(v.frags.length / 2));
+	fs.writeFileSync(path.join(dir, 'video-seg-1.m4s'), concat(v.frags.slice(0, vhalf)));
+	fs.writeFileSync(path.join(dir, 'video-seg-2.m4s'), concat(v.frags.slice(vhalf)));
+	fs.writeFileSync(path.join(dir, 'audio-init.mp4'), a.init);
+	fs.writeFileSync(path.join(dir, 'audio-seg-1.m4s'), concat(a.frags));
+	fs.rmSync(vfrag);
+	fs.rmSync(afrag);
+}
+
 function makeCmaf(dir) {
 	fs.mkdirSync(dir, { recursive: true });
 	// CMAF HLS (fMP4 + #EXT-X-MAP init) — reuses the MSE fixture's muxed
@@ -608,6 +638,61 @@ function makePages(A) {
 		</script>`;
 	write('mse.html', 'MSE video page', msePage('MSE stream (MediaSource capture)', ['/mse/init.mp4', '/mse/seg-1.m4s', '/mse/seg-2.m4s'], null));
 	write('mse-live.html', 'MSE live-edge page', msePage('MSE stream (live edge)', ['/mse/init.mp4', '/mse/seg-1.m4s'], 60));
+
+	// The MULTI-TRACK MSE capture: a player that appends video and audio as
+	// SEPARATE SourceBuffers (the common separate-buffer MSE shape — and the
+	// eporner field case behind the "13-hour file" report). The capture records
+	// BOTH SourceBuffers' appends into one byte stream — two fMP4 tracks
+	// concatenated — so the row must carry the multi-track warning badge. The
+	// video track goes to a video SourceBuffer, the audio track to an audio
+	// SourceBuffer (full codec strings — this harness rejects bare container
+	// types). The appends are deferred to idle exactly like mse.html, so the
+	// hook's ready handshake keeps the early posts.
+	write('multitrack.html', 'Multi-track MSE page', `
+		<h1>Multi-track MSE (separate video + audio buffers)</h1>
+		<video id="v1" controls muted width="360"></video>
+		<script>
+		(function () {
+			var v = document.getElementById('v1');
+			var videoUrls = ['/mt/video-init.mp4', '/mt/video-seg-1.m4s', '/mt/video-seg-2.m4s'];
+			var audioUrls = ['/mt/audio-init.mp4', '/mt/audio-seg-1.m4s'];
+			function attach(sb, urls, done) {
+				var i = 0;
+				function next() {
+					if (i >= urls.length) { if (done) done(); return; }
+					fetch(urls[i++]).then(function (r) { return r.arrayBuffer(); })
+						.then(function (b) { sb.appendBuffer(b); })
+						.catch(function () {});
+				}
+				sb.addEventListener('updateend', next);
+				next();
+			}
+			function whenIdle(fn) {
+				if (document.readyState === 'loading') {
+					document.addEventListener('DOMContentLoaded', function () { setTimeout(fn, 500); });
+				} else { setTimeout(fn, 500); }
+			}
+			whenIdle(function () {
+				var ms = new MediaSource();
+				v.src = URL.createObjectURL(ms);
+				ms.addEventListener('sourceopen', function () {
+					try {
+						var vsb = ms.addSourceBuffer('video/mp4;codecs=avc1.4d001f');
+						var asb = ms.addSourceBuffer('audio/mp4;codecs=mp4a.40.2');
+						attach(vsb, videoUrls, function () { v.play().catch(function () {}); });
+						attach(asb, audioUrls, null);
+					} catch (e) {
+						// Degraded fallback: one muxed buffer (the badge would
+						// then be absent — the spec fails loudly, never silently).
+						try {
+							var msb = ms.addSourceBuffer('video/mp4;codecs=avc1.4d001f,mp4a.40.2');
+							attach(msb, videoUrls, function () { v.play().catch(function () {}); });
+						} catch (e2) {}
+					}
+				});
+			});
+		})();
+		</script>`);
 
 	// The LATE-AUDIO row-metadata race: the VIDEO SourceBuffer is added
 	// first (informative codec string — so the row's "has audio" check
@@ -1027,6 +1112,13 @@ export function generateMedia({ force = false } = {}) {
 	if (force || need(path.join(mse, 'init.mp4')) || !fs.existsSync(path.join(mse, 'seg-1.m4s'))) {
 		fs.rmSync(mse, { recursive: true, force: true });
 		makeMse(mse, withAudio);
+	}
+	// The MULTI-TRACK case: separate video + audio fMP4 tracks (the
+	// separate-buffer MSE shape the multi-track badge is pinned by).
+	const mt = path.join(A, 'mt');
+	if (force || need(path.join(mt, 'video-init.mp4')) || !fs.existsSync(path.join(mt, 'audio-seg-1.m4s'))) {
+		fs.rmSync(mt, { recursive: true, force: true });
+		makeMultiTrack(mt, withAudio);
 	}
 	if (force || need(path.join(cmaf, 'master.m3u8'))) {
 		fs.rmSync(cmaf, { recursive: true, force: true });

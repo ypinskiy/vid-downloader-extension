@@ -115,6 +115,8 @@
 	"popSavedAudioErr": { "message": "已保存 \"$1\"，但无法保存音频轨道: $2" },
 	"popDrmBadge": { "message": "DRM" },
 	"popDrmTip": { "message": "此页面使用 DRM (EME)。从 DRM 保护播放器捕获的流数据已加密且不会播放 — 只能保存页面上无 DRM 的视频。" },
+	"popMultiTrackBadge": { "message": "多轨" },
+	"popMultiTrackTip": { "message": "此播放器将视频和音频作为独立轨道追加。扩展程序会在保存时将它们合并为一个有效的MP4；如果合并不可用，则会保存原始的拼接捕获，可能已损坏。" },
 	"popAudioBadge": { "message": "♪ 音频" },
 	"popNoAudioBadge": { "message": "无音频" },
 	"popKindUrl": { "message": "直接文件" },

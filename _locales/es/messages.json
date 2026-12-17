@@ -115,6 +115,8 @@
 	"popSavedAudioErr": { "message": "«$1» guardado, pero la pista de audio no pudo guardarse: $2" },
 	"popDrmBadge": { "message": "DRM" },
 	"popDrmTip": { "message": "Esta página usa DRM (EME). Los datos capturados de un reproductor protegido por DRM están cifrados y no reproducirán — solo los vídeos sin DRM de la página pueden guardarse." },
+	"popMultiTrackBadge": { "message": "multipista" },
+	"popMultiTrackTip": { "message": "Este reproductor añade vídeo y audio como pistas separadas. La extensión los fusiona en un único MP4 válido al guardar; si la fusión no está disponible, se guarda la captura concatenada sin procesar y puede estar dañada." },
 	"popAudioBadge": { "message": "♪ audio" },
 	"popNoAudioBadge": { "message": "sin audio" },
 	"popKindUrl": { "message": "archivo directo" },

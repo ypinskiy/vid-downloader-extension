@@ -115,6 +115,8 @@
 	"popSavedAudioErr": { "message": "Saved \"$1\", but the audio track could not be saved: $2" },
 	"popDrmBadge": { "message": "DRM" },
 	"popDrmTip": { "message": "This page uses DRM (EME). Stream data captured from a DRM-protected player is encrypted and will not play — only non-DRM videos on the page can be saved." },
+	"popMultiTrackBadge": { "message": "multi-track" },
+	"popMultiTrackTip": { "message": "This player appends video and audio as separate tracks. The extension merges them into one valid MP4 on save; if the merge is unavailable, the raw concatenated capture is saved and may be malformed." },
 	"popAudioBadge": { "message": "♪ audio" },
 	"popNoAudioBadge": { "message": "no audio" },
 	"popKindUrl": { "message": "direct file" },

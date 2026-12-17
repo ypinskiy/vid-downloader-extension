@@ -838,6 +838,75 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 		return true; // async response
 	}
 
+	/* ---------------- multi-track capture merge (messages) ----------------
+	   A multi-SourceBuffer MSE capture (separate video + audio tracks) is
+	   reconstructed into clean per-track fMP4s by the content script, which
+	   ships their bytes here (mergeStart -> mergeChunk* -> mergeTrackDone*
+	   -> mergeDone). The background assembles each track's blob, merges them
+	   in the offscreen (Mediabunny — a lossless encoded-packet copy, like
+	   the TS remux), and saves the single valid multi-track MP4 through the
+	   normal funnel. On any merge failure the content script falls back to
+	   the raw capture (today's behavior) — the download is never lost. */
+	if (msg.type === 'mergeStart') {
+		const tracks = new Map();
+		for (const t of (msg.tracks || [])) tracks.set(t.track, { size: Number(t.size) || 0, parts: [] });
+		mergeSessions.set(msg.mergeId, {
+			total: Number(msg.total) || 0,
+			received: 0,
+			tracks,
+			params: {
+				mime: msg.mime || 'video/mp4',
+				filename: msg.filename || 'video',
+				videoId: msg.videoId != null ? msg.videoId : null,
+				audioOnly: !!msg.audioOnly,
+				alsoAudio: !!msg.alsoAudio,
+				title: msg.title || null,
+				host: msg.host || null,
+				frameId: senderFrameId(sender),
+				tabId: (sender && sender.tab && sender.tab.id != null) ? sender.tab.id : null,
+			},
+		});
+		console.log(`[video-dl bg] merge ${msg.mergeId}: ${tracks.size} track(s), ${msg.total} byte(s), videoId=${msg.videoId != null ? msg.videoId : 'null'}, frameId=${senderFrameId(sender)}`);
+		sendResponse({ ok: true });
+		return;
+	}
+	if (msg.type === 'mergeChunk') {
+		const s = mergeSessions.get(msg.mergeId);
+		const t = s && s.tracks.get(msg.track);
+		if (!t) { sendResponse({ ok: false, error: 'The merge session is gone.' }); return; }
+		const u8 = base64ToBytes(msg.dataB64 || '');
+		if (u8.length) {
+			t.parts.push(u8);
+			s.received += u8.length;
+			pushProgress(s.params.frameId, s.params.videoId, s.received, s.total);
+		}
+		sendResponse({ ok: true });
+		return;
+	}
+	if (msg.type === 'mergeTrackDone') {
+		const s = mergeSessions.get(msg.mergeId);
+		if (s) console.log(`[video-dl bg] merge ${msg.mergeId}: track ${msg.track} complete (${s.received}/${s.total} bytes)`);
+		sendResponse({ ok: true });
+		return;
+	}
+	if (msg.type === 'mergeDone') {
+		(async () => {
+			const s = mergeSessions.get(msg.mergeId);
+			mergeSessions.delete(msg.mergeId);
+			if (!s) { sendResponse({ ok: false, error: 'The merge session is gone.' }); return; }
+			let result = null;
+			try { result = await mergeTracksAndSave(s); }
+			catch (e) { console.warn('[video-dl bg] mergeTracksAndSave threw:', (e && e.message) || e); }
+			sendResponse(result || { ok: false, error: 'The merge did not succeed — the raw capture will save.' });
+		})();
+		return true; // async response
+	}
+	if (msg.type === 'mergeCancel') {
+		mergeSessions.delete(msg.mergeId);
+		sendResponse({ ok: true });
+		return;
+	}
+
 	if (msg.type === 'downloadStart') {
 		// The job's full parameters as the content script sent them (it
 		// logs the same set on the send side); the filename here is the
@@ -2018,6 +2087,64 @@ async function remuxTsToMp4(blob, filename, needBytes) {
 		else if (tsBlobId != null) offscreenMessage({ type: 'osRevoke', blobId: tsBlobId }, 5000).catch(() => { });
 		console.warn('[video-dl bg] TS remux unavailable — saving the raw .ts:', (e && e.message) || e);
 		return null;
+	}
+}
+
+/* ---------------- multi-track capture merge ----------------
+   A capture of SEPARATE video+audio SourceBuffers is two fMP4 tracks
+   interleaved into one byte stream — malformed (the "13-hour file"
+   report: a wrong duration, playback that stops early). The content
+   script reconstructs the clean per-track fMP4s from its slice log and
+   ships their bytes (the merge message handlers above). Here each track
+   is assembled into a blob, the tracks are merged in the offscreen
+   (Mediabunny — an encoded-packet copy, lossless, the same principle as
+   the TS remux), and the single valid multi-track MP4 is saved through
+   the normal funnel. Returns null when the merge is unavailable/fails —
+   the content script then saves the raw interleaved capture (today's
+   behavior: the download is never lost). */
+const mergeSessions = new Map();
+async function mergeTracksAndSave(s) {
+	const p = s.params;
+	const trackBlobs = [];
+	for (const t of s.tracks.values()) {
+		let size = 0;
+		for (const u8 of t.parts) size += u8.length;
+		const buf = new Uint8Array(size);
+		let o = 0;
+		for (const u8 of t.parts) { buf.set(u8, o); o += u8.length; }
+		t.parts.length = 0;
+		trackBlobs.push(new Blob([buf], { type: p.mime }));
+	}
+	if (trackBlobs.length < 2) return null;
+	if (!offscreenSupported()) {
+		console.warn('[video-dl bg] multi-track merge: the offscreen document is unavailable — the raw capture will save');
+		return null;
+	}
+	let mergedBlobId = null;
+	try {
+		const blobIds = [];
+		for (const b of trackBlobs) blobIds.push(await shipBlobToOffscreen(b));
+		const res = await offscreenMessage({ type: 'osMergeTracks', blobIds }, 600000);
+		if (!res || !res.ok || !res.blobId || !res.url) {
+			throw new Error((res && res.error) || 'The merge did not produce an MP4.');
+		}
+		mergedBlobId = res.blobId;
+		console.log(`[video-dl bg] multi-track merge produced ${res.size} bytes — pulling back to save`);
+		// saveMediaBlob takes a worker-side blob; the merged file is MP4
+		// (its own TS remux is a no-op). Pull the bytes back, free the
+		// document's copy.
+		const mergedBlob = await pullOffscreenBlob(mergedBlobId, res.size, 'video/mp4');
+		offscreenMessage({ type: 'osRevoke', blobId: mergedBlobId }, 5000).catch(() => { });
+		mergedBlobId = null;
+		const filename = NAMING.swapExtension(p.filename, 'mp4', 'video');
+		const ctx = { videoId: p.videoId, frameId: p.frameId, tabId: p.tabId, kind: 'video' };
+		return await saveMediaBlob(mergedBlob, filename, p.audioOnly, p.videoId,
+			{ title: p.title, artist: p.host }, p.alsoAudio, ctx);
+	} catch (e) {
+		console.warn('[video-dl bg] multi-track merge failed — the raw capture will save:', (e && e.message) || e);
+		return null;
+	} finally {
+		if (mergedBlobId != null) offscreenMessage({ type: 'osRevoke', blobId: mergedBlobId }, 5000).catch(() => { });
 	}
 }
 

@@ -150,6 +150,8 @@ async function dropCapture(rec) {
 		rec.cap = null;
 	}
 	rec.chunks = [];
+	rec.slices = [];
+	rec.fileBytes = 0;
 }
 
 /** Shed every capture (site-blocklist shutdown): close the writers,
@@ -337,7 +339,7 @@ const onMseMessage = (event) => {
 
 	let rec = mseStore.get(d.blobUrl);
 	if (!rec) {
-		rec = { mimeType: null, mimeTypes: [], chunks: [], bytes: 0, cap: null, capOpening: false };
+		rec = { mimeType: null, mimeTypes: [], chunks: [], bytes: 0, cap: null, capOpening: false, slices: [], fileBytes: 0 };
 		mseStore.set(d.blobUrl, rec);
 	}
 	if (d.type === 'mse-type') {
@@ -365,9 +367,22 @@ const onMseMessage = (event) => {
 	// and logs report, and a re-save re-uses the sealed file as-is.
 	if (rec.cap && rec.cap.sealed) return;
 	rec.bytes += d.data.byteLength;
+	// Track slicing: record each chunk's (track, offset, length) so a
+	// multi-SourceBuffer capture can be reconstructed into clean per-track
+	// fMP4 byte ranges at save time (the merge). Offsets are assigned in
+	// arrival order — the file's write order (the tail chain and the
+	// pre-open buffer both preserve it). The slice is logged in the SAME
+	// branch that keeps the bytes (disk write / in-memory push), so
+	// rec.slices stays parallel to rec.chunks on the fallback path (the
+	// cap drops a chunk AND its slice together). A single-track capture
+	// ignores the slices (byte-exact raw save, unchanged).
+	const track = d.track || 0;
+	if (!rec.slices) rec.slices = [];
 	if (rec.cap) {
 		// Disk path: append to the capture file (the tail chain
 		// keeps the appends in order). No cap — the file is on disk.
+		rec.slices.push({ track, offset: rec.fileBytes || 0, length: d.data.byteLength });
+		rec.fileBytes = (rec.fileBytes || 0) + d.data.byteLength;
 		const b = d.data;
 		rec.cap.tail = rec.cap.tail.then(() => rec.cap.writer.write(b)).catch(() => { });
 		return;
@@ -379,6 +394,8 @@ const onMseMessage = (event) => {
 		console.warn('[video-dl content] MSE in-memory capture hit the fallback cap — this stream will be saved truncated');
 		return;
 	}
+	rec.slices.push({ track, offset: rec.fileBytes || 0, length: d.data.byteLength });
+	rec.fileBytes = (rec.fileBytes || 0) + d.data.byteLength;
 	rec.chunks.push(d.data);
 };
 

@@ -115,6 +115,8 @@
 	"popSavedAudioErr": { "message": "\"$1\" が保存されましたが、オーディオトラックを保存できませんでした: $2" },
 	"popDrmBadge": { "message": "DRM" },
 	"popDrmTip": { "message": "このページは DRM (EME) を使用しています。DRM で保護されたプレイヤーからキャプチャされたストリームデータは暗号化され、再生されません — ページ上の DRM なしの動画のみを保存できます。" },
+	"popMultiTrackBadge": { "message": "マルチトラック" },
+	"popMultiTrackTip": { "message": "このプレイヤーは映像と音声を別々のトラックとして追加します。拡張子は保存時にそれらを1つの有効なMP4に結合します。結合が利用できない場合は、連結された生キャプチャが保存され、破損する可能性があります。" },
 	"popAudioBadge": { "message": "♪ オーディオ" },
 	"popNoAudioBadge": { "message": "オーディオなし" },
 	"popKindUrl": { "message": "直接ファイル" },

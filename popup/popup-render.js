@@ -332,12 +332,14 @@ function makeRow(video) {
 			drm.title = L('popDrmTip', 'This page uses DRM (EME). Stream data captured from a DRM-protected player is encrypted and will not play — only non-DRM videos on the page can be saved.');
 			badges.appendChild(drm);
 		}
+		appendMultiTrackBadge(badges, video);
 		badges.append(
 			...(video.size ? [badge(formatBytes(video.size), 'size')] : []),
 			filenameBadgeEl
 		);
-	} else if (video.duration) {
-		badges.append(badge(formatDuration(video.duration)));
+	} else {
+		if (video.duration) badges.append(badge(formatDuration(video.duration)));
+		appendMultiTrackBadge(badges, video);
 	}
 
 	/** Re-point the badge at whatever the row's name is now (a rename
@@ -803,6 +805,31 @@ function badge(text, cls = '') {
 	b.textContent = text;
 	b.title = text;
 	return b;
+}
+
+/** True when an MSE capture's MediaSource had MORE THAN ONE SourceBuffer —
+    i.e. the player appended video and audio as SEPARATE tracks (the common
+    separate-buffer MSE shape) rather than one muxed track. The capture records
+    every SourceBuffer's appends into a single byte stream, so such a capture
+    concatenates two fMP4 tracks and the saved file can be malformed (a wrong
+    duration, playback that stops early). More than one distinct SourceBuffer
+    type = separate tracks; exactly one = a muxed single track (badge stays off).
+    Only MSE-capture rows carry mimeTypes, so URL/manifest rows never match. */
+function isMultiTrackCapture(video) {
+	return Array.isArray(video.mimeTypes) && video.mimeTypes.length > 1;
+}
+
+/** Append the multi-track warning badge. Shared by BOTH row modes: it is an
+    actionable data-integrity warning, so it shows even in minimal mode. The
+    save is MERGED into one valid multi-track MP4 at download time (see the
+    merge protocol); the badge warns about the SEPARATE-TRACK SOURCE and the
+    raw-concatenated fallback a failed merge would save — the field report's
+    user was in default mode and got a broken file with no warning. */
+function appendMultiTrackBadge(badges, video) {
+	if (!isMultiTrackCapture(video)) return;
+	const mt = badge(L('popMultiTrackBadge', 'multi-track'), 'warn');
+	mt.title = L('popMultiTrackTip', 'This player appends video and audio as separate tracks. The extension merges them into one valid MP4 on save; if the merge is unavailable, the raw concatenated capture is saved and may be malformed.');
+	badges.appendChild(mt);
 }
 
 /** True when `filename` is just `title` with a file extension tacked on —

@@ -115,6 +115,8 @@
 	"popSavedAudioErr": { "message": "\"$1\" salvo, mas a faixa de áudio não pôde ser salva: $2" },
 	"popDrmBadge": { "message": "DRM" },
 	"popDrmTip": { "message": "Esta página usa DRM (EME). Dados de stream capturados de um player protegido por DRM são criptografados e não serão reproduzidos — apenas vídeos sem DRM na página podem ser salvos." },
+	"popMultiTrackBadge": { "message": "várias faixas" },
+	"popMultiTrackTip": { "message": "Este player adiciona vídeo e áudio como faixas separadas. A extensão junta-os num único MP4 válido ao guardar; se a junção estiver indisponível, grava a captura concatenada em bruto e pode estar malformada." },
 	"popAudioBadge": { "message": "♪ áudio" },
 	"popNoAudioBadge": { "message": "sem áudio" },
 	"popKindUrl": { "message": "arquivo direto" },

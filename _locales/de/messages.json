@@ -115,6 +115,8 @@
 	"popSavedAudioErr": { "message": "\"$1\" gespeichert, aber die Audiospur konnte nicht gespeichert werden: $2" },
 	"popDrmBadge": { "message": "DRM" },
 	"popDrmTip": { "message": "Diese Seite verwendet DRM (EME). Stream-Daten, die von einem DRM-geschützten Player aufgezeichnet werden, sind verschlüsselt und werden nicht abgespielt — nur Videos ohne DRM auf der Seite können gespeichert werden." },
+	"popMultiTrackBadge": { "message": "mehrere Spuren" },
+	"popMultiTrackTip": { "message": "Dieser Player fügt Video und Audio als separate Spuren hinzu. Die Extension fügt sie beim Speichern zu einer einzigen gültigen MP4-Datei zusammen; ist das Zusammenführen nicht verfügbar, wird die rohe konkatenierte Aufzeichnung gespeichert und kann fehlerhaft sein." },
 	"popAudioBadge": { "message": "♪ Audio" },
 	"popNoAudioBadge": { "message": "kein Audio" },
 	"popKindUrl": { "message": "direkte Datei" },
