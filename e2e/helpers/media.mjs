@@ -731,6 +731,84 @@ function makePages(A) {
 		})();
 		</script>`);
 
+	// The PARTIAL-BUFFER MSE page (the eporner field case behind the
+	// "44 s of a 74-minute video" report): the player declares a 3.5 s
+	// timeline but appends only the opening (init + seg-1 ≈ 2 s of the
+	// 3 s media) when idle — and appends the NEXT segment whenever the
+	// video is SEEKED (a player fetching toward the seek target). Saved
+	// as-is, the capture is the ~2 s prefix; the downloader's AUTO
+	// full-capture drive must fill the rest (35-partial-capture). The
+	// declared timeline must EXCEED prefix + 1 s or bufferedCovers() would
+	// call the prefix whole. `partialReady` marks the prefix as appended
+	// so a test can click download on a known state.
+	write('partial.html', 'Partial-buffer MSE page', `
+		<h1>Partial-buffer MSE (timeline longer than the buffer)</h1>
+		<video id="v1" controls muted width="360"></video>
+		<script>
+		(function () {
+			var v = document.getElementById('v1');
+			var queue = ['/mse/init.mp4', '/mse/seg-1.m4s', '/mse/seg-2.m4s'];
+			var appended = 0, appending = false, stopped = false, ready = false;
+			var sb = null;
+			function step() {
+				if (appending || stopped || !queue.length) return;
+				appending = true;
+				fetch(queue.shift()).then(function (r) { return r.arrayBuffer(); })
+					.then(function (b) { appended++; sb.appendBuffer(b); })
+					.catch(function () { appending = false; });
+			}
+			function whenIdle(fn) {
+				if (document.readyState === 'loading') {
+					document.addEventListener('DOMContentLoaded', function () { setTimeout(fn, 500); });
+				} else { setTimeout(fn, 500); }
+			}
+			var ms = new MediaSource();
+			v.src = URL.createObjectURL(ms);
+			ms.addEventListener('sourceopen', function () {
+				try { sb = ms.addSourceBuffer('video/mp4;codecs=avc1.4d001f,mp4a.40.2'); }
+				catch (e) { sb = ms.addSourceBuffer('video/mp4'); }
+				try { ms.duration = 3.5; } catch (e) { }
+				sb.addEventListener('updateend', function () {
+					appending = false;
+					if (appended >= 2) {
+						// The initial prefix is in: STOP appending until a seek
+						// (the buffered-prefix state the field report hit).
+						stopped = true;
+						if (!ready) { ready = true; document.documentElement.dataset.partialReady = '1'; }
+					}
+					step();
+				});
+				v.addEventListener('seeking', function () {
+					// A player fetching toward the seek target: append the
+					// next segment so the drive's hop lands on buffered data.
+					if (stopped) { stopped = false; step(); }
+				});
+				whenIdle(step);
+			});
+		})();
+		</script>`);
+
+	// The NOT-STARTED MSE page: the player opens the MediaSource and adds a
+	// SourceBuffer (the hook records the TYPE — the capture record exists
+	// with 0 bytes) but NEVER appends. A download must fail with the
+	// actionable "play the video briefly" message, NOT the strategy chain's
+	// bare "Failed to fetch" (a MediaSource blob: URL is not a fetchable
+	// resource — every fetch of it dies that way).
+	write('nostart.html', 'Not-started MSE page', `
+		<h1>MSE opened, nothing appended</h1>
+		<video id="v1" controls muted width="360"></video>
+		<script>
+		(function () {
+			var v = document.getElementById('v1');
+			var ms = new MediaSource();
+			v.src = URL.createObjectURL(ms);
+			ms.addEventListener('sourceopen', function () {
+				try { ms.addSourceBuffer('video/mp4;codecs=avc1.4d001f,mp4a.40.2'); }
+				catch (e) { try { ms.addSourceBuffer('video/mp4'); } catch (e2) {} }
+			});
+		})();
+		</script>`);
+
 	// A manifest-as-src row: <video src> pointing straight at the .m3u8
 	// (kind 'url'). Its Content-Length is the PLAYLIST's bytes — the
 	// field's "incorrect filesize" report. The row must show NO size

@@ -236,12 +236,7 @@
 				<span class="check-text">
 					<span class="check-label" data-i18n="optFullCap">Full capture for MSE streams (HLS / DASH)</span>
 					<span class="desc" data-i18n="optFullCapDesc">
-						A stream capture only holds what the player has buffered. With
-						this on, the downloader first mutes the player and fast-seeks it
-						through the remaining timeline, so the whole file is captured —
-						at the cost of waiting (up to about a minute) and of extra
-						bandwidth. Stream rows in the popup have a per-video toggle that
-						overrides this.
+						A stream capture only holds what the player has appended — usually just the buffered opening. The downloader therefore drives the player (muted, fast-seek) through the remaining timeline whenever the capture would be partial, so the saved file is the whole video — on long videos that takes a while. This setting forces that drive even when the buffer already covers the stream; stream rows in the popup also have a per-video toggle.
 					</span>
 				</span>
 			</label>

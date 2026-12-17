@@ -89,7 +89,8 @@ async function withTransientRetry(fn) {
    whole timeline, the player stops making progress, or the timeout
    elapses; the element's state (mute / rate / pause) is restored. */
 
-const FULL_CAPTURE_TIMEOUT_MS = 60 * 1000; // give up driving after a minute
+const FULL_CAPTURE_TIMEOUT_MS = 60 * 1000; // idle cap: give up after a minute WITHOUT buffer growth
+const FULL_CAPTURE_HARD_CAP_MS = 15 * 60 * 1000; // absolute cap — a steadily appending player can run for minutes (a 74-minute video), but never forever
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function bufferedEnd(video) {
@@ -115,8 +116,9 @@ function bufferedCovers(video, duration) {
     polled each step (a cancel during the drive aborts the download).
     `onTick` (optional) is called each loop pass — the download path
     uses it to report the growing capture as progress. Live streams
-    (no finite duration) get a single nudge to the live edge — there is
-    no "rest" to capture. */
+    (no finite duration) are not driven — there is no "rest" to capture.
+    The idle cap restarts on every buffer advance (a long video's drive
+    runs for minutes); the stall limit scales with the timeline. */
 async function driveFullCapture(entry, isCanceled, onTick) {
 	const video = entry.el;
 	if (!video) return false;
@@ -136,11 +138,19 @@ async function driveFullCapture(entry, isCanceled, onTick) {
 		if (p && p.catch) p.catch(() => { });
 	} catch { /* a player without play(): the seeks still fetch segments */ }
 
-	const deadline = Date.now() + FULL_CAPTURE_TIMEOUT_MS;
+	// The idle cap RESTARTS on every buffer advance: a long video keeps the
+	// player appending for minutes, and a fixed cap would cut the drive off
+	// mid-stream (the field case: 74 minutes of video). The hard cap is the
+	// absolute backstop. A long timeline also gets more stalled passes
+	// before giving up: one hop asks the player for minutes of segments, and
+	// a slow first append must not read as "the player is not fetching".
+	let deadline = Date.now() + FULL_CAPTURE_TIMEOUT_MS;
+	const hardDeadline = Date.now() + FULL_CAPTURE_HARD_CAP_MS;
+	const stallLimit = duration > 300 ? 40 : 12;
 	let stalled = 0;
 	let lastEnd = -1;
 	try {
-		while (Date.now() < deadline) {
+		while (Date.now() < deadline && Date.now() < hardDeadline) {
 			if (isCanceled && isCanceled()) throw new Error(ERR_CANCELED);
 			if (bufferedCovers(video, duration)) break;
 			const end = bufferedEnd(video);
@@ -152,9 +162,13 @@ async function driveFullCapture(entry, isCanceled, onTick) {
 			await sleep(600);
 			const now = bufferedEnd(video);
 			if (now == null || now - lastEnd < 0.5) {
-				if (++stalled > 12) break; // the player is not fetching: stop driving
+				if (++stalled > stallLimit) {
+					console.log(`[video-dl content] full-capture drive: no buffer growth for ${stalled} passes — the player is not fetching, stopping at ${now == null ? '?' : now.toFixed(1)}s of ${duration.toFixed(1)}s`);
+					break;
+				}
 			} else {
 				stalled = 0;
+				deadline = Date.now() + FULL_CAPTURE_TIMEOUT_MS; // progress: restart the idle cap
 			}
 			lastEnd = now == null ? lastEnd : now;
 			if (onTick) { try { onTick(); } catch { } // progress reporting must never kill the drive
@@ -1187,22 +1201,43 @@ async function performDownload(entry, opts) {
 	//    and sound all apply), and stream the bytes back for an
 	//    audio-only / also-audio decode.
 	const rec = src.startsWith('blob:') ? mseStore.get(src) : undefined;
+	// The hook has seen this MediaSource (a SourceBuffer type arrived) but
+	// NOTHING has been appended yet — the player has not started buffering.
+	// A MediaSource blob: URL is not a fetchable resource: any fetch of it
+	// dies with a bare "Failed to fetch", so falling through to the rest of
+	// the strategy chain is pointless — fail here with the actionable
+	// message instead (the field's first-click-on-a-warm-page case).
+	if (rec && rec.bytes === 0) {
+		console.warn(`[video-dl content] the MediaSource capture has NO data yet (type "${rec.mimeType}" seen, 0 bytes appended) — the player has not started buffering`);
+		throw new Error(L('errCaptureEmpty', 'The capture is empty — play the video briefly so the stream has data, then try again.'));
+	}
 	if (rec && rec.bytes > 0) {
 		console.log(`[video-dl content] strategy 1 (MediaSource capture, ${rec.bytes} bytes) for "${filename}"`);
-		// Full capture (opt-in per video / settings): drive the player
-		// through the remaining timeline first, so the MediaSource ends
-		// up with the whole stream, not just what was buffered. A cancel
-		// during the drive aborts the download; a player that resists
-		// just means we ship what we already have. Each pass reports
-		// the growing capture (the bar runs indeterminate — the total
-		// is unknown until the save starts).
-		if (opts && opts.fullCapture) {
+		// Full capture: drive the player through the remaining timeline
+		// first, so the MediaSource ends up with the whole stream, not just
+		// what was buffered. A cancel during the drive aborts the download;
+		// a player that resists just means we ship what we already have.
+		// Each pass reports the growing capture (the bar runs
+		// indeterminate — the total is unknown until the save starts).
+		//
+		// AUTO: a capture only holds what the player has APPENDED — usually
+		// the buffered prefix (the field report: 44 s saved of a 74-minute
+		// video, correctly merged but partial). When the element's timeline
+		// extends past the buffer the save would be silently partial, so
+		// drive anyway; the per-row toggle / the setting FORCE the drive
+		// even when the buffer already covers. Live streams (no finite
+		// duration) are skipped — there is no "whole" to capture.
+		const dur = Number.isFinite(video.duration) ? video.duration : 0;
+		const forced = !!(opts && opts.fullCapture);
+		if (forced || (dur > 0 && !bufferedCovers(video, dur))) {
+			console.log(`[video-dl content] full-capture drive starting${forced ? ' (requested)' : ` (the capture would be partial: buffered ~${bufferedEnd(video)}s of ${Math.round(dur)}s)`}`);
 			const tick = () => {
 				const r = mseStore.get(src) || rec;
 				report(r.bytes, 0);
 			};
 			try {
-				await driveFullCapture(entry, () => entry.cancelRequested, tick);
+				const covered = await driveFullCapture(entry, () => entry.cancelRequested, tick);
+				console.log(`[video-dl content] full-capture drive ${covered ? 'covered' : 'did NOT cover'} the timeline — buffered ${bufferedEnd(video)}s of ${dur}s`);
 			} catch (e) {
 				if (isCanceledError(e)) throw e;
 				console.warn('[video-dl content] full capture drive failed, using what was captured:', (e && e.message) || e);

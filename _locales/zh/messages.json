@@ -225,7 +225,7 @@
 	"optHideDupsDesc": { "message": "When the same file appears in several places (e.g. an iframe and the top page both embedding it), show it only once — the first occurrence wins." },
 	"optStreams": { "message": "Streams" },
 	"optFullCap": { "message": "Full capture for MSE streams (HLS / DASH)" },
-	"optFullCapDesc": { "message": "A stream capture only holds what the player has buffered. With this on, the downloader first mutes the player and fast-seeks it through the remaining timeline, so the whole file is captured — at the cost of waiting (up to about a minute) and of extra bandwidth. Stream rows in the popup have a per-video toggle that overrides this." },
+	"optFullCapDesc": { "message": "流媒体捕获只包含播放器已追加的内容——通常只是已缓冲的开头。因此当捕获只是部分时，下载器会驱动播放器（静音、快速前进）走完剩余时间线，使保存的文件是完整视频——长视频需要一些时间。此设置会在缓冲区已覆盖流时仍强制驱动；弹出窗口中的流媒体行也有每视频开关。" },
 	"optNotif": { "message": "Notifications" },
 	"optNotify": { "message": "通知" },
 	"optNotifyDesc": { "message": "A system notification is shown when a download completes. A failed download is always notified (a closed popup would hide the error), so this toggle only adds the \"done\" notice. Downloads you cancel yourself stay quiet. Uses the optional \"notifications\" permission — the extension asks for it once when a download starts, or when you enable this toggle." },
