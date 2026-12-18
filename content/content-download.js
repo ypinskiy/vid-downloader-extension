@@ -195,12 +195,25 @@ const newJobId = () =>
     file with no progress in between. */
 async function fetchVideo(url, report) {
 	let res;
+	let credErr = null;
 	try {
 		res = await fetch(url, { credentials: 'include', cache: 'no-store' });
-	} catch {
+	} catch (e) {
+		// Keep the credentialed attempt's error: when the fallback fetch
+		// below also fails, the two reasons together tell CORS/cookie
+		// problems apart from a plain server refusal.
+		credErr = (e && e.message) || String(e);
 		res = await fetch(url, { cache: 'no-store' });
 	}
-	if (!res.ok) throw new Error(`Fetch failed: HTTP ${res.status}`);
+	if (!res.ok) {
+		// DIAGNOSTIC (the gated-CDN field case): a refusal here means the
+		// server will not serve ANY fetch of this URL — log what it said
+		// and whether it REDIRECTED (a 302 to a different URL/host is the
+		// one case the worker's exact-URL DNR Referer rule cannot cover).
+		console.warn(`[video-dl content] page fetch refused: HTTP ${res.status} ${res.statusText || ''} for ${url}${res.redirected ? ` (redirected to ${res.url})` : ''}${credErr ? ` — credentialed attempt failed: ${credErr}` : ''}`);
+		throw new Error(`Fetch failed: HTTP ${res.status}`);
+	}
+	if (res.redirected) console.log(`[video-dl content] page fetch redirected: ${url} -> ${res.url}`);
 
 	const canStream = !!(res.body && typeof res.body.getReader === 'function');
 	if (!canStream) {
@@ -1285,7 +1298,8 @@ async function performDownload(entry, opts) {
 				return withAudioError({ ok: true, source: 'fetch' }, result);
 			} catch (e) {
 				if (isCanceledError(e)) throw e; // canceled: no fallbacks
-				console.warn(`[video-dl content] page fetch for audio save failed (${(e && e.message) || e}) — falling back to background fetch`);
+				const pageErr = (e && e.message) || String(e);
+				console.warn(`[video-dl content] page fetch for audio save failed (${pageErr}) — falling back to background fetch`);
 				// Cross-origin fetch blocked (CORS) -> the background
 				// fetches the URL in the extension context and decodes
 				// the audio track there. title / host ride along for the
@@ -1305,7 +1319,11 @@ async function performDownload(entry, opts) {
 					if (resp && resp.ok) return withAudioError({ ok: true, source: 'background' }, resp);
 					throw new Error((resp && resp.error) || 'Background download failed');
 				} catch (bgErr) {
-					throw new Error(`Could not save the video + audio: ${bgErr.message || bgErr}`);
+					// The page-fetch reason rides in the final message (same
+					// blind-spot fix as the video path): the popup log is
+					// what the user copies, and it never sees the content
+					// script's console.
+					throw new Error(`Could not save the video + audio: page fetch failed (${pageErr}); background fetch failed too: ${bgErr.message || bgErr}`);
 				}
 			}
 		}
@@ -1330,12 +1348,14 @@ async function performDownload(entry, opts) {
 		//    fidelity, keeps cookies) and ship the bytes to the
 		//    background in chunks. A transient hiccup gets ONE retry
 		//    before we fall back to the background fetch.
+		let pageErr = null;
 		try {
 			await withTransientRetry(() => fetchAndShip(src, filename, entry.id, report, null, entry));
 			return { ok: true, source: 'fetch' };
 		} catch (e) {
 			if (isCanceledError(e)) throw e; // canceled: no fallbacks
-			console.warn(`[video-dl content] page fetch failed (${(e && e.message) || e}) — falling back to background fetch`);
+			pageErr = (e && e.message) || String(e);
+			console.warn(`[video-dl content] page fetch failed (${pageErr}) — falling back to background fetch`);
 			// 4) Cross-origin fetch blocked (CORS) -> let the background
 			//    fetch the URL in the extension context. Saving via an
 			//    object URL there guarantees our filename. title / host
@@ -1353,7 +1373,13 @@ async function performDownload(entry, opts) {
 				if (resp && resp.ok) return { ok: true, source: 'background' };
 				throw new Error((resp && resp.error) || 'Background download failed');
 			} catch (bgErr) {
-				throw new Error(`Direct download failed (${directErr}) and the fallbacks failed too: ${bgErr.message || bgErr}`);
+				// The page-fetch reason RIDES in the final message: this
+				// error is what the popup logs and what the user copies —
+				// the content-script console (where the page-fetch detail
+				// is logged) is not part of that copy, so dropping the
+				// reason here left the field reports blind on the single
+				// most informative failure (the same-origin fetch).
+				throw new Error(`Direct download failed (${directErr}); the page fetch failed too (${pageErr}); the background fetch failed too: ${bgErr.message || bgErr}`);
 			}
 		}
 	}

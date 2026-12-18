@@ -1636,7 +1636,28 @@ async function nextDnrRuleId() {
 	}
 }
 
-/** fetch(url) with the page's Referer injected via a temporary DNR rule. */
+/** DIAGNOSTIC for the gated-CDN field case: dump what a refusing server
+    actually said — status text plus the headers that identify the gate
+    (server / via / www-authenticate / allow) and whether the response
+    REDIRECTED. A 302 to a different URL/host matters because the DNR
+    Referer rule matches the ORIGINAL url only — the redirected request
+    would carry no injected Referer. Diagnostics must never break the
+    download: everything is wrapped and failures are swallowed. */
+function logRefusalDiagnostics(res, label) {
+	try {
+		if (!res || !res.headers) return;
+		const bits = [];
+		const server = res.headers.get('server'); if (server) bits.push(`server=${server}`);
+		const via = res.headers.get('via'); if (via) bits.push(`via=${via}`);
+		const wa = res.headers.get('www-authenticate'); if (wa) bits.push(`www-authenticate=${wa}`);
+		const allow = res.headers.get('allow'); if (allow) bits.push(`allow=${allow}`);
+		console.warn(`[video-dl bg] ${label}: HTTP ${res.status} ${res.statusText || ''}${res.redirected ? ` (redirected to ${res.url})` : ''}${bits.length ? ` — ${bits.join(', ')}` : ''}`);
+	} catch { /* diagnostics must never break the download */ }
+}
+
+/** fetch(url) with the page's full request fingerprint (Referer, Origin,
+    Sec-Fetch-*) injected via a temporary DNR rule, so a gated CDN sees the
+    same identity the page's own <video> request carries. */
 async function fetchWithPageReferer(url, pageRef, signal) {
 	if (!dnrAvailable()) return fetch(url, { cache: 'no-store', signal });
 	const id = await nextDnrRuleId();
@@ -1648,32 +1669,42 @@ async function fetchWithPageReferer(url, pageRef, signal) {
 	// to match what the page would send.
 	let pageOrigin = '';
 	try { pageOrigin = new URL(pageRef).origin; } catch { /* fall through */ }
-	// The headers to inject: Referer (the full page URL), Origin (the page's
-	// origin — overrides the extension's chrome-extension:// Origin), and
-	// Sec-Fetch-Site: same-origin (the extension's fetch is cross-site from
-	// the extension's perspective; a server checking this would refuse it).
-	const hdrs = [{ header: 'Referer', operation: 'set', value: pageRef }];
-	if (pageOrigin) hdrs.push({ header: 'Origin', operation: 'set', value: pageOrigin });
-	hdrs.push({ header: 'Sec-Fetch-Site', operation: 'set', value: 'same-origin' });
-	try {
-		await chrome.declarativeNetRequest.updateSessionRules({
-			addRules: [{
-				id,
-				priority: 1,
-				action: {
-					type: 'modifyHeaders',
-					requestHeaders: hdrs,
-				},
-				condition: {
-					// The exact url only — never a broad origin match.
-					regexFilter: '^' + String(url).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
-					resourceTypes: ['xmlhttprequest', 'other', 'media'],
-				},
-			}],
-		});
-		installed = true;
-	} catch (e) {
-		console.warn('[video-dl bg] referer rule install failed — plain fetch:', (e && e.message) || e);
+	// The headers to inject — the extension's fetch must carry the SAME
+	// fingerprint as the page's <video> media request:
+	// - Referer: the full page URL (what the browser sends for same-origin).
+	// - Origin: the page's origin (overrides the chrome-extension:// one).
+	// - Sec-Fetch-Site: same-origin (the extension's fetch is cross-site
+	//   from the extension's perspective; a server checking this refuses it).
+	// - Sec-Fetch-Mode: no-cors + Sec-Fetch-Dest: video — the media-request
+	//   fingerprint a <video src> carries. A CDN that serves the player but
+	//   403s every fetch() gates on exactly these (the cums.net field case:
+	//   Referer + Origin + cookies alone still 403'd). If Chromium refuses
+	//   to override Sec-Fetch headers through DNR this is a harmless no-op.
+	const fullHdrs = [{ header: 'Referer', operation: 'set', value: pageRef }];
+	if (pageOrigin) fullHdrs.push({ header: 'Origin', operation: 'set', value: pageOrigin });
+	fullHdrs.push({ header: 'Sec-Fetch-Site', operation: 'set', value: 'same-origin' });
+	fullHdrs.push({ header: 'Sec-Fetch-Mode', operation: 'set', value: 'no-cors' });
+	fullHdrs.push({ header: 'Sec-Fetch-Dest', operation: 'set', value: 'video' });
+	// The minimal rule — the pre-existing behaviour. Tried ONLY if the full
+	// rule is rejected, so one header DNR refuses to override can never
+	// regress us back to zero injection.
+	const minHdrs = [{ header: 'Referer', operation: 'set', value: pageRef }];
+	const condition = {
+		// The exact url only — never a broad origin match.
+		regexFilter: '^' + String(url).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+		resourceTypes: ['xmlhttprequest', 'other', 'media'],
+	};
+	for (const requestHeaders of [fullHdrs, minHdrs]) {
+		try {
+			await chrome.declarativeNetRequest.updateSessionRules({
+				addRules: [{ id, priority: 1, action: { type: 'modifyHeaders', requestHeaders }, condition }],
+			});
+			installed = true;
+			if (requestHeaders !== fullHdrs) console.warn('[video-dl bg] referer rule fell back to Referer-only (the full header set was rejected)');
+			break;
+		} catch (e) {
+			console.warn('[video-dl bg] referer rule install failed — plain fetch:', (e && e.message) || e);
+		}
 	}
 	try {
 		// credentials: 'include' — the retry must carry the page's COOKIES
@@ -1683,7 +1714,8 @@ async function fetchWithPageReferer(url, pageRef, signal) {
 		// cookies but no Referer; this retry sends the Referer (via DNR)
 		// and now ALSO the cookies — the only call that has both.
 		const res = await fetch(url, { credentials: 'include', cache: 'no-store', signal });
-		console.log(`[video-dl bg] referer-rule fetch returned HTTP ${res.status} for ${url}`);
+		console.log(`[video-dl bg] referer-rule fetch returned HTTP ${res.status} for ${url}${res.redirected ? ` (redirected to ${res.url})` : ''}`);
+		if (!res.ok) logRefusalDiagnostics(res, `referer-rule fetch for ${url}`);
 		return res;
 	} finally {
 		if (installed) {
@@ -1711,13 +1743,20 @@ function makeRefererGate(pageRef) {
 	let pageOrigin = '';
 	try { pageOrigin = new URL(pageRef).origin; } catch { /* fall through */ }
 	// Build the header set once (shared by all rules this gate installs):
-	// Referer + Origin + Sec-Fetch-Site — the same trio fetchWithPageReferer
-	// injects. A strict CDN checks all three; injecting only the Referer
-	// leaves the extension's chrome-extension:// Origin visible and the
-	// server refuses (the cums.net field case).
-	const gateHdrs = [{ header: 'Referer', operation: 'set', value: pageRef }];
-	if (pageOrigin) gateHdrs.push({ header: 'Origin', operation: 'set', value: pageOrigin });
-	gateHdrs.push({ header: 'Sec-Fetch-Site', operation: 'set', value: 'same-origin' });
+	// the same fingerprint set fetchWithPageReferer injects — Referer +
+	// Origin + Sec-Fetch-Site + the media-request Sec-Fetch-Mode/Dest.
+	// A strict CDN checks these; injecting only the Referer leaves the
+	// extension's chrome-extension:// Origin and cors/empty fetch mode
+	// visible and the server refuses (the cums.net field case).
+	const gateFullHdrs = [{ header: 'Referer', operation: 'set', value: pageRef }];
+	if (pageOrigin) gateFullHdrs.push({ header: 'Origin', operation: 'set', value: pageOrigin });
+	gateFullHdrs.push({ header: 'Sec-Fetch-Site', operation: 'set', value: 'same-origin' });
+	gateFullHdrs.push({ header: 'Sec-Fetch-Mode', operation: 'set', value: 'no-cors' });
+	gateFullHdrs.push({ header: 'Sec-Fetch-Dest', operation: 'set', value: 'video' });
+	// The minimal rule — the pre-existing behaviour, tried ONLY if the full
+	// header set is rejected so one header DNR refuses can never regress the
+	// gate back to zero injection.
+	const gateMinHdrs = [{ header: 'Referer', operation: 'set', value: pageRef }];
 	return {
 		pageRef,
 		/** Make sure the Referer rule for url's origin is installed.
@@ -1728,29 +1767,25 @@ function makeRefererGate(pageRef) {
 			if (!origin || origin === 'null') return false;
 			if (rules.has(origin)) return true;
 			const id = await nextDnrRuleId();
-			try {
-				await chrome.declarativeNetRequest.updateSessionRules({
-					addRules: [{
-						id,
-						priority: 1,
-						action: {
-							type: 'modifyHeaders',
-							requestHeaders: gateHdrs,
-						},
-						condition: {
-							// The url's origin only — never a broader match.
-							regexFilter: '^' + origin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '/',
-							resourceTypes: ['xmlhttprequest', 'other', 'media'],
-						},
-					}],
-				});
-				rules.set(origin, id);
-				console.log(`[video-dl bg] referer-gate: installed a Referer rule for ${origin} (${pageRef})`);
-				return true;
-			} catch (e) {
-				console.warn('[video-dl bg] referer rule install failed — plain fetch:', (e && e.message) || e);
-				return false;
+			const condition = {
+				// The url's origin only — never a broader match.
+				regexFilter: '^' + origin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '/',
+				resourceTypes: ['xmlhttprequest', 'other', 'media'],
+			};
+			for (const requestHeaders of [gateFullHdrs, gateMinHdrs]) {
+				try {
+					await chrome.declarativeNetRequest.updateSessionRules({
+						addRules: [{ id, priority: 1, action: { type: 'modifyHeaders', requestHeaders }, condition }],
+					});
+					rules.set(origin, id);
+					console.log(`[video-dl bg] referer-gate: installed a Referer rule for ${origin} (${pageRef})`);
+					if (requestHeaders !== gateFullHdrs) console.warn('[video-dl bg] referer-gate fell back to Referer-only (the full header set was rejected)');
+					return true;
+				} catch (e) {
+					console.warn('[video-dl bg] referer rule install failed — plain fetch:', (e && e.message) || e);
+				}
 			}
+			return false;
 		},
 		async dispose() {
 			const ids = Array.from(rules.values());
@@ -1788,12 +1823,23 @@ async function backgroundFetchOnce(url, filename, report, audioOnly, alsoAudio, 
 	// requests), and the page-context fetch is CORS-blocked on CDNs that
 	// send no Access-Control-Allow-Origin (the field case). 401/403 only:
 	// a cancel or a network error is never "re-sent with a Referer".
+	if (res.redirected) console.log(`[video-dl bg] background fetch redirected: ${url} -> ${res.url}`);
+	let retriedWithRule = false;
 	if ((res.status === 403 || res.status === 401) && pageRef && dnrAvailable()) {
 		console.log(`[video-dl bg] background fetch refused (HTTP ${res.status}) — retrying with the page's Referer (${pageRef}) via a temporary DNR rule`);
+		logRefusalDiagnostics(res, 'plain background fetch');
 		try { if (res.body && typeof res.body.cancel === 'function') res.body.cancel().catch(() => { }); } catch { /* nothing to cancel */ }
 		res = await fetchWithPageReferer(url, pageRef, signal);
+		retriedWithRule = true;
 	}
-	if (!res.ok) throw new Error(T('errFetchFailed', `Fetch failed: HTTP ${res.status}`, res.status));
+	if (!res.ok) {
+		// DIAGNOSTIC: the final refusal — status text + gate-identifying
+		// headers + any redirect. Without this the only clue in the log was
+		// the caller's generic "Fetch failed: HTTP n". Skipped when the DNR
+		// retry already logged this very response (fetchWithPageReferer).
+		if (!retriedWithRule && (res.status === 403 || res.status === 401)) logRefusalDiagnostics(res, `background fetch for ${url}`);
+		throw new Error(T('errFetchFailed', `Fetch failed: HTTP ${res.status}`, res.status));
+	}
 
 	const canStream = !!(res.body && typeof res.body.getReader === 'function');
 	if (!canStream) {
