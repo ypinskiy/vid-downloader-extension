@@ -1662,7 +1662,15 @@ async function fetchWithPageReferer(url, pageRef, signal) {
 		console.warn('[video-dl bg] referer rule install failed — plain fetch:', (e && e.message) || e);
 	}
 	try {
-		return await fetch(url, { cache: 'no-store', signal });
+		// credentials: 'include' — the retry must carry the page's COOKIES
+		// alongside the DNR-injected Referer. A server that gates on BOTH
+		// (e.g. cums.net: Referer + session cookie) would still 403 a
+		// cookie-less retry. The first attempt (backgroundFetchOnce) sends
+		// cookies but no Referer; this retry sends the Referer (via DNR)
+		// and now ALSO the cookies — the only call that has both.
+		const res = await fetch(url, { credentials: 'include', cache: 'no-store', signal });
+		console.log(`[video-dl bg] referer-rule fetch returned HTTP ${res.status} for ${url}`);
+		return res;
 	} finally {
 		if (installed) {
 			try { await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [id] }); } catch { /* session rules die with the browser anyway */ }
