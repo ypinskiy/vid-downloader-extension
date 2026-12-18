@@ -344,7 +344,12 @@ function streamFileDownload(file, size, mime, filename, videoId, audioOnly, entr
     e.g. a sandboxed iframe) yields ''. */
 function pageReferer() {
 	try {
-		return /^https?:/i.test(location.origin) ? location.origin + '/' : '';
+		// The FULL page URL (not just the origin) — this is what the browser
+		// actually sends as the Referer for same-origin requests. A CDN that
+		// validates the Referer path (not just the origin) would refuse a
+		// bare origin. (The erome case only checked the origin; cums.net and
+		// other stricter CDNs check the full URL.)
+		return /^https?:/i.test(location.href) ? location.href : '';
 	} catch { return ''; }
 }
 

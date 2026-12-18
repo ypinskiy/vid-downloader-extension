@@ -1641,6 +1641,20 @@ async function fetchWithPageReferer(url, pageRef, signal) {
 	if (!dnrAvailable()) return fetch(url, { cache: 'no-store', signal });
 	const id = await nextDnrRuleId();
 	let installed = false;
+	// Derive the page's ORIGIN from the pageRef (the full page URL) for the
+	// Origin header. A same-origin page request sends Origin: <page-origin>
+	// (or no Origin at all for GET); the extension's cross-origin fetch sends
+	// Origin: chrome-extension://... which a strict CDN refuses. Override it
+	// to match what the page would send.
+	let pageOrigin = '';
+	try { pageOrigin = new URL(pageRef).origin; } catch { /* fall through */ }
+	// The headers to inject: Referer (the full page URL), Origin (the page's
+	// origin — overrides the extension's chrome-extension:// Origin), and
+	// Sec-Fetch-Site: same-origin (the extension's fetch is cross-site from
+	// the extension's perspective; a server checking this would refuse it).
+	const hdrs = [{ header: 'Referer', operation: 'set', value: pageRef }];
+	if (pageOrigin) hdrs.push({ header: 'Origin', operation: 'set', value: pageOrigin });
+	hdrs.push({ header: 'Sec-Fetch-Site', operation: 'set', value: 'same-origin' });
 	try {
 		await chrome.declarativeNetRequest.updateSessionRules({
 			addRules: [{
@@ -1648,7 +1662,7 @@ async function fetchWithPageReferer(url, pageRef, signal) {
 				priority: 1,
 				action: {
 					type: 'modifyHeaders',
-					requestHeaders: [{ header: 'Referer', operation: 'set', value: pageRef }],
+					requestHeaders: hdrs,
 				},
 				condition: {
 					// The exact url only — never a broad origin match.
@@ -1693,6 +1707,17 @@ async function fetchWithPageReferer(url, pageRef, signal) {
 function makeRefererGate(pageRef) {
 	if (!pageRef || !dnrAvailable()) return null;
 	const rules = new Map(); // origin -> rule id
+	// Derive the page's ORIGIN from the pageRef for the Origin header.
+	let pageOrigin = '';
+	try { pageOrigin = new URL(pageRef).origin; } catch { /* fall through */ }
+	// Build the header set once (shared by all rules this gate installs):
+	// Referer + Origin + Sec-Fetch-Site — the same trio fetchWithPageReferer
+	// injects. A strict CDN checks all three; injecting only the Referer
+	// leaves the extension's chrome-extension:// Origin visible and the
+	// server refuses (the cums.net field case).
+	const gateHdrs = [{ header: 'Referer', operation: 'set', value: pageRef }];
+	if (pageOrigin) gateHdrs.push({ header: 'Origin', operation: 'set', value: pageOrigin });
+	gateHdrs.push({ header: 'Sec-Fetch-Site', operation: 'set', value: 'same-origin' });
 	return {
 		pageRef,
 		/** Make sure the Referer rule for url's origin is installed.
@@ -1710,7 +1735,7 @@ function makeRefererGate(pageRef) {
 						priority: 1,
 						action: {
 							type: 'modifyHeaders',
-							requestHeaders: [{ header: 'Referer', operation: 'set', value: pageRef }],
+							requestHeaders: gateHdrs,
 						},
 						condition: {
 							// The url's origin only — never a broader match.
