@@ -146,6 +146,42 @@
 		return originalRevoke(url, ...rest);
 	};
 
+	// Capture helper: extract the bytes from a BufferSource chunk and post
+	// them to the content script. Shared by the prototype hook and the
+	// instance-level hook (belt-and-suspenders — see below).
+	const captureChunk = (sb, chunk, trackFallback) => {
+		const url = urlBySourceBuffer.get(sb);
+		if (!url) return;
+		let data = null;
+		try {
+			if (chunk instanceof ArrayBuffer) data = new Uint8Array(chunk);
+			else if (ArrayBuffer.isView(chunk)) {
+				data = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+			}
+		} catch (e) {
+			console.warn('[video-dl hook] appendBuffer data extraction failed:', (e && e.message) || e);
+		}
+		if (data && data.byteLength > 0) {
+			post({ type: 'mse-chunk', blobUrl: url, data, track: trackIndexBySourceBuffer.get(sb) || trackFallback || 0 });
+		} else if (data) {
+			// Zero-length chunk — log but do not post (rec.bytes would not grow).
+			console.log('[video-dl hook] appendBuffer received a zero-length chunk (skipped)');
+		} else {
+			// Unrecognized chunk type — log for diagnostics (the eporner field
+			// case: the prototype hook was replaced by the player library, so
+			// the instance-level hook below is the safety net).
+			console.log('[video-dl hook] appendBuffer received an unrecognized chunk type:',
+				chunk && chunk.constructor ? chunk.constructor.name : typeof chunk);
+		}
+	};
+
+	// Save a reference to the NATIVE appendBuffer BEFORE any hook replaces
+	// it. The instance-level hook (in addSourceBuffer below) calls this
+	// directly to avoid double-capture through the prototype hook.
+	const nativeAppend = (typeof SourceBuffer !== 'undefined')
+		? SourceBuffer.prototype.appendBuffer
+		: null;
+
 	// addSourceBuffer lives on MediaSource.prototype (it RETURNS a
 	// SourceBuffer) — there is no SourceBuffer.prototype.addSourceBuffer.
 	if (typeof MediaSource !== 'undefined' && MediaSource.prototype.addSourceBuffer) {
@@ -167,26 +203,47 @@
 				trackIndexBySourceBuffer.set(sb, track);
 				capHookMap(trackIndexBySourceBuffer);
 				post({ type: 'mse-type', blobUrl: url, mimeType, track });
+
+				// INSTANCE-LEVEL appendBuffer override (belt-and-suspenders).
+				// The prototype hook (below) catches SourceBuffers created
+				// through any path. But if the page's player library REPLACES
+				// SourceBuffer.prototype.appendBuffer AFTER our hook runs (the
+				// eporner field case — the library saves a reference to the
+				// native implementation and overwrites the prototype), the
+				// prototype hook is lost. An OWN property on the instance
+				// SHADOWS any prototype-level replacement in JavaScript's
+				// property lookup, so the capture survives.
+				//
+				// The instance hook calls the NATIVE appendBuffer directly
+				// (not the prototype hook) to avoid double-capture. If the
+				// page later replaces the prototype, the instance hook still
+				// works (it doesn't depend on the prototype at all).
+				const trackForSb = track;
+				try {
+					sb.appendBuffer = function (chunk, ...rest) {
+						captureChunk(sb, chunk, trackForSb);
+						// Call the native implementation directly. If the page
+						// replaced the prototype, we still call native (the
+						// page's replacement is on the prototype, which this
+						// instance property shadows anyway).
+						if (nativeAppend) return nativeAppend.call(sb, chunk, ...rest);
+						// Fallback: try the current prototype (should not happen).
+						const cur = SourceBuffer.prototype.appendBuffer;
+						return cur ? cur.call(sb, chunk, ...rest) : undefined;
+					};
+				} catch { /* instance hook is best-effort; the prototype hook covers it */ }
 			}
 			return sb;
 		};
 	}
 
+	// PROTOTYPE-LEVEL appendBuffer hook (the primary capture path for
+	// SourceBuffers NOT created through our addSourceBuffer hook — e.g.
+	// a page that caches the SourceBuffer reference before we hook it).
 	if (typeof SourceBuffer !== 'undefined') {
-		const originalAppend = SourceBuffer.prototype.appendBuffer;
 		SourceBuffer.prototype.appendBuffer = function (chunk, ...rest) {
-			const url = urlBySourceBuffer.get(this);
-			if (url) {
-				let data = null;
-				try {
-					if (chunk instanceof ArrayBuffer) data = new Uint8Array(chunk);
-					else if (ArrayBuffer.isView(chunk)) {
-						data = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-					}
-				} catch { }
-				if (data) post({ type: 'mse-chunk', blobUrl: url, data, track: trackIndexBySourceBuffer.get(this) || 0 });
-			}
-			return originalAppend.call(this, chunk, ...rest);
+			captureChunk(this, chunk, 0);
+			return nativeAppend.call(this, chunk, ...rest);
 		};
 	}
 
