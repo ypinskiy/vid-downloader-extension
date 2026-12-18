@@ -1643,21 +1643,60 @@ async function nextDnrRuleId() {
     Referer rule matches the ORIGINAL url only — the redirected request
     would carry no injected Referer. Diagnostics must never break the
     download: everything is wrapped and failures are swallowed. */
-function logRefusalDiagnostics(res, label) {
+async function logRefusalDiagnostics(res, label, readBody) {
 	try {
 		if (!res || !res.headers) return;
 		const bits = [];
 		const server = res.headers.get('server'); if (server) bits.push(`server=${server}`);
+		// Cloudflare edge + mitigation markers: cf-ray identifies the edge,
+		// cf-mitigated (e.g. "challenge") says WHICH Cloudflare feature answered.
+		const ray = res.headers.get('cf-ray'); if (ray) bits.push(`cf-ray=${ray}`);
+		const mitigated = res.headers.get('cf-mitigated'); if (mitigated) bits.push(`cf-mitigated=${mitigated}`);
 		const via = res.headers.get('via'); if (via) bits.push(`via=${via}`);
 		const wa = res.headers.get('www-authenticate'); if (wa) bits.push(`www-authenticate=${wa}`);
 		const allow = res.headers.get('allow'); if (allow) bits.push(`allow=${allow}`);
 		console.warn(`[video-dl bg] ${label}: HTTP ${res.status} ${res.statusText || ''}${res.redirected ? ` (redirected to ${res.url})` : ''}${bits.length ? ` — ${bits.join(', ')}` : ''}`);
+		// Cloudflare puts the reason in the BODY — an HTML error page naming
+		// "Error 1020" (WAF/firewall rule), "Error 1005" (ban), "Error 1010"
+		// (browser signature), or a challenge. Read a snippet so the next field
+		// report names the exact gate instead of just "HTTP 403". Guarded by
+		// content-length so a (bizarrely large) refusal body is never fully
+		// pulled; diagnostics must never break the download.
+		if (readBody) {
+			try {
+				const len = Number(res.headers.get('content-length') || 0);
+				if (len && len > 65536) {
+					console.warn(`[video-dl bg] ${label} body skipped (content-length ${len})`);
+				} else {
+					const text = String(await res.text()).replace(/\s+/g, ' ');
+					const m = /(?:error\s*(\d{3,4})|cf-error-code[^>]*?value="(\d{3,4})")/i.exec(text);
+					console.warn(`[video-dl bg] ${label} body${m ? ` (Cloudflare Error ${m[1] || m[2]})` : ''}: ${text.slice(0, 400)}`);
+				}
+			} catch { /* body unreadable */ }
+		}
 	} catch { /* diagnostics must never break the download */ }
 }
 
+/** The page's cookies for url, as chrome.cookies records them. Read via the
+    cookies API — which CAN see HttpOnly cookies, unlike document.cookie. A
+    Cloudflare-gated site gates on the cf_clearance / session cookie too, and
+    a CROSS-SITE extension fetch does not carry a SameSite cookie even with
+    credentials:'include' (the page's same-site <video> does) — so the
+    clearance cookie must be read and re-injected as a Cookie header. Returns
+    [] when the cookies permission is absent or the read fails. */
+async function cookiesForUrl(url) {
+	try {
+		if (typeof chrome !== 'undefined' && chrome.cookies && typeof chrome.cookies.getAll === 'function') {
+			const cookies = await chrome.cookies.getAll({ url });
+			return cookies || [];
+		}
+	} catch { /* no cookies permission / read failed */ }
+	return [];
+}
+
 /** fetch(url) with the page's full request fingerprint (Referer, Origin,
-    Sec-Fetch-*) injected via a temporary DNR rule, so a gated CDN sees the
-    same identity the page's own <video> request carries. */
+    Sec-Fetch-* + the page's cookies) injected via a temporary DNR rule, so a
+    gated CDN sees the same identity the page's own <video> request carries. */
 async function fetchWithPageReferer(url, pageRef, signal) {
 	if (!dnrAvailable()) return fetch(url, { cache: 'no-store', signal });
 	const id = await nextDnrRuleId();
@@ -1694,16 +1733,35 @@ async function fetchWithPageReferer(url, pageRef, signal) {
 		regexFilter: '^' + String(url).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
 		resourceTypes: ['xmlhttprequest', 'other', 'media'],
 	};
-	for (const requestHeaders of [fullHdrs, minHdrs]) {
+	// The page's cookies for this url. A Cloudflare-gated site gates on the
+	// cf_clearance / session cookie too — and a CROSS-SITE extension fetch
+	// does not carry a SameSite cookie even with credentials:'include', while
+	// the page's same-site <video> does. chrome.cookies can read the HttpOnly
+	// clearance cookie; injecting it as a Cookie header is the only way to
+	// carry it. Tried FIRST; if DNR refuses the Cookie header (or the value
+	// is too long) the chain falls back to the header-only rule, then to
+	// Referer-only — so a refusal can never regress injection to zero.
+	const cookies = await cookiesForUrl(url);
+	const cookieHeader = cookies.length ? cookies.map(c => `${c.name}=${c.value}`).join('; ') : '';
+	if (cookies.length) {
+		console.log(`[video-dl bg] referer-rule fetch: injecting ${cookies.length} cookie(s): ${cookies.map(c => c.name).join(', ')}`);
+	} else {
+		console.log('[video-dl bg] referer-rule fetch: no cookies to inject (no cookies permission, or none for this url)');
+	}
+	const attempts = [];
+	if (cookieHeader) attempts.push({ hdrs: [...fullHdrs, { header: 'Cookie', operation: 'set', value: cookieHeader }], label: 'full + cookie' });
+	attempts.push({ hdrs: fullHdrs, label: 'full' });
+	attempts.push({ hdrs: minHdrs, label: 'referer-only' });
+	for (const attempt of attempts) {
 		try {
 			await chrome.declarativeNetRequest.updateSessionRules({
-				addRules: [{ id, priority: 1, action: { type: 'modifyHeaders', requestHeaders }, condition }],
+				addRules: [{ id, priority: 1, action: { type: 'modifyHeaders', requestHeaders: attempt.hdrs }, condition }],
 			});
 			installed = true;
-			if (requestHeaders !== fullHdrs) console.warn('[video-dl bg] referer rule fell back to Referer-only (the full header set was rejected)');
+			console.log(`[video-dl bg] referer rule installed (${attempt.label})`);
 			break;
 		} catch (e) {
-			console.warn('[video-dl bg] referer rule install failed — plain fetch:', (e && e.message) || e);
+			console.warn(`[video-dl bg] referer rule install failed (${attempt.label}) — trying the next:`, (e && e.message) || e);
 		}
 	}
 	try {
@@ -1715,7 +1773,7 @@ async function fetchWithPageReferer(url, pageRef, signal) {
 		// and now ALSO the cookies — the only call that has both.
 		const res = await fetch(url, { credentials: 'include', cache: 'no-store', signal });
 		console.log(`[video-dl bg] referer-rule fetch returned HTTP ${res.status} for ${url}${res.redirected ? ` (redirected to ${res.url})` : ''}`);
-		if (!res.ok) logRefusalDiagnostics(res, `referer-rule fetch for ${url}`);
+		if (!res.ok) await logRefusalDiagnostics(res, `referer-rule fetch for ${url}`, true);
 		return res;
 	} finally {
 		if (installed) {
@@ -1827,7 +1885,7 @@ async function backgroundFetchOnce(url, filename, report, audioOnly, alsoAudio, 
 	let retriedWithRule = false;
 	if ((res.status === 403 || res.status === 401) && pageRef && dnrAvailable()) {
 		console.log(`[video-dl bg] background fetch refused (HTTP ${res.status}) — retrying with the page's Referer (${pageRef}) via a temporary DNR rule`);
-		logRefusalDiagnostics(res, 'plain background fetch');
+		await logRefusalDiagnostics(res, 'plain background fetch', false);
 		try { if (res.body && typeof res.body.cancel === 'function') res.body.cancel().catch(() => { }); } catch { /* nothing to cancel */ }
 		res = await fetchWithPageReferer(url, pageRef, signal);
 		retriedWithRule = true;
@@ -1837,7 +1895,7 @@ async function backgroundFetchOnce(url, filename, report, audioOnly, alsoAudio, 
 		// headers + any redirect. Without this the only clue in the log was
 		// the caller's generic "Fetch failed: HTTP n". Skipped when the DNR
 		// retry already logged this very response (fetchWithPageReferer).
-		if (!retriedWithRule && (res.status === 403 || res.status === 401)) logRefusalDiagnostics(res, `background fetch for ${url}`);
+		if (!retriedWithRule && (res.status === 403 || res.status === 401)) await logRefusalDiagnostics(res, `background fetch for ${url}`, true);
 		throw new Error(T('errFetchFailed', `Fetch failed: HTTP ${res.status}`, res.status));
 	}
 

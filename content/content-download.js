@@ -203,7 +203,17 @@ async function fetchVideo(url, report) {
 		// below also fails, the two reasons together tell CORS/cookie
 		// problems apart from a plain server refusal.
 		credErr = (e && e.message) || String(e);
-		res = await fetch(url, { cache: 'no-store' });
+		try {
+			res = await fetch(url, { cache: 'no-store' });
+		} catch (e2) {
+			// DIAGNOSTIC: BOTH attempts threw — no HTTP response at all. For a
+			// same-origin URL this is a CSP connect-src block (the <video>
+			// element is governed by media-src, so the player still plays) or a
+			// CORS block on a redirect target. Log both reasons so the field
+			// report names the cause instead of a bare "Failed to fetch".
+			console.warn(`[video-dl content] page fetch threw (no HTTP response): credentialed=[${credErr}] plain=[${(e2 && e2.message) || e2}] for ${url}`);
+			throw e2;
+		}
 	}
 	if (!res.ok) {
 		// DIAGNOSTIC (the gated-CDN field case): a refusal here means the
@@ -1706,3 +1716,24 @@ cleanStaleCaptures().catch(() => { });
 // Blocklist answer arrives from storage; on a blocked site this shuts
 // the extension down (see setSiteBlocked).
 loadSiteBlock().catch(() => { });
+
+// DIAGNOSTIC (the gated-CDN field case): a fetch() the page's CSP refuses
+// fires a securitypolicyviolation event — "connect-src" is the directive
+// that governs fetch()/XHR, so the page-context video fetch then throws a
+// bare "Failed to fetch" (the <video> element still plays: it is governed
+// by media-src, not connect-src). Logging the violation here names the real
+// cause in the field report instead of a mystery TypeError. Installed once
+// per frame; a silent no-op where the event is unsupported.
+let cspWatchInstalled = false;
+function watchCspViolations() {
+	if (cspWatchInstalled) return;
+	cspWatchInstalled = true;
+	try {
+		document.addEventListener('securitypolicyviolation', (ev) => {
+			try {
+				console.warn(`[video-dl content] CSP violation: directive=${ev.effectiveDirective} blockedURI=${ev.blockedURI}`);
+			} catch { /* ignore */ }
+		});
+	} catch { /* ignore */ }
+}
+watchCspViolations();
