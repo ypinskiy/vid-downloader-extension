@@ -282,7 +282,26 @@
 					const videoTracks = [];
 					const audioTracks = [];
 					for (const rec of recs) {
-						const input = new MB.Input({ formats: [MB.MP4], source: new MB.BufferSource(new Uint8Array(await rec.blob.arrayBuffer())) });
+						// REPAIR before demuxing: a seek-driven capture appends
+						// fragments out of order, re-appends windows, and may
+						// even mix rendition generations (verified in the field:
+						// 720p -> 480p -> 360p all in one capture). The raw byte
+						// stream's baseMediaDecodeTime jumps back and forth, which
+						// the MP4 muxer rejects ("Timestamps cannot be smaller than
+						// the largest timestamp of the previous GOP") — and a naive
+						// packet-level PTS sort would instead scramble each GOP's
+						// decode order (B-frames). repairFragmentOrder dedupes the
+						// re-appends, keeps the rendition group with the widest
+						// timeline coverage, and stable-sorts the fragments by tfdt —
+						// fragment-internal decode order untouched (shared/fmp4.js).
+						let trackBytes = new Uint8Array(await rec.blob.arrayBuffer());
+						const FMP4 = globalThis.PageVideoDlFmp4;
+						if (FMP4 && typeof FMP4.repairFragmentOrder === 'function') {
+							try { trackBytes = FMP4.repairFragmentOrder(trackBytes).bytes; } catch (e) {
+								console.warn('[video-dl offscreen] fragment-order repair failed, merging as-is:', e);
+							}
+						}
+						const input = new MB.Input({ formats: [MB.MP4], source: new MB.BufferSource(trackBytes) });
 						inputs.push(input);
 						for (const t of await input.getVideoTracks()) videoTracks.push(t);
 						for (const t of await input.getAudioTracks()) audioTracks.push(t);

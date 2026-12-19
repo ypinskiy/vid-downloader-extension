@@ -694,6 +694,66 @@ function makePages(A) {
 		})();
 		</script>`);
 
+	// The SCRAMBLED multi-track MSE page: the same separate video+audio
+	// SourceBuffers as multitrack.html, but the player appends its segments
+	// OUT OF ORDER and RE-APPENDS a window (the thotsauce field case behind
+	// the "13-hour file" report: seek-driven re-buffering). The video track
+	// goes seg-2 BEFORE seg-1 (its baseMediaDecodeTime jumps back), then
+	// seg-2 is appended AGAIN (the re-append) — a capture of that shape breaks
+	// any packet-order muxer ("Timestamps cannot be smaller than the largest
+	// timestamp of the previous GOP") unless the merge repairs the fragment
+	// order first (shared/fmp4.js repairFragmentOrder). Pre-fix this save was
+	// the raw interleaved fallback: unparseable, garbage duration.
+	write('multitrack-scramble.html', 'Scrambled multi-track MSE page', `
+		<h1>Multi-track MSE with scrambled appends</h1>
+		<video id="v1" controls muted width="360"></video>
+		<script>
+		(function () {
+			var v = document.getElementById('v1');
+			// SCRAMBLED on purpose: init, seg-2 (later timeline), seg-1, then
+			// seg-2 again (the re-append a seeking player does).
+			var videoUrls = ['/mt/video-init.mp4', '/mt/video-seg-2.m4s', '/mt/video-seg-1.m4s', '/mt/video-seg-2.m4s'];
+			var audioUrls = ['/mt/audio-init.mp4', '/mt/audio-seg-1.m4s'];
+			function attach(sb, urls, done) {
+				var i = 0;
+				function next() {
+					if (i >= urls.length) { if (done) done(); return; }
+					fetch(urls[i++]).then(function (r) { return r.arrayBuffer(); })
+						.then(function (b) {
+							try { sb.appendBuffer(b); } catch (e) {}
+						})
+						.catch(function () {});
+				}
+				sb.addEventListener('updateend', next);
+				next();
+			}
+			function whenIdle(fn) {
+				if (document.readyState === 'loading') {
+					document.addEventListener('DOMContentLoaded', function () { setTimeout(fn, 500); });
+				} else { setTimeout(fn, 500); }
+			}
+			whenIdle(function () {
+				var ms = new MediaSource();
+				v.src = URL.createObjectURL(ms);
+				ms.addEventListener('sourceopen', function () {
+					try {
+						var vsb = ms.addSourceBuffer('video/mp4;codecs=avc1.4d001f');
+						var asb = ms.addSourceBuffer('audio/mp4;codecs=mp4a.40.2');
+						attach(vsb, videoUrls, null);
+						attach(asb, audioUrls, null);
+					} catch (e) {
+						// Degraded fallback: one muxed buffer (the merge would
+						// then never run — the spec fails loudly, never silently).
+						try {
+							var msb = ms.addSourceBuffer('video/mp4;codecs=avc1.4d001f,mp4a.40.2');
+							attach(msb, videoUrls, null);
+						} catch (e2) {}
+					}
+				});
+			});
+		})();
+		</script>`);
+
 	// The HIJACKED-appendBuffer MSE page (the eporner "capture is empty"
 	// field case, pinned by 37-hook-hijack): the player script REPLACES
 	// SourceBuffer.prototype.appendBuffer AFTER the extension's document_start

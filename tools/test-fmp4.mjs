@@ -222,5 +222,121 @@ const ftyp = box('ftyp', ascii('isom'), u32(0), ascii('isom'), ascii('iso2'), as
 	eq(readAtomDur(u8, mvhdOff, 0, false), 0xffffffff, 'clamp: a v0 duration saturates at 2^32-1 instead of wrapping');
 }
 
+/* ---------------- repairFragmentOrder: shared/fmp4.js's capture-order reparer ---------------- */
+/* Top-level box types in file order (the repair's output is checked by order). */
+function topTypes(u8) {
+	const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+	const out = [];
+	let off = 0;
+	while (off + 8 <= u8.byteLength) {
+		const size = view.getUint32(off, false);
+		if (!(size >= 8) || off + size > u8.byteLength) break;
+		out.push(String.fromCharCode(u8[off + 4], u8[off + 5], u8[off + 6], u8[off + 7]));
+		off += size;
+	}
+	return out;
+}
+/* A minimal moof: one traf with a tfdt (baseMediaDecodeTime). The reparer only
+   reads the first traf's tfdt; a payload tag marks the fragment's bytes so the
+   output order can be asserted (tfdt value doubles as the marker via its dt). */
+function moofFrag(dt, tag) {
+	const tfdt = box('tfdt', new Uint8Array([0, 0, 0, 0]), u32(dt)); // v0: ver/flags + baseMediaDecodeTime
+	const traf = box('traf', tfdt, box('dummy' + tag, new Uint8Array(tag).fill(tag))); // tag marks identity
+	return box('moof', traf);
+}
+function mdatFrag(tag) { return box('mdat', new Uint8Array(tag).fill(tag)); }
+/* The tfdt of every top-level moof, in file order (the output's sort check). */
+function fragDts(u8) {
+	const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+	const out = [];
+	let off = 0;
+	while (off + 8 <= u8.byteLength) {
+		const size = view.getUint32(off, false);
+		if (!(size >= 8) || off + size > u8.byteLength) break;
+		const type = String.fromCharCode(u8[off + 4], u8[off + 5], u8[off + 6], u8[off + 7]);
+		if (type === 'moof') {
+			// moof > traf > tfdt: the fixture's only children, at fixed offsets
+			out.push(view.getUint32(off + 8 + 8 + 8 + 4, false));
+		}
+		off += size;
+	}
+	return out;
+}
+function initSeg(brand) { return concat(box('ftyp', ascii(brand)), box('moov', box('mvhd', mediaHeader(0, 1000, u32(0))))); }
+{
+	// 1. in-order, no duplicates -> every fragment kept, order preserved
+	const u8 = concat(initSeg('isom'), moofFrag(0, 1), mdatFrag(1), moofFrag(4, 2), mdatFrag(2), moofFrag(8, 3), mdatFrag(3));
+	const r = F.repairFragmentOrder(u8);
+	ok(r.stats !== null, 'repair: a fragment-shaped input is repaired (stats present)');
+	eq(r.stats.keptFrags, 3, 'repair: all three in-order fragments kept');
+	eq(r.stats.dupes, 0, 'repair: nothing dropped');
+	ok(topTypes(r.bytes).join(',') === 'ftyp,moov,moof,mdat,moof,mdat,moof,mdat', 'repair: in-order input round-trips unchanged in structure');
+}
+{
+	// 2. scrambled + re-appended (the field case): sorted by tfdt, duplicates dropped
+	const init = initSeg('isom');
+	const u8 = concat(init, moofFrag(8, 3), mdatFrag(3),
+		init, // a re-append of the same head must NOT split the track
+		moofFrag(0, 1), mdatFrag(1),
+		moofFrag(4, 2), mdatFrag(2),
+		init,
+		moofFrag(8, 3), mdatFrag(3)); // the exact segment again
+	const r = F.repairFragmentOrder(u8);
+	eq(r.stats.keptFrags, 3, 'scramble: all three unique fragments kept');
+	eq(r.stats.dupes, 1, 'scramble: the re-appended fragment is dropped once');
+	ok(topTypes(r.bytes).join(',') === 'ftyp,moov,moof,mdat,moof,mdat,moof,mdat', 'scramble: output is head + fragments in tfdt order');
+	ok(fragDts(r.bytes).join(',') === '0,4,8', 'scramble: the output\u2019s fragments are sorted by tfdt (0,4,8)');
+}
+{
+	// 3. two init generations (the rendition-switch field case): the group with
+	//    the most unique timeline positions wins; the other's fragments are dropped
+	const headA = initSeg('aaaa');
+	const headB = initSeg('bbbb');
+	const u8 = concat(headA, moofFrag(10, 1), mdatFrag(1), moofFrag(20, 2), mdatFrag(2),
+		headB, moofFrag(30, 3), mdatFrag(3), moofFrag(40, 4), mdatFrag(4), moofFrag(50, 5), mdatFrag(5), moofFrag(60, 6), mdatFrag(6));
+	const r = F.repairFragmentOrder(u8);
+	eq(r.stats.droppedGroups, 1, 'renditions: the smaller group is dropped');
+	eq(r.stats.keptFrags, 4, 'renditions: only the winning group\u2019s fragments survive');
+	const outHas = (bytes, seg) => {
+		for (let i = 0; i + seg.length <= bytes.length; i++) {
+			let same = true;
+			for (let k = 0; k < seg.length; k++) if (bytes[i + k] !== seg[k]) { same = false; break; }
+			if (same) return true;
+		}
+		return false;
+	};
+	ok(outHas(r.bytes, headB), 'renditions: the output starts with the WINNER\u2019s init');
+	ok(!outHas(r.bytes, headA), 'renditions: the loser\u2019s init is gone');
+}
+{
+	// 4. same-tfdt conflict (same start, different bytes): keep the first arrival
+	const u8 = concat(initSeg('isom'), moofFrag(8, 1), mdatFrag(1), moofFrag(8, 2), mdatFrag(2), moofFrag(12, 3), mdatFrag(3));
+	const r = F.repairFragmentOrder(u8);
+	eq(r.stats.keptFrags, 2, 'conflict: same-tfdt fragments collapse to the first arrival');
+	eq(r.stats.dupes, 1, 'conflict: the conflicting fragment is counted as dropped');
+}
+{
+	// 5. guards: non-fragment byte streams pass through untouched (never "repaired")
+	const tsLike = enc.encode('\x47'.repeat(188 * 3));
+	let r = F.repairFragmentOrder(tsLike);
+	eq(r.stats, null, 'guard: TS-like bytes -> stats null');
+	ok(r.bytes === tsLike, 'guard: TS-like bytes -> the SAME array is returned (untouched)');
+	r = F.repairFragmentOrder(concat(ftyp, box('moov', box('mvhd', mediaHeader(0, 1000, u32(0))))));
+	eq(r.stats, null, 'guard: an init-only stream (no moof) -> stats null');
+	ok(r.bytes !== null, 'guard: init-only stream still returns bytes');
+	r = F.repairFragmentOrder(null);
+	eq(r.stats, null, 'guard: null bytes -> stats null');
+}
+{
+	// 6. a fragment whose tfdt cannot be parsed lands in the tail (arrival order,
+	//    after the sorted fragments) instead of vanishing
+	const noTfdt = box('moof', box('traf', box('dummy', new Uint8Array(4))));
+	const u8 = concat(initSeg('isom'), noTfdt, moofFrag(8, 1), mdatFrag(1));
+	const r = F.repairFragmentOrder(u8);
+	eq(r.stats.keptFrags, 1, 'tail: the orderable fragment is kept');
+	eq(r.stats.tail, 1, 'tail: the tfdt-less fragment is counted');
+	ok(topTypes(r.bytes).join(',') === 'ftyp,moov,moof,mdat,moof', 'tail: the tfdt-less fragment is appended last');
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

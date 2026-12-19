@@ -123,5 +123,144 @@
 		return patched;
 	}
 
-	globalThis.PageVideoDlFmp4 = { patchDuration };
+	/** REPAIR a scrambled single-track fMP4 capture's fragment order.
+
+	    Why: a player that seek-driven re-buffers (the auto full-capture drive,
+	    or the user scrubbing) appends segments OUT OF ORDER and RE-APPENDS
+	    windows it already played — and a rendition switch mid-capture means a
+	    second init (ftyp+moov) generation with different codec parameters
+	    (verified in the field: 720p → 480p → 360p all appended into one
+	    capture). Concatenated per track, that byte stream is still a valid
+	    sequence of fMP4 fragments, but its baseMediaDecodeTime values jump
+	    back and forth — and any packet-level muxer (Mediabunny's MP4 muxer)
+	    rejects the regressions ("Timestamps cannot be smaller than the largest
+	    timestamp of the previous GOP") or, worse, ACCEPTS a PTS-sorted feed
+	    that scrambles each GOP's decode order (B-frames decoded before their
+	    references). The fix must happen HERE, at fragment granularity:
+
+	      1. walk the top-level boxes; intern every distinct init head
+	         (ftyp+moov pair) by byte equality;
+	      2. each moof + its immediately-following mdat box(es) = one
+	         fragment, grouped under the init head it was appended under,
+	         keyed by its first traf's tfdt (baseMediaDecodeTime);
+	      3. pick the winning group — the one covering the most unique
+	         timeline positions (a single output track cannot mix codec
+	         configurations, so the other renditions' fragments are dropped;
+	         the stats report how much);
+	      4. inside the winner: drop re-appended fragments (same tfdt, equal
+	         bytes) and same-tfdt conflicts (keep the first arrival), then
+	         STABLE-sort by tfdt — within a fragment the moof's sample order
+	         (= decode order) is never touched, so the demuxer downstream
+	         emits packets in proper decode order and the muxer sees a
+	         monotonic timeline;
+	      5. reassemble: winner's head + sorted fragments (+ any fragment
+	         whose tfdt could not be parsed, appended last in arrival order).
+
+	    Returns { bytes, stats }: `bytes` is the repaired stream (or the input
+	    unchanged when it is not fragment-shaped — no moof at all, e.g. an
+	    MPEG-TS or plain-file byte stream, which must NEVER be "repaired"),
+	    and `stats` describes what was done (null when passed through):
+	    { heads, groups, keptFrags, dupes, tail, droppedGroups, winIdx,
+	      outBytes }. Pure byte surgery — no chrome APIs, no DOM. */
+	function repairFragmentOrder(u8) {
+		if (!u8 || u8.byteLength < 16) return { bytes: u8, stats: null };
+		const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+		const top = boxes(view, u8, 0, u8.byteLength);
+		// Intern the init heads (distinct ftyp+moov pairs, by byte equality).
+		const heads = []; // { off, size }
+		const internHead = (off, size) => {
+			for (let i = 0; i < heads.length; i++) {
+				const h = heads[i];
+				if (h.size !== size) continue;
+				let same = true;
+				for (let k = 0; k < size; k++) if (u8[h.off + k] !== u8[off + k]) { same = false; break; }
+				if (same) return i;
+			}
+			heads.push({ off, size });
+			return heads.length - 1;
+		};
+		// The baseMediaDecodeTime of a moof: its FIRST traf's tfdt. A
+		// single-track capture's fragment has exactly one traf; anything else
+		// (multi-traf moof, no tfdt) yields null -> the fragment goes to the
+		// unorderable tail instead of guessing.
+		const firstTfdt = (moov_) => {
+			const traf = byType(boxes(view, u8, moov_.off + 8, moov_.off + moov_.size), 'traf');
+			if (!traf) return null;
+			const tfdt = byType(boxes(view, u8, traf.off + 8, traf.off + traf.size), 'tfdt');
+			if (!tfdt || tfdt.size < 12) return null;
+			const v1 = u8[tfdt.off + 8] === 1;
+			if (v1) {
+				if (tfdt.size < 20) return null;
+				return view.getUint32(tfdt.off + 12, false) * 4294967296 + view.getUint32(tfdt.off + 16, false);
+			}
+			return view.getUint32(tfdt.off + 12, false);
+		};
+		const groups = new Map(); // headIdx (or -1: before any init) -> { frags, bytes }
+		const tail = []; // fragments with no parseable tfdt: arrival order, appended last
+		let headIdx = -1;
+		let pendingFtyp = null;
+		for (let i = 0; i < top.length; i++) {
+			const it = top[i];
+			if (it.type === 'ftyp') { pendingFtyp = it; continue; }
+			if (it.type === 'moov') {
+				if (pendingFtyp) headIdx = internHead(pendingFtyp.off, it.off + it.size - pendingFtyp.off);
+				else headIdx = internHead(it.off, it.size); // a stray moov is still a head
+				pendingFtyp = null;
+				continue;
+			}
+			if (it.type !== 'moof') continue; // any other stray box is ignored
+			// A fragment = this moof + its immediately-following mdat box(es).
+			let end = it.off + it.size;
+			let j = i + 1;
+			while (j < top.length && top[j].type === 'mdat') { end = top[j].off + top[j].size; j++; }
+			i = j - 1;
+			const frag = { off: it.off, size: end - it.off, dt: firstTfdt(it) };
+			if (frag.dt == null) { tail.push(frag); continue; }
+			let g = groups.get(headIdx);
+			if (!g) { g = { frags: [], bytes: 0 }; groups.set(headIdx, g); }
+			g.frags.push(frag);
+			g.bytes += frag.size;
+		}
+		if (!groups.size && !tail.length) return { bytes: u8, stats: null }; // not fragment-shaped: untouched
+		// The winning group: most unique tfdt positions; tie -> more bytes;
+		// iteration order (arrival) breaks the last tie.
+		let win = null, winKey = null;
+		for (const [key, g] of groups) {
+			const uniq = new Set();
+			for (const f of g.frags) uniq.add(f.dt);
+			g.unique = uniq.size;
+			if (!win || g.unique > win.unique || (g.unique === win.unique && g.bytes > win.bytes)) { win = g; winKey = key; }
+		}
+		// Dedupe within the winner, then stable-sort by tfdt.
+		const kept = [];
+		const firstAt = new Map(); // dt -> first kept fragment
+		let dupes = 0, conflicts = 0;
+		for (const f of win.frags) {
+			const prev = firstAt.get(f.dt);
+			if (prev !== undefined) {
+				// Same timeline start: a re-append. Equal bytes = the exact
+				// segment again; different bytes = another rendition's encoding
+				// of the same window — either way the first arrival stays and
+				// this one is dropped (a duplicate tfdt would break the muxer).
+				dupes++;
+				continue;
+			}
+			firstAt.set(f.dt, f);
+			kept.push(f);
+		}
+		kept.sort((a, b) => a.dt - b.dt);
+		const head = winKey != null && heads[winKey] ? heads[winKey] : null;
+		const parts = [];
+		if (head) parts.push(u8.subarray(head.off, head.off + head.size));
+		for (const f of kept) parts.push(u8.subarray(f.off, f.off + f.size));
+		for (const f of tail) parts.push(u8.subarray(f.off, f.off + f.size));
+		const total = parts.reduce((n, p) => n + p.length, 0);
+		const bytes = new Uint8Array(total);
+		let off = 0;
+		for (const p of parts) { bytes.set(p, off); off += p.length; }
+		console.log(`[video-dl fmp4] repaired capture fragment order: ${heads.length} init generation(s), kept ${kept.length} unique fragments (${dupes} re-append(s) dropped, ${groups.size - 1} rendition group(s) dropped, ${tail.length} unorderable), ${win ? win.unique : 0} unique timeline positions, ${bytes.length} bytes out`);
+		return { bytes, stats: { heads: heads.length, groups: groups.size, keptFrags: kept.length, dupes, tail: tail.length, droppedGroups: groups.size - 1, winIdx: winKey, outBytes: total } };
+	}
+
+	globalThis.PageVideoDlFmp4 = { patchDuration, repairFragmentOrder };
 })();
