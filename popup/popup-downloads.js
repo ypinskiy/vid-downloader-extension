@@ -344,7 +344,10 @@ async function downloadRow(btn, row, video) {
 		// (errCaptureEmpty site + counts): the popup console is what field
 		// reports contain, so the failure mode must be visible HERE, not
 		// only in a content console nobody opens.
-		if (resp && !resp.ok && resp.diag) logErr('diagnostics:', resp.diag);
+		// (also on SUCCESS for capture saves — the drive verdict and capture
+		// facts explain a file that "downloaded but plays wrong" without a
+		// content console)
+		if (resp && resp.diag) { if (resp.ok) log('capture diagnostics:', resp.diag); else logErr('diagnostics:', resp.diag); }
 		if (!resp || !resp.ok) throw new Error((resp && resp.error) || L('popDownloadFailed', 'Download failed'));
 		if (ownsRow()) settleDownloadRow(btn, row, resp, filename);
 	} catch (err) {

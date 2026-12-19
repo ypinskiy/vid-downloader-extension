@@ -195,6 +195,42 @@ function makeMse(dir, baseMp4) {
 	segWrite(dir, 2, concat(frags.slice(half)));
 }
 
+/** The SEEK-HOLE player fixture (the field round-3 "does not play
+    correctly" case): a ~96 s muxed A/V stream fragmented into ~1 s
+    segments, plus the page's info.json (segment count + real duration).
+    The PLAYER script models a real site: it appends only around its
+    playhead, and a SEEK cancels any in-flight fetch — so a downloader that
+    hops forward into unbuffered territory leaves holes; one that keeps
+    playback contiguous covers the whole timeline. The 96 s length matters:
+    the drive's blind forward hop scaled with the REMAINING timeline (5%),
+    so on a field-length stream each hop abandoned a 60-100 s region —
+    an 8 s toy would only ever hole ~3 s and hide the regression. */
+function makeSeekhole(dir) {
+	fs.mkdirSync(dir, { recursive: true });
+	const src = path.join(dir, 'src.mp4');
+	makeMp4(src, { audio: true, duration: 96, size: '640x360', rate: 15 });
+	const frag = path.join(dir, 'frag.mp4');
+	run('ffmpeg', [
+		'-y', '-i', src,
+		'-c', 'copy',
+		'-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+		frag,
+	]);
+	const { init, frags } = splitFmp4(fs.readFileSync(frag));
+	fs.writeFileSync(path.join(dir, 'init.mp4'), init);
+	frags.forEach((f, i) => fs.writeFileSync(path.join(dir, `seg-${i}.m4s`), f));
+	// The page's declared timeline: the FRAGMENTS' real total (ffprobe on the
+	// fragmented file, before it is deleted) — the drive checks coverage
+	// against it.
+	const probed = Number(execFileSync('ffprobe', [
+		'-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', frag,
+	]).toString().trim());
+	fs.writeFileSync(path.join(dir, 'info.json'),
+		JSON.stringify({ count: frags.length, duration: Math.floor(probed * 100) / 100 }));
+	fs.rmSync(src);
+	fs.rmSync(frag);
+}
+
 function segWrite(dir, n, buf) {
 	fs.writeFileSync(path.join(dir, `seg-${n}.m4s`), buf);
 }
@@ -985,6 +1021,94 @@ function makePages(A) {
 		})();
 		</script>`);
 
+	// The SEEK-HOLE player (the field round-3 "downloaded but does not play
+	// correctly" case): a player that appends ONLY around its playhead and
+	// CANCELS any in-flight fetch on a seek — what a real site player does
+	// over a network. A downloader that hops forward into unbuffered territory
+	// leaves holes (47+ in the field file); one that keeps playback contiguous
+	// at the buffered edge covers the whole ~8 s timeline. Single muxed
+	// SourceBuffer; the page never plays on its own (the prefix stays paused —
+	// the user's shape at download time).
+	write('seekhole.html', 'Seek-hole MSE player page', `
+		<h1>MSE player that fetches only around its playhead</h1>
+		<video id="v1" controls muted width="360"></video>
+		<script>
+		(function () {
+			var v = document.getElementById('v1');
+			var appended = {};
+			var gen = 0;            // bump on every seek: in-flight fetches of older gens are discarded
+			var pendingGen = -1;    // the generation whose fetch is in flight (if any)
+			var sb = null;
+			var count = 0, timeline = 0;
+			function whenIdle(fn) {
+				if (document.readyState === 'loading') {
+					document.addEventListener('DOMContentLoaded', function () { setTimeout(fn, 500); });
+				} else { setTimeout(fn, 500); }
+			}
+			function fill() {
+				if (!sb || sb.updating) return;
+				if (pendingGen >= 0 && pendingGen === gen) return; // one fetch in flight for this generation
+				var t = v.currentTime || 0;
+				var idx = Math.max(0, Math.min(count - 1, Math.floor(t)));
+				// The segment under the playhead plus ONE look-ahead: a player fetches
+				// around its playhead — nothing BEHIND it. A downloader that skipped
+				// regions forward leaves them unfetchable (the field file's holes).
+				for (var k = idx; k <= Math.min(count - 1, idx + 1); k++) {
+					if (!appended[k]) { fetchSeg(k); return; }
+				}
+			}
+			function fetchSeg(k) {
+				var myGen = gen;
+				pendingGen = myGen;
+				fetch('/seekhole/seg-' + k + '.m4s')
+					.then(function (r) { return r.arrayBuffer(); })
+					// A small network delay: playback must be able to outrun fetches.
+					.then(function (b) { return new Promise(function (res) { setTimeout(res, 80); }).then(function () { return b; }); })
+					.then(function (b) {
+						if (pendingGen === myGen) pendingGen = -1;
+						if (myGen !== gen) return; // the seek cancelled this fetch — discard it
+						appended[k] = true;
+						try { sb.appendBuffer(b); } catch (e) {}
+						if (k === 0) document.documentElement.dataset.seekholeReady = '1';
+					})
+					.catch(function () { if (pendingGen === myGen) pendingGen = -1; });
+			}
+			fetch('/seekhole/info.json').then(function (r) { return r.json(); }).then(function (info) {
+				count = info.count; timeline = info.duration;
+				whenIdle(function () {
+					var ms = new MediaSource();
+					v.src = URL.createObjectURL(ms);
+					ms.addEventListener('sourceopen', function () {
+						try { sb = ms.addSourceBuffer('video/mp4;codecs=avc1.4d001f,mp4a.40.2'); }
+						catch (e) { try { sb = ms.addSourceBuffer('video/mp4'); } catch (e2) {} }
+						try { ms.duration = timeline; } catch (e) {}
+						sb.addEventListener('updateend', fill);
+						v.addEventListener('timeupdate', fill);
+						// A real player cancels in-flight fetches on seek AND restarts fetching
+						// around the new playhead (without the fill() the buffer would deadlock
+						// at an underrun: no append completes, playback stalls, no timeupdate).
+						v.addEventListener('seeking', function () { gen++; fill(); });
+						// The initial prefix: init, then fill() pulls seg-0 through the
+						// same window path (appended[0] marks SEG-0 — the ready flag it
+						// sets is what the test waits for). The page never plays on its own.
+						var myGen = gen;
+						pendingGen = myGen;
+						fetch('/seekhole/init.mp4').then(function (r) { return r.arrayBuffer(); })
+							.then(function (b) {
+								if (pendingGen === myGen) pendingGen = -1;
+								try { sb.appendBuffer(b); } catch (e) {}
+								sb.addEventListener('updateend', function onInit() {
+									sb.removeEventListener('updateend', onInit);
+									fill();
+								});
+							})
+							.catch(function () { if (pendingGen === myGen) pendingGen = -1; });
+					});
+				});
+			}).catch(function () {});
+		})();
+		</script>`);
+
 	// A manifest-as-src row: <video src> pointing straight at the .m3u8
 	// (kind 'url'). Its Content-Length is the PLAYLIST's bytes — the
 	// field's "incorrect filesize" report. The row must show NO size
@@ -1375,6 +1499,12 @@ export function generateMedia({ force = false } = {}) {
 	if (force || need(path.join(mse, 'init.mp4')) || !fs.existsSync(path.join(mse, 'seg-1.m4s'))) {
 		fs.rmSync(mse, { recursive: true, force: true });
 		makeMse(mse, withAudio);
+	}
+	// The SEEK-HOLE player case (field round 3): ~8 s fragmented A/V stream + info.json.
+	const seekhole = path.join(A, 'seekhole');
+	if (force || need(path.join(seekhole, 'init.mp4')) || !fs.existsSync(path.join(seekhole, 'seg-0.m4s'))) {
+		fs.rmSync(seekhole, { recursive: true, force: true });
+		makeSeekhole(seekhole);
 	}
 	// The MULTI-TRACK case: separate video + audio fMP4 tracks (the
 	// separate-buffer MSE shape the multi-track badge is pinned by).

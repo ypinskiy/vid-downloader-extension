@@ -92,11 +92,14 @@ async function withTransientRetry(fn) {
    The MSE capture holds only the segments the player has buffered;
    for a stream the user has not watched to the end, the rest is
    missing. The fix is to make the player fetch it: mute the element
-   (autoplay policy), run it at high rate, and hop the playhead past
-   the buffered edge in steps — each hop forces the player to request
-   (and append) the next segments. Stop when the buffer covers the
-   whole timeline, the player stops making progress, or the timeout
-   elapses; the element's state (mute / rate / pause) is restored. */
+   (autoplay policy), run it at high rate, and keep playback resumed AT
+   the buffered edge (a backward seek nudge re-arms fetch-on-seek
+   players without skipping anything). NEVER hop forward into unbuffered
+   territory: a real site player fetches around its playhead and cancels
+   in-flight fetches on seek, so every skipped region stays a hole — the
+   field round-3 "does not play correctly" file. Stop when the buffer
+   covers the whole timeline, the player stops making progress, or the
+   timeout elapses; the element's state (mute / rate / pause) is restored. */
 
 const FULL_CAPTURE_TIMEOUT_MS = 60 * 1000; // idle cap: give up after a minute WITHOUT buffer growth
 const FULL_CAPTURE_HARD_CAP_MS = 15 * 60 * 1000; // absolute cap — a steadily appending player can run for minutes (a 74-minute video), but never forever
@@ -150,13 +153,20 @@ async function driveFullCapture(entry, isCanceled, onTick) {
 	// The idle cap RESTARTS on every buffer advance: a long video keeps the
 	// player appending for minutes, and a fixed cap would cut the drive off
 	// mid-stream (the field case: 74 minutes of video). The hard cap is the
-	// absolute backstop. A long timeline also gets more stalled passes
-	// before giving up: one hop asks the player for minutes of segments, and
-	// a slow first append must not read as "the player is not fetching".
+	// absolute backstop. A dead player is abandoned after a bounded window
+	// of consecutive no-growth (elapsed time, not pass count — see below).
+	// Any advance restarts both windows.
 	let deadline = Date.now() + FULL_CAPTURE_TIMEOUT_MS;
 	const hardDeadline = Date.now() + FULL_CAPTURE_HARD_CAP_MS;
-	const stallLimit = duration > 300 ? 40 : 12;
+	// A DEAD player (a declared timeline nothing more can ever fill — the
+	// mse-live fixture shape) is given a bounded window of consecutive
+	// no-growth, measured in ELAPSED time: a pass-count limit multiplied by
+	// the gated chase's per-pass stall guard and made a retry take minutes.
+	// A slow-but-alive player keeps growing (any advance resets the window),
+	// so long timelines are unaffected.
+	const DEAD_PLAYER_MS = 8000;
 	let stalled = 0;
+	let stallSince = null;
 	let lastEnd = -1;
 	try {
 		while (Date.now() < deadline && Date.now() < hardDeadline) {
@@ -164,19 +174,49 @@ async function driveFullCapture(entry, isCanceled, onTick) {
 			if (bufferedCovers(video, duration)) break;
 			const end = bufferedEnd(video);
 			const from = end == null ? 0 : Math.min(end, duration - 0.5);
-			// Hop ahead: to show that point the player must fetch the
-			// segments in between and append them to the MediaSource.
-			const hop = Math.max(1, (duration - from) * 0.05);
-			try { video.currentTime = Math.min(duration - 0.5, from + hop); } catch { }
-			await sleep(600);
+			// Resume playback AT the buffered edge — never seek FORWARD into
+			// unbuffered territory: a forward hop skips the region between the
+			// old and new playhead, and nothing backfills it (a real site
+			// player fetches around its playhead and cancels in-flight fetches
+			// on seek — the field round-3 file had 47+ such holes, the video
+			// stopped 35 min in). The tiny BACKWARD nudge still fires
+			// 'seeking' for players that only fetch in response to seeks (the
+			// lazy-append shape) while keeping playback contiguous. `covered`
+			// alone never proves coverage: a hole in the MIDDLE still reports
+			// start(0)=0 / end=timeline-end — what forces the middle is that
+			// the playhead only ever MOVES THROUGH contiguous data.
+			try {
+				const back = Math.max(0, from - 0.05);
+				if (Math.abs(video.currentTime - back) < 0.03) video.currentTime = back + 0.08;
+				else video.currentTime = back;
+			} catch { }
+			// Gated chase: wait for the buffer to advance past the edge
+			// before the next pass re-arms playback there (the playhead must
+			// not stall at a dead end while nothing fetches). Bounded: a
+			// player that stalls is left to the outer stall logic below.
+			const hopDeadline = Date.now() + 15000;
+			let lastWaitEnd = bufferedEnd(video);
+			let grewAt = Date.now();
+			while (Date.now() < hopDeadline) {
+				if (isCanceled && isCanceled()) throw new Error(ERR_CANCELED);
+				const be = bufferedEnd(video);
+				if (be != null && be >= from + 0.4) break;
+				if (be != null && (lastWaitEnd == null || be > lastWaitEnd + 0.2)) { lastWaitEnd = be; grewAt = Date.now(); }
+				else if (Date.now() - grewAt > 6000) break; // stalled — the outer stall logic decides
+				if (onTick) { try { onTick(); } catch { } }
+				await sleep(250);
+			}
 			const now = bufferedEnd(video);
 			if (now == null || now - lastEnd < 0.5) {
-				if (++stalled > stallLimit) {
-					console.log(`[video-dl content] full-capture drive: no buffer growth for ${stalled} passes — the player is not fetching, stopping at ${now == null ? '?' : now.toFixed(1)}s of ${duration.toFixed(1)}s`);
+				stalled++;
+				if (stallSince == null) stallSince = Date.now();
+				if (Date.now() - stallSince > DEAD_PLAYER_MS) {
+					console.log(`[video-dl content] full-capture drive: no buffer growth for ${Math.round((Date.now() - stallSince) / 1000)}s — the player is not fetching, stopping at ${now == null ? '?' : now.toFixed(1)}s of ${duration.toFixed(1)}s`);
 					break;
 				}
 			} else {
 				stalled = 0;
+				stallSince = null;
 				deadline = Date.now() + FULL_CAPTURE_TIMEOUT_MS; // progress: restart the idle cap
 			}
 			lastEnd = now == null ? lastEnd : now;
@@ -1109,16 +1149,50 @@ async function mergeCaptureTracks(rec, sealed, mime, filename, entry, audioOnly,
     the background's OWN object URL (an extension-origin blob:, a
     different registry). The download is never lost to a single save
     path. A cancel is never worked around: it propagates. */
+/** Repair a SINGLE-track capture's fragment order before saving. A
+    seek-driven capture appends fragments out of order and re-appends
+    windows — harmless for the MULTI-track path (the offscreen merge runs
+    repairFragmentOrder per track), but the single-track save writes the
+    RAW arrival order: tfdt regressions that no player tolerates (the
+    field round-3 "does not play correctly" file). repairFragmentOrder is
+    a no-op on a clean capture (stable sort, first-arrival dedupe), so the
+    byte-exact saves stay byte-exact. Returns a replacement sealed record
+    or null (save as appended). */
+async function repairSingleTrackCapture(sealed) {
+	try {
+		const fmp4 = (typeof globalThis !== 'undefined' ? globalThis : window).PageVideoDlFmp4;
+		if (!fmp4 || typeof fmp4.repairFragmentOrder !== 'function' || !sealed.size) return null;
+		const src = sealed.onDisk ? sealed.file : sealed.blob;
+		if (!src) return null;
+		const buf = await src.slice(0, sealed.size).arrayBuffer();
+		const rep = fmp4.repairFragmentOrder(new Uint8Array(buf));
+		if (!rep || !rep.stats) return null; // clean capture — byte-exact save
+		const s = rep.stats;
+		console.log(`[video-dl content] single-track capture: ${s.keptFrags} fragments kept, ${s.dupes} duplicate re-append(s), ${s.tail} tfdt-unparseable, ${s.droppedGroups} other rendition group(s) dropped (${s.heads} init head(s)) — saving the repaired fragment order`);
+		const file = new File([rep.bytes], 'capture.mp4', { type: (sealed.onDisk && sealed.file.type) || 'video/mp4' });
+		return { file, size: rep.bytes.byteLength, onDisk: true };
+	} catch (e) {
+		console.warn('[video-dl content] single-track capture repair failed — saving the capture as appended:', (e && e.message) || e);
+		return null;
+	}
+}
+
 async function saveCaptured(rec, sealed, mime, filename, entry, audioOnly, alsoAudio) {
 	// A MULTI-SourceBuffer capture (separate video + audio tracks) is merged
 	// into one valid multi-track MP4 before saving — the raw interleaved
 	// bytes would be malformed (the "13-hour file" report). On any merge
 	// failure this returns null and the existing raw path below saves the
 	// interleaved capture (today's behavior — the download is never lost).
-	// A single-track capture skips this (byte-exact, unchanged).
 	if (distinctTrackCount(rec) > 1) {
 		const merged = await mergeCaptureTracks(rec, sealed, mime, filename, entry, audioOnly, alsoAudio);
 		if (merged) return merged;
+	}
+	// SINGLE-track captures save their RAW arrival order — repair the
+	// fragment order first when a seek scrambled it (see below; a clean
+	// capture is untouched).
+	else {
+		const repaired = await repairSingleTrackCapture(sealed);
+		if (repaired) sealed = repaired;
 	}
 	if (sealed.onDisk) {
 		if (audioOnly) {
@@ -1341,19 +1415,30 @@ async function performDownload(entry, opts) {
 		// duration) are skipped — there is no "whole" to capture.
 		const dur = Number.isFinite(video.duration) ? video.duration : 0;
 		const forced = !!(opts && opts.fullCapture);
+		// driveInfo rides the success response's `diag` (below) — the field
+		// logs are POPUP-console only, so the drive's verdict must be
+		// visible there: whether it ran, why it was skipped, and what it
+		// achieved. The round-3 "does not play correctly" report could not
+		// answer these questions from its log at all.
+		let driveInfo = 'skipped(buffer-covers)';
 		if (forced || (dur > 0 && !bufferedCovers(video, dur))) {
 			console.log(`[video-dl content] full-capture drive starting${forced ? ' (requested)' : ` (the capture would be partial: buffered ~${bufferedEnd(video)}s of ${Math.round(dur)}s)`}`);
 			const tick = () => {
 				const r = mseStore.get(src) || rec;
 				report(r.bytes, 0);
 			};
+			driveInfo = forced ? 'forced' : (dur > 0 ? 'auto' : 'skipped(no-timeline)');
 			try {
 				const covered = await driveFullCapture(entry, () => entry.cancelRequested, tick);
+				driveInfo += covered ? '+covered' : '+NOT-covered';
 				console.log(`[video-dl content] full-capture drive ${covered ? 'covered' : 'did NOT cover'} the timeline — buffered ${bufferedEnd(video)}s of ${dur}s`);
 			} catch (e) {
 				if (isCanceledError(e)) throw e;
+				driveInfo += '+failed';
 				console.warn('[video-dl content] full capture drive failed, using what was captured:', (e && e.message) || e);
 			}
+		} else if (!(Number.isFinite(video.duration) && video.duration > 0)) {
+			driveInfo = 'skipped(no-timeline)';
 		}
 		const fresh = mseStore.get(src) || rec; // the drive may have appended more
 		const mime = (fresh.mimeType || 'video/mp4').split(';')[0].trim();
@@ -1374,7 +1459,14 @@ async function performDownload(entry, opts) {
 		// failed save must not throw the captured bytes away). The
 		// file is freed when the player is removed, the site is
 		// blocked, or the next page load cleans the stale bucket.
-		return await saveCaptured(fresh, sealed, mime, filename, entry, audioOnly, alsoAudio);
+		const saved = await saveCaptured(fresh, sealed, mime, filename, entry, audioOnly, alsoAudio);
+		if (saved && typeof saved === 'object') {
+			const be = bufferedEnd(video);
+			saved.diag = `capture bytes=${fresh.bytes} slices=${(fresh.slices || []).length}`
+				+ ` durKnown=${Number.isFinite(video.duration) ? video.duration.toFixed(1) : 'no'}`
+				+ ` bufferedEnd=${be == null ? '?' : be.toFixed(1)}s drive=${driveInfo}`;
+		}
+		return saved;
 	}
 
 	// 2) Direct http(s) file: let the browser download the URL itself —
