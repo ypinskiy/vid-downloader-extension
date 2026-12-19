@@ -149,9 +149,21 @@
 	// Capture helper: extract the bytes from a BufferSource chunk and post
 	// them to the content script. Shared by the prototype hook and the
 	// instance-level hook (belt-and-suspenders — see below).
+	// Diagnostics: an append for a SourceBuffer that was never registered
+	// (created through a cached native addSourceBuffer reference, or after
+	// our revoke cleanup) is dropped silently — log it ONCE per SourceBuffer
+	// so a blind capture (the eporner "capture is empty" field case) leaves
+	// evidence in the page console instead of vanishing.
+	const dropLogged = new Set();
 	const captureChunk = (sb, chunk, trackFallback) => {
 		const url = urlBySourceBuffer.get(sb);
-		if (!url) return;
+		if (!url) {
+			if (!dropLogged.has(sb)) {
+				dropLogged.add(sb);
+				console.warn('[video-dl hook] appendBuffer for an UNREGISTERED SourceBuffer — the capture cannot attribute these bytes; the row will save empty');
+			}
+			return;
+		}
 		let data = null;
 		try {
 			if (chunk instanceof ArrayBuffer) data = new Uint8Array(chunk);

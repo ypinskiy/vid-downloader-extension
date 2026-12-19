@@ -45,6 +45,15 @@ const isCanceledError = (e) => /cancel/i.test(String((e && e.message) || e || ''
    L('errCanceled')). */
 const ERR_CANCELED = 'Download was canceled.';
 
+// Cloudflare's INTERACTIVE browser check (cf-mitigated: challenge) — raised by
+// the worker when no header/cookie/Referer retry can ever pass it (a fetch()
+// cannot execute the challenge's JavaScript). It is rethrown UN-aggregated by
+// the strategy chain below so the popup shows the plain-language explanation
+// instead of the cryptic "all strategies failed" string. Machine-consumed: it
+// stays English as it crosses realms (same category as ERR_CANCELED).
+const ERR_CLOUDFLARE_CHALLENGE = 'ERR_CLOUDFLARE_CHALLENGE';
+const isCloudflareChallengeError = (e) => String((e && e.message) || e || '') === ERR_CLOUDFLARE_CHALLENGE;
+
 /** True when a failed fetch looks like a TRANSIENT network problem
     (a dropped connection, a timeout) — worth ONE immediate retry
     before falling through to the next strategy. Cancellations and
@@ -1236,7 +1245,14 @@ async function performDownload(entry, opts) {
 	// the strategy chain is pointless — fail here with the actionable
 	// message instead (the field's first-click-on-a-warm-page case).
 	if (rec && rec.bytes === 0) {
-		console.warn(`[video-dl content] the MediaSource capture has NO data yet (type "${rec.mimeType}" seen, 0 bytes appended) — the player has not started buffering`);
+		// errCaptureEmpty SITE 1 of 2: types were seen but NO append was ever
+		// captured. Distinguish the field causes in the log: a player that has
+		// not started buffering yet vs a BLIND capture (the addSourceBuffer hook
+		// fired — mimeTypes are here — but appendBuffer capture went dark: the
+		// eporner prototype-replacement case fixed by 55fff2d). The hook's own
+		// console warns (unregistered-SourceBuffer drops, unrecognized chunks)
+		// ride in the PAGE console; this line rides in the content console.
+		console.warn(`[video-dl content] errCaptureEmpty site 1 (no append captured): type "${rec.mimeType}" seen, mimeTypes=[${(rec.mimeTypes || []).join(', ')}], slices=${(rec.slices || []).length}, bytes=0 — the player has not started buffering, or the appendBuffer capture is blind (check the page console for [video-dl hook] warnings)`);
 		throw new Error(L('errCaptureEmpty', 'The capture is empty — play the video briefly so the stream has data, then try again.'));
 	}
 	if (rec && rec.bytes > 0) {
@@ -1275,6 +1291,12 @@ async function performDownload(entry, opts) {
 		const mime = (fresh.mimeType || 'video/mp4').split(';')[0].trim();
 		const sealed = await sealCapture(fresh);
 		if (!sealed.size) {
+			// errCaptureEmpty SITE 2 of 2: bytes were captured (rec.bytes > 0)
+			// but the sealed capture came up EMPTY. The usual cause is a failed
+			// disk write (content-state.js noteWriteError logs it in the content
+			// console) — log the accounting here so the two sites can never be
+			// confused again in a field report.
+			console.warn(`[video-dl content] errCaptureEmpty site 2 (sealed capture is empty): rec.bytes=${fresh.bytes}, fileBytes=${fresh.fileBytes || 0}, slices=${(fresh.slices || []).length}, onDisk=${!!sealed.onDisk}, writeErrored=${!!fresh.writeErrored} — captured bytes never reached the ${sealed.onDisk ? 'capture FILE' : 'in-memory chunks'}`);
 			throw new Error(L('errCaptureEmpty', 'The capture is empty — play the video briefly so the stream has data, then try again.'));
 		}
 		// The capture file is KEPT no matter what: a "download again"
@@ -1329,6 +1351,11 @@ async function performDownload(entry, opts) {
 					if (resp && resp.ok) return withAudioError({ ok: true, source: 'background' }, resp);
 					throw new Error((resp && resp.error) || 'Background download failed');
 				} catch (bgErr) {
+					// A Cloudflare interactive challenge is final: the player's
+					// own requests may pass, but a fetch() cannot execute the
+					// challenge, so NO strategy here can succeed. Surface the
+					// plain-language code instead of the cryptic aggregate.
+					if (isCloudflareChallengeError(bgErr)) throw bgErr;
 					// The page-fetch reason rides in the final message (same
 					// blind-spot fix as the video path): the popup log is
 					// what the user copies, and it never sees the content
@@ -1383,6 +1410,10 @@ async function performDownload(entry, opts) {
 				if (resp && resp.ok) return { ok: true, source: 'background' };
 				throw new Error((resp && resp.error) || 'Background download failed');
 			} catch (bgErr) {
+				// A Cloudflare interactive challenge is final: no strategy here
+				// can pass it (a fetch() cannot execute the challenge), so
+				// surface the plain-language code instead of the aggregate.
+				if (isCloudflareChallengeError(bgErr)) throw bgErr;
 				// The page-fetch reason RIDES in the final message: this
 				// error is what the popup logs and what the user copies —
 				// the content-script console (where the page-fetch detail

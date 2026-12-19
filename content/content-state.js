@@ -109,7 +109,7 @@ function ensureCapture(rec) {
 			// (in order — the tail chain serializes the writes).
 			const pending = rec.chunks.splice(0);
 			for (const b of pending) {
-				rec.cap.tail = rec.cap.tail.then(() => writer.write(b)).catch(() => { });
+				rec.cap.tail = rec.cap.tail.then(() => writer.write(b)).catch((e) => noteWriteError(rec, e));
 			}
 		} catch (e) {
 			console.warn('[video-dl content] capture file could not be opened, using the in-memory fallback:', (e && e.name) + ': ' + (e && e.message));
@@ -136,6 +136,19 @@ async function sealCapture(rec) {
 	const blob = new Blob(rec.chunks, { type: rec.mimeType || 'video/mp4' });
 	rec.chunks = [];
 	return { file: null, blob, size: blob.size, onDisk: false };
+}
+
+/** Surface an OPFS write error instead of swallowing it. A writer that
+    fails silently (quota, a closed handle) makes rec.bytes count bytes that
+    never reached the file — the seal then reports 0 and the download dies
+    with the MISLEADING "capture is empty" message. Log the FIRST error per
+    record so a future field report can tell "never appended" apart from
+    "appended but the disk write failed". */
+function noteWriteError(rec, e) {
+	if (rec && rec.writeErrored) return;
+	if (rec) rec.writeErrored = true;
+	console.warn('[video-dl content] capture file WRITE FAILED — captured bytes are NOT on disk; a save of this capture will come up empty:',
+		(e && e.name) + ': ' + ((e && e.message) || e));
 }
 
 /** Drop the capture's bytes (a canceled/failed download, a blocked
@@ -384,7 +397,7 @@ const onMseMessage = (event) => {
 		rec.slices.push({ track, offset: rec.fileBytes || 0, length: d.data.byteLength });
 		rec.fileBytes = (rec.fileBytes || 0) + d.data.byteLength;
 		const b = d.data;
-		rec.cap.tail = rec.cap.tail.then(() => rec.cap.writer.write(b)).catch(() => { });
+		rec.cap.tail = rec.cap.tail.then(() => rec.cap.writer.write(b)).catch((e) => noteWriteError(rec, e));
 		return;
 	}
 	// In-memory fallback (no storage bucket): keep the old soft cap,

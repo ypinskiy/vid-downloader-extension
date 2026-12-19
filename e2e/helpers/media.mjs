@@ -694,6 +694,86 @@ function makePages(A) {
 		})();
 		</script>`);
 
+	// The HIJACKED-appendBuffer MSE page (the eporner "capture is empty"
+	// field case, pinned by 37-hook-hijack): the player script REPLACES
+	// SourceBuffer.prototype.appendBuffer AFTER the extension's document_start
+	// hook is installed — saving the native reference and calling it through,
+	// exactly what a bundled player library does. The extension's capture must
+	// survive: mse-hook.js sets an instance-level OWN-property appendBuffer in
+	// its addSourceBuffer hook, and an own property shadows any prototype-
+	// level replacement in JS property lookup. Pre-fix the capture went blind
+	// here (mse-type still arrived — the row looked like a healthy MSE row —
+	// but no bytes were captured, and the download died with errCaptureEmpty).
+	// One MUXED buffer, so the expected save is byte-exact (init + segments).
+	write('hijack-mse.html', 'Hijacked appendBuffer MSE page', `
+		<h1>MSE stream with a replaced appendBuffer prototype</h1>
+		<video id="v1" controls muted width="360"></video>
+		<script>
+		(function () {
+			// Simulate the player library: it saved a reference to the NATIVE
+			// appendBuffer (before any hooking) and OVERWRITES the prototype with
+			// a wrapper that calls the native directly — the eporner shape. Our
+			// prototype-level capture hook is destroyed by this overwrite; the
+			// capture must survive via the extension's instance-level own-property
+			// hook (mse-hook.js). The NATIVE reference comes from a fresh iframe
+			// realm — its SourceBuffer.prototype.appendBuffer has never been
+			// touched by anyone, which is exactly what a library that captured it
+			// before injection would hold. (Pre-fix the capture went blind here:
+			// playback still worked — the page appends through the wrapper — but
+			// zero bytes were captured and the download died errCaptureEmpty.)
+			var nativeRef = null;
+			try {
+				var f = document.createElement('iframe');
+				f.style.display = 'none';
+				document.documentElement.appendChild(f);
+				nativeRef = f.contentWindow.SourceBuffer.prototype.appendBuffer;
+				f.remove();
+			} catch (e) { }
+			window.__pvProtoCalls = 0;
+			SourceBuffer.prototype.appendBuffer = function (chunk) {
+				window.__pvProtoCalls++;
+				if (nativeRef) return nativeRef.call(this, chunk);
+				throw new Error('appendBuffer prototype was hijacked and no native ref survived');
+			};
+		})();
+		</script>
+		<script>
+		(function () {
+			var v = document.getElementById('v1');
+			var urls = ['/mse/init.mp4', '/mse/seg-1.m4s', '/mse/seg-2.m4s'];
+			function attach(sb) {
+				var i = 0;
+				function next() {
+					if (i >= urls.length) { v.play().catch(function () {}); return; }
+					fetch(urls[i++]).then(function (r) { return r.arrayBuffer(); })
+						.then(function (b) { sb.appendBuffer(b); })
+						.catch(function () {});
+				}
+				sb.addEventListener('updateend', next);
+				next();
+			}
+			function openWith(mime) {
+				var ms = new MediaSource();
+				v.src = URL.createObjectURL(ms);
+				ms.addEventListener('sourceopen', function () {
+					try {
+						attach(ms.addSourceBuffer(mime));
+					} catch (e) {
+						if (mime.indexOf('codecs=') !== -1) openWith('video/mp4');
+					}
+				});
+			}
+			function whenIdle(fn) {
+				if (document.readyState === 'loading') {
+					document.addEventListener('DOMContentLoaded', function () { setTimeout(fn, 500); });
+				} else {
+					setTimeout(fn, 500);
+				}
+			}
+			whenIdle(function () { openWith('video/mp4;codecs=avc1.4d001f,mp4a.40.2'); });
+		})();
+		</script>`);
+
 	// The LATE-AUDIO row-metadata race: the VIDEO SourceBuffer is added
 	// first (informative codec string — so the row's "has audio" check
 	// infers "no" from it alone), and the AUDIO buffer arrives ~8 s later
