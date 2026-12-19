@@ -193,6 +193,63 @@ async function driveFullCapture(entry, isCanceled, onTick) {
 	return bufferedCovers(video, duration);
 }
 
+/* ---------- warm-up drive (empty-capture MSE saves) ----------
+   A capture can be empty for the SIMPLEST reason: nobody has played the
+   video yet — a player that never started buffering has appended NOTHING,
+   and the row fails with "play the video briefly". The extension can do
+   that itself: muted playback needs no user gesture, so when a MediaSource
+   capture has zero bytes at download time, drive muted play() and WAIT for
+   the appends instead of failing. This is also the discriminator for a
+   BLIND capture (the eporner failure mode): if the element's BUFFERED end
+   advances while rec.bytes stays 0, the appendBuffer capture went dark —
+   the warm-up reports that fact so the field log can tell "player produced
+   nothing" apart from "capture is blind" without content-console access. */
+
+const WARMUP_TIMEOUT_MS = 15 * 1000; // a cold player's first segment must arrive well inside this
+const WARMUP_POLL_MS = 500;
+
+/** Warm an EMPTY capture up: muted play(), poll for appends. Resolves
+    { ok, bytes, maxBuffered } — `bytes` is what the capture holds once the
+    warm-up ends (0 on timeout), `maxBuffered` the furthest buffered end seen
+    (the blind-capture discriminator). A cancel throws ERR_CANCELED. */
+async function warmupCapture(entry, src, isCanceled, onTick) {
+	const video = entry && entry.el;
+	if (!video) return { ok: false, bytes: 0, maxBuffered: 0 };
+	let origMuted = false, wasPaused = true;
+	try { origMuted = !!video.muted; } catch { }
+	try { wasPaused = !!video.paused; } catch { }
+	console.log(`[video-dl content] warm-up starting: the capture has 0 bytes — driving muted play() and waiting for appends (up to ${WARMUP_TIMEOUT_MS}ms)`);
+	try {
+		video.muted = true; // muted autoplay is allowed without a gesture
+		const p = video.play();
+		if (p && p.catch) p.catch(() => { }); // a refusing element still gets its wait
+	} catch { /* no play(): the waits below still watch for appends */ }
+	let maxBuffered = 0;
+	try {
+		const deadline = Date.now() + WARMUP_TIMEOUT_MS;
+		while (Date.now() < deadline) {
+			if (isCanceled && isCanceled()) throw new Error(ERR_CANCELED);
+			const r = mseStore.get(src);
+			if (r && r.bytes > 0) {
+				console.log(`[video-dl content] warm-up captured ${r.bytes} bytes — continuing with the normal capture save`);
+				return { ok: true, bytes: r.bytes, maxBuffered };
+			}
+			const be = bufferedEnd(video);
+			if (be != null && be > maxBuffered) maxBuffered = be;
+			if (onTick) { try { onTick(); } catch { } /* progress must never kill the warm-up */ }
+			await sleep(WARMUP_POLL_MS);
+		}
+		console.warn(`[video-dl content] warm-up timed out with 0 bytes appended (buffered end reached ${maxBuffered > 0 ? maxBuffered.toFixed(1) + 's' : 'nothing'})`);
+	} catch (e) {
+		if (isCanceledError(e)) throw e;
+		console.warn('[video-dl content] warm-up failed:', (e && e.message) || e);
+	} finally {
+		try { video.muted = origMuted; if (wasPaused) video.pause(); } catch { }
+	}
+	const r = mseStore.get(src);
+	return { ok: !!(r && r.bytes > 0), bytes: (r && r.bytes) || 0, maxBuffered };
+}
+
 const newJobId = () =>
 	(typeof crypto !== 'undefined' && crypto.randomUUID)
 		? crypto.randomUUID()
@@ -1237,23 +1294,34 @@ async function performDownload(entry, opts) {
 	//    chrome.downloads funnel — folder, conflicts, save-as, history
 	//    and sound all apply), and stream the bytes back for an
 	//    audio-only / also-audio decode.
-	const rec = src.startsWith('blob:') ? mseStore.get(src) : undefined;
+	let rec = src.startsWith('blob:') ? mseStore.get(src) : undefined;
 	// The hook has seen this MediaSource (a SourceBuffer type arrived) but
 	// NOTHING has been appended yet — the player has not started buffering.
 	// A MediaSource blob: URL is not a fetchable resource: any fetch of it
 	// dies with a bare "Failed to fetch", so falling through to the rest of
-	// the strategy chain is pointless — fail here with the actionable
-	// message instead (the field's first-click-on-a-warm-page case).
+	// the strategy chain is pointless. But FAILING here asks the user to do
+	// what the extension can do itself: warm the capture up (muted play +
+	// wait for appends) FIRST, and only fail — with the actionable message —
+	// when even a driven player produced nothing. The thotsauce retry logs
+	// showed every attempt dying right here, before any merge/remux ran.
 	if (rec && rec.bytes === 0) {
-		// errCaptureEmpty SITE 1 of 2: types were seen but NO append was ever
-		// captured. Distinguish the field causes in the log: a player that has
-		// not started buffering yet vs a BLIND capture (the addSourceBuffer hook
-		// fired — mimeTypes are here — but appendBuffer capture went dark: the
-		// eporner prototype-replacement case fixed by 55fff2d). The hook's own
-		// console warns (unregistered-SourceBuffer drops, unrecognized chunks)
-		// ride in the PAGE console; this line rides in the content console.
-		console.warn(`[video-dl content] errCaptureEmpty site 1 (no append captured): type "${rec.mimeType}" seen, mimeTypes=[${(rec.mimeTypes || []).join(', ')}], slices=${(rec.slices || []).length}, bytes=0 — the player has not started buffering, or the appendBuffer capture is blind (check the page console for [video-dl hook] warnings)`);
-		throw new Error(L('errCaptureEmpty', 'The capture is empty — play the video briefly so the stream has data, then try again.'));
+		const w = await warmupCapture(entry, src, () => entry.cancelRequested, report);
+		if (w.ok) {
+			rec = mseStore.get(src) || rec; // the warm-up filled it — normal path below
+		} else {
+			// errCaptureEmpty SITE 1 of 2: types were seen but NO append was ever
+			// captured, even after a muted play() drive. Distinguish the field
+			// causes in the log: a player that produced no stream data at all vs
+			// a BLIND capture (the element BUFFERED — maxBuffered advanced — while
+			// rec.bytes stayed 0: the addSourceBuffer hook fired, mimeTypes are
+			// here, but appendBuffer capture went dark). `diag` rides the popup's
+			// failure response so the popup console alone can tell them apart.
+			const blind = w.maxBuffered > 0;
+			console.warn(`[video-dl content] errCaptureEmpty site 1 (no append captured after warm-up): type "${rec.mimeType}" seen, mimeTypes=[${(rec.mimeTypes || []).join(', ')}], slices=${(rec.slices || []).length}, bytes=0, bufferedReached=${w.maxBuffered.toFixed ? w.maxBuffered.toFixed(1) : w.maxBuffered}s — ${blind ? 'the element BUFFERED but nothing was captured: the appendBuffer capture is BLIND (check the page console for [video-dl hook] warnings)' : 'the driven player produced no stream data at all'}`);
+			const e = new Error(L('errCaptureEmpty', 'The capture is empty — play the video briefly so the stream has data, then try again.'));
+			e.diag = `site1 appended=0 bufferedReached=${w.maxBuffered.toFixed ? w.maxBuffered.toFixed(1) : w.maxBuffered}s mimeTypes=[${(rec.mimeTypes || []).join(', ')}] ${blind ? 'BLIND-CAPTURE' : 'NO-STREAM-DATA'}`;
+			throw e;
+		}
 	}
 	if (rec && rec.bytes > 0) {
 		console.log(`[video-dl content] strategy 1 (MediaSource capture, ${rec.bytes} bytes) for "${filename}"`);
@@ -1297,7 +1365,9 @@ async function performDownload(entry, opts) {
 			// console) — log the accounting here so the two sites can never be
 			// confused again in a field report.
 			console.warn(`[video-dl content] errCaptureEmpty site 2 (sealed capture is empty): rec.bytes=${fresh.bytes}, fileBytes=${fresh.fileBytes || 0}, slices=${(fresh.slices || []).length}, onDisk=${!!sealed.onDisk}, writeErrored=${!!fresh.writeErrored} — captured bytes never reached the ${sealed.onDisk ? 'capture FILE' : 'in-memory chunks'}`);
-			throw new Error(L('errCaptureEmpty', 'The capture is empty — play the video briefly so the stream has data, then try again.'));
+			const e = new Error(L('errCaptureEmpty', 'The capture is empty — play the video briefly so the stream has data, then try again.'));
+			e.diag = `site2 recBytes=${fresh.bytes} fileBytes=${fresh.fileBytes || 0} slices=${(fresh.slices || []).length} onDisk=${!!sealed.onDisk} writeErrored=${!!fresh.writeErrored}`;
+			throw e;
 		}
 		// The capture file is KEPT no matter what: a "download again"
 		// re-saves it without re-driving the player (a cancel or a
@@ -1575,7 +1645,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 		}
 		downloadVideo(msg.id, msg)
 			.then((extra) => sendResponse({ ok: true, ...(extra || {}) }))
-			.catch((e) => sendResponse({ ok: false, error: e.message || String(e) }));
+			// `diag` carries the English diagnostics of a failed capture
+			// (errCaptureEmpty site + counts) so the POPUP console alone —
+			// what field reports actually contain — can tell the failure
+			// modes apart without content-console access.
+			.catch((e) => sendResponse({ ok: false, error: e.message || String(e), diag: (e && e.diag) || undefined }));
 		return true; // async response
 	}
 

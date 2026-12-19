@@ -949,6 +949,42 @@ function makePages(A) {
 		})();
 		</script>`);
 
+	// The COLD-PLAYER capture case (the thotsauce retry field case): a player
+	// that appends NOTHING until playback starts — click download without ever
+	// playing and the capture is empty. The extension must drive it ITSELF:
+	// muted play() (no gesture needed) starts the 'play' event, which releases
+	// the appends, the warm-up sees bytes land, and the save completes WITHOUT
+	// any user interaction beyond the download click itself.
+	write('coldstart.html', 'Cold-player MSE page', `
+		<h1>MSE player that only appends once played</h1>
+		<video id="v1" controls muted width="360"></video>
+		<script>
+		(function () {
+			var v = document.getElementById('v1');
+			var urls = ['/mse/init.mp4', '/mse/seg-1.m4s', '/mse/seg-2.m4s'];
+			var started = false;
+			var ms = new MediaSource();
+			v.src = URL.createObjectURL(ms);
+			ms.addEventListener('sourceopen', function () {
+				try {
+					var sb = ms.addSourceBuffer('video/mp4;codecs=avc1.4d001f,mp4a.40.2');
+					v.addEventListener('play', function () {
+						if (started) return;
+						started = true;
+						var i = 0;
+						(function next() {
+							if (i >= urls.length) return;
+							fetch(urls[i++]).then(function (r) { return r.arrayBuffer(); })
+								.then(function (b) { try { sb.appendBuffer(b); } catch (e) {} })
+								.then(next)
+								.catch(function () {});
+						})();
+					});
+				} catch (e) { try { ms.addSourceBuffer('video/mp4'); } catch (e2) {} }
+			});
+		})();
+		</script>`);
+
 	// A manifest-as-src row: <video src> pointing straight at the .m3u8
 	// (kind 'url'). Its Content-Length is the PLAYLIST's bytes — the
 	// field's "incorrect filesize" report. The row must show NO size

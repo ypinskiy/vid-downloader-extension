@@ -53,8 +53,11 @@ test('a MediaSource with nothing appended fails cleanly, not with "Failed to fet
 	await waitForRows(popup, 1);
 	await new Promise((r) => setTimeout(r, 1500)); // let the hook's queued type post land (rec exists, 0 bytes)
 
+	// The failure now comes AFTER the warm-up drive runs (a muted play() and a
+	// ~15 s wait for appends that never come — the extension tries to capture
+	// itself before asking the user to play).
 	await clickDownload(popup, 0);
-	await waitForSettled(popup, 0, 30000);
+	await waitForSettled(popup, 0, 45000);
 	expect(await settledState(popup, 0)).toBe('error');
 
 	// The actionable message ("play the video briefly") — NOT the bare
@@ -64,4 +67,33 @@ test('a MediaSource with nothing appended fails cleanly, not with "Failed to fet
 
 	const saved = await collectDownloads(worker, downloads);
 	expect(saved.find((f) => f.state === 'complete'), 'nothing should be complete').toBeUndefined();
+});
+
+test('a cold player is DRIVEN: downloading without ever playing saves the capture (the thotsauce retry case)', async ({ openVideo, openPopup, worker, downloads }) => {
+	// The field case: every download attempt died with errCaptureEmpty because
+	// the user clicked download before the player started buffering — the
+	// extension failed and asked THEM to play. Now the warm-up drive plays it
+	// (muted, no gesture) and waits for the appends itself.
+	const videoPage = await openVideo('/pages/coldstart.html');
+	const popup = await openPopup(videoPage);
+	await waitForRows(popup, 1);
+	await new Promise((r) => setTimeout(r, 1500)); // let the hook's queued type post land (rec exists, 0 bytes)
+
+	// Nothing has been appended — and NOTHING may play until the warm-up drives it.
+	const started = await videoPage.evaluate(() => document.getElementById('v1').paused);
+	expect(started, 'the fixture must start out unplayed').toBe(true);
+
+	await clickDownload(popup, 0);
+	await waitForSettled(popup, 0, 60000); // warm-up (<=15 s) + capture + save
+	expect(await settledState(popup, 0)).toBe('done');
+
+	const saved = await collectDownloads(worker, downloads);
+	const vid = saved.find((f) => /\.mp4$/i.test(f.name));
+	expect(vid, 'expected the .mp4 -> ' + JSON.stringify(saved)).toBeTruthy();
+	// The byte-exact capture (init + both segments): these bytes can only exist
+	// if the warm-up's muted play() released the player's appends.
+	const expected = Buffer.concat(['init.mp4', 'seg-1.m4s', 'seg-2.m4s']
+		.map((n) => fs.readFileSync(path.join(paths.assetsDir, 'mse', n))));
+	expect(fs.readFileSync(vid.path).equals(expected),
+		'the save must be the capture the warm-up released').toBe(true);
 });
