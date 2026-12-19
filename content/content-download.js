@@ -105,6 +105,16 @@ const FULL_CAPTURE_TIMEOUT_MS = 60 * 1000; // idle cap: give up after a minute W
 const FULL_CAPTURE_HARD_CAP_MS = 15 * 60 * 1000; // absolute cap — a steadily appending player can run for minutes (a 74-minute video), but never forever
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Coverage vocabulary for the drive. A scrubbed player's buffer is a set of
+// DISJOINT ranges with holes (the field round-4 file: [0,2] + [10,14] +
+// [16,20] — everything a seek left unfetched). Gaps ≤ HOLE_MIN_S are NOT
+// chased: MSE audio/video ranges stagger at segment boundaries, so small
+// transient gaps can be unfillable range-alignment noise rather than missing
+// content. It stays SMALL (a capture loses every byte it never appended —
+// the 3.5 s timeline with a 1.5 s tail hole MUST still drive to fill it).
+const HOLE_MIN_S = 0.75;
+const RANGE_MERGE_TOL_S = 0.4;
+
 function bufferedEnd(video) {
 	try {
 		const b = video.buffered;
@@ -114,23 +124,78 @@ function bufferedEnd(video) {
 	} catch { return null; }
 }
 
-function bufferedCovers(video, duration) {
+/** video.buffered as sorted, merged ranges (overlaps and near-adjacent
+    ranges — MSE segment staggering — count as one contiguous region). */
+function mergedBufferRanges(video) {
 	try {
 		const b = video.buffered;
-		if (!b || !b.length) return false;
-		if (b.start(0) > 1) return false; // a gap at the start: not the whole file
-		return b.end(b.length - 1) >= duration - 1;
-	} catch { return false; }
+		if (!b || !b.length) return [];
+		const out = [{ start: b.start(0), end: b.end(0) }];
+		for (let i = 1; i < b.length; i++) {
+			const s = b.start(i), e = b.end(i);
+			const last = out[out.length - 1];
+			if (s <= last.end + RANGE_MERGE_TOL_S) last.end = Math.max(last.end, e);
+			else out.push({ start: s, end: e });
+		}
+		return out;
+	} catch { return []; }
 }
 
-/** Drive `entry`'s player through the remaining timeline. Resolves
-    true when the buffer covers the whole duration. `isCanceled()` is
-    polled each step (a cancel during the drive aborts the download).
-    `onTick` (optional) is called each loop pass — the download path
-    uses it to report the growing capture as progress. Live streams
-    (no finite duration) are not driven — there is no "rest" to capture.
-    The idle cap restarts on every buffer advance (a long video's drive
-    runs for minutes); the stall limit scales with the timeline. */
+/** The timeline regions [0,duration] the buffer does NOT cover (>HOLE_MIN_S):
+    in front of the first range, between ranges, and past the last one. */
+function timelineHoles(video, duration) {
+	const rs = mergedBufferRanges(video);
+	if (!rs.length) return [{ start: 0, end: duration }];
+	const holes = [];
+	if (rs[0].start > HOLE_MIN_S) holes.push({ start: 0, end: rs[0].start });
+	for (let i = 1; i < rs.length; i++) {
+		if (rs[i].start - rs[i - 1].end > HOLE_MIN_S) holes.push({ start: rs[i - 1].end, end: rs[i].start });
+	}
+	const tail = duration - rs[rs.length - 1].end;
+	if (tail > HOLE_MIN_S) holes.push({ start: rs[rs.length - 1].end, end: duration });
+	return holes;
+}
+
+/** Seconds of [0,duration] the buffer covers — the drive's progress metric
+    (bufferedEnd alone cannot see a hole behind the edge). */
+function coveredArea(video, duration) {
+	let a = 0;
+	for (const r of mergedBufferRanges(video)) {
+		a += Math.max(0, Math.min(r.end, duration) - Math.max(r.start, 0));
+	}
+	return a;
+}
+
+function bufferedCovers(video, duration) {
+	// GAP-AWARE: start(0)=0 with end=timeline-end can still hide a MIDDLE hole
+	// (the old check read that as "covered" — the field round-3 lesson), and a
+	// scrubbed player's buffer often does not start at 0 either (round 4).
+	const rs = mergedBufferRanges(video);
+	if (!rs.length) return false;
+	if (rs[0].start > 1) return false;
+	if (rs[rs.length - 1].end < duration - 1) return false;
+	for (let i = 1; i < rs.length; i++) {
+		if (rs[i].start - rs[i - 1].end > HOLE_MIN_S) return false;
+	}
+	return true;
+}
+
+/** Drive `entry`'s player until its MediaSource buffer covers the WHOLE
+    timeline — HOLE-DRIVEN: every pass finds the largest uncovered region of
+    [0,duration] (a scrubbed player's buffer is disjoint ranges: holes in
+    front of, between, and past them), seeks near that hole's start, and STAYS
+    there until it fills or the fetch stalls. Aiming near the start works
+    because fetches are segment-granular — a player fetching around its
+    playhead backfills to the segment boundary just before — and the fast
+    muted playback then moves FORWARD contiguously from there. The drive
+    NEVER blind-hops forward into unbuffered territory with more content
+    behind it (a real player cancels in-flight fetches on seek, so every
+    skipped region stays a hole: field rounds 3 AND 4). Resolves true when
+    the buffer covers the whole duration. `isCanceled()` is polled each step
+    (a cancel aborts the download); `onTick` reports the growing capture.
+    Live streams (no finite duration) are not driven. The idle cap restarts
+    on covered-area growth; a dead player is abandoned after a bounded
+    no-growth window. */
 async function driveFullCapture(entry, isCanceled, onTick) {
 	const video = entry.el;
 	if (!video) return false;
@@ -167,51 +232,51 @@ async function driveFullCapture(entry, isCanceled, onTick) {
 	const DEAD_PLAYER_MS = 8000;
 	let stalled = 0;
 	let stallSince = null;
-	let lastEnd = -1;
+	let lastArea = -1;
 	try {
 		while (Date.now() < deadline && Date.now() < hardDeadline) {
 			if (isCanceled && isCanceled()) throw new Error(ERR_CANCELED);
 			if (bufferedCovers(video, duration)) break;
-			const end = bufferedEnd(video);
-			const from = end == null ? 0 : Math.min(end, duration - 0.5);
-			// Resume playback AT the buffered edge — never seek FORWARD into
-			// unbuffered territory: a forward hop skips the region between the
-			// old and new playhead, and nothing backfills it (a real site
-			// player fetches around its playhead and cancels in-flight fetches
-			// on seek — the field round-3 file had 47+ such holes, the video
-			// stopped 35 min in). The tiny BACKWARD nudge still fires
-			// 'seeking' for players that only fetch in response to seeks (the
-			// lazy-append shape) while keeping playback contiguous. `covered`
-			// alone never proves coverage: a hole in the MIDDLE still reports
-			// start(0)=0 / end=timeline-end — what forces the middle is that
-			// the playhead only ever MOVES THROUGH contiguous data.
-			try {
-				const back = Math.max(0, from - 0.05);
-				if (Math.abs(video.currentTime - back) < 0.03) video.currentTime = back + 0.08;
-				else video.currentTime = back;
-			} catch { }
-			// Gated chase: wait for the buffer to advance past the edge
-			// before the next pass re-arms playback there (the playhead must
-			// not stall at a dead end while nothing fetches). Bounded: a
-			// player that stalls is left to the outer stall logic below.
-			const hopDeadline = Date.now() + 15000;
-			let lastWaitEnd = bufferedEnd(video);
+			const holes = timelineHoles(video, duration);
+			if (!holes.length) break; // not covered but no >tolerance gap: nothing left to aim at
+			// Fill the LARGEST hole first — it is the biggest playhead jump in the
+			// saved file. AIM: prefer resuming playback just INSIDE the buffer,
+			// right before the hole (a range ending at/near h.start) — playback
+			// then drives the fill around the playhead, the proven-fast shape.
+			// Only jump inside an UNREACHABLE hole (no buffered neighbor behind it
+			// — the [0,10) start-hole case) when there is no buffer to resume from.
+			const h = holes.reduce((a, b) => ((b.end - b.start) > (a.end - a.start) ? b : a));
+			let left = null;
+			for (const r of mergedBufferRanges(video)) {
+				if (r.end <= h.start + 0.2 && r.end >= h.start - 1.5 && (!left || r.end > left.end)) left = r;
+			}
+			const aim = left ? Math.max(0, left.end - 0.3)
+				: Math.min(duration - 0.5, h.start + 0.5);
+			console.log(`[video-dl content] drive pass: ${holes.length} hole(s), aiming ${aim.toFixed(1)} for hole ${h.start.toFixed(1)}-${h.end.toFixed(1)} (area ${coveredArea(video, duration).toFixed(1)}/${duration.toFixed(1)})`);
+			try { if (Math.abs(video.currentTime - aim) > 0.2) video.currentTime = aim; else video.currentTime = aim + 0.35; } catch { }
+			// HOLE WAIT — stay on this hole until it FILLS or the fetch STALLS.
+			// Re-seeking every pass would cancel a real player's in-flight
+			// fetches and the hole would never fill (the field round-3 thrash).
+			const waitDeadline = Date.now() + 30000;
 			let grewAt = Date.now();
-			while (Date.now() < hopDeadline) {
+			let lastWaitArea = coveredArea(video, duration);
+			while (Date.now() < waitDeadline) {
 				if (isCanceled && isCanceled()) throw new Error(ERR_CANCELED);
-				const be = bufferedEnd(video);
-				if (be != null && be >= from + 0.4) break;
-				if (be != null && (lastWaitEnd == null || be > lastWaitEnd + 0.2)) { lastWaitEnd = be; grewAt = Date.now(); }
-				else if (Date.now() - grewAt > 6000) break; // stalled — the outer stall logic decides
+				const still = timelineHoles(video, duration)
+					.some((x) => x.end > h.start + 0.5 && x.start < Math.min(h.end, duration) - 0.5);
+				if (!still) break;
+				const a2 = coveredArea(video, duration);
+				if (a2 > lastWaitArea + 0.3) { lastWaitArea = a2; grewAt = Date.now(); }
+				else if (Date.now() - grewAt > 6000) break; // the fetch stalled — the outer logic decides
 				if (onTick) { try { onTick(); } catch { } }
 				await sleep(250);
 			}
-			const now = bufferedEnd(video);
-			if (now == null || now - lastEnd < 0.5) {
+			const nowArea = coveredArea(video, duration);
+			if (nowArea - lastArea < 0.5) {
 				stalled++;
 				if (stallSince == null) stallSince = Date.now();
 				if (Date.now() - stallSince > DEAD_PLAYER_MS) {
-					console.log(`[video-dl content] full-capture drive: no buffer growth for ${Math.round((Date.now() - stallSince) / 1000)}s — the player is not fetching, stopping at ${now == null ? '?' : now.toFixed(1)}s of ${duration.toFixed(1)}s`);
+					console.log(`[video-dl content] full-capture drive: no growth for ${Math.round((Date.now() - stallSince) / 1000)}s — the player is not fetching, stopping at ${nowArea.toFixed(1)}s covered of ${duration.toFixed(1)}s`);
 					break;
 				}
 			} else {
@@ -219,7 +284,7 @@ async function driveFullCapture(entry, isCanceled, onTick) {
 				stallSince = null;
 				deadline = Date.now() + FULL_CAPTURE_TIMEOUT_MS; // progress: restart the idle cap
 			}
-			lastEnd = now == null ? lastEnd : now;
+			lastArea = nowArea;
 			if (onTick) { try { onTick(); } catch { } // progress reporting must never kill the drive
 			}
 		}
@@ -1462,9 +1527,15 @@ async function performDownload(entry, opts) {
 		const saved = await saveCaptured(fresh, sealed, mime, filename, entry, audioOnly, alsoAudio);
 		if (saved && typeof saved === 'object') {
 			const be = bufferedEnd(video);
+			// The merged buffer RANGES ride along too: "NOT-covered" alone cannot
+			// tell a start hole from a middle one (the round-4 log could not —
+			// bufferedEnd==durKnown only became diagnosable with this analysis).
+			const rs = mergedBufferRanges(video);
+			const rsStr = rs.slice(0, 6).map((r) => r.start.toFixed(0) + '-' + r.end.toFixed(0)).join(',');
 			saved.diag = `capture bytes=${fresh.bytes} slices=${(fresh.slices || []).length}`
 				+ ` durKnown=${Number.isFinite(video.duration) ? video.duration.toFixed(1) : 'no'}`
-				+ ` bufferedEnd=${be == null ? '?' : be.toFixed(1)}s drive=${driveInfo}`;
+				+ ` bufferedEnd=${be == null ? '?' : be.toFixed(1)}s ranges=[${rsStr}${rs.length > 6 ? ',+' + (rs.length - 6) : ''}]`
+				+ ` covered=${coveredArea(video, Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0).toFixed(1)}s drive=${driveInfo}`;
 		}
 		return saved;
 	}

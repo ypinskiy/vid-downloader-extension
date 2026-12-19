@@ -1050,10 +1050,15 @@ function makePages(A) {
 				if (pendingGen >= 0 && pendingGen === gen) return; // one fetch in flight for this generation
 				var t = v.currentTime || 0;
 				var idx = Math.max(0, Math.min(count - 1, Math.floor(t)));
-				// The segment under the playhead plus ONE look-ahead: a player fetches
-				// around its playhead — nothing BEHIND it. A downloader that skipped
-				// regions forward leaves them unfetchable (the field file's holes).
-				for (var k = idx; k <= Math.min(count - 1, idx + 1); k++) {
+				// The segment under the playhead plus a LOOK-AHEAD window: a real
+				// player buffers several seconds around its playhead — nothing
+				// BEHIND it. A +1-only window starves fast playback (the element
+				// pins at the buffered edge in a waiting↔playing loop, readyState 2,
+				// and the chain only advances one segment per external seek). A
+				// downloader that skipped regions FORWARD still leaves them unfetchable
+				// (the field file's holes) — the window never reaches behind the
+				// playhead, which is the property this fixture exists to pin.
+				for (var k = idx; k <= Math.min(count - 1, idx + 6); k++) {
 					if (!appended[k]) { fetchSeg(k); return; }
 				}
 			}
@@ -1084,6 +1089,12 @@ function makePages(A) {
 						try { ms.duration = timeline; } catch (e) {}
 						sb.addEventListener('updateend', fill);
 						v.addEventListener('timeupdate', fill);
+						// A real player POLLS ahead of its playhead in a loop — an
+						// event-only chain deadlocks under underrun (fetch window full,
+						// playhead pinned at the buffered edge: timeupdate stops firing
+						// and nothing re-arms fill until an external seek). The poll keeps
+						// the fetch chain alive exactly like hls.js's buffer keeper.
+						setInterval(fill, 700);
 						// A real player cancels in-flight fetches on seek AND restarts fetching
 						// around the new playhead (without the fill() the buffer would deadlock
 						// at an underrun: no append completes, playback stalls, no timeupdate).
@@ -1100,6 +1111,120 @@ function makePages(A) {
 								sb.addEventListener('updateend', function onInit() {
 									sb.removeEventListener('updateend', onInit);
 									fill();
+								});
+							})
+							.catch(function () { if (pendingGen === myGen) pendingGen = -1; });
+					});
+				});
+			}).catch(function () {});
+		})();
+		</script>`);
+
+	// The SCRUBBED player (the field round-4 "playhead jumps minutes ahead" case):
+	// the SAME player model as seekhole.html, but the user scrubbed before
+	// clicking download — the page's prefix appends only a MIDDLE SLICE of the
+	// stream (segments 10-13 and 16-19), so the buffer has holes BOTH in front
+	// of and behind its end. The old drive filled only FORWARD from the buffered
+	// end and never backfilled: the save lost [0, 10 s) plus every middle gap.
+	// Reuses the seekhole/ media assets (no new generation).
+	write('scrubbed.html', 'Scrubbed MSE player page', `
+		<h1>MSE player — user scrubbed before download</h1>
+		<video id="v1" controls muted width="360"></video>
+		<script>
+		(function () {
+			var v = document.getElementById('v1');
+			var appended = {};
+			var gen = 0;            // bump on every seek: in-flight fetches of older gens are discarded
+			var pendingGen = -1;    // the generation whose fetch is in flight (if any)
+			var sb = null;
+			var count = 0, timeline = 0;
+			var prefixDone = false;
+			function whenIdle(fn) {
+				if (document.readyState === 'loading') {
+					document.addEventListener('DOMContentLoaded', function () { setTimeout(fn, 500); });
+				} else { setTimeout(fn, 500); }
+			}
+			function fill() {
+				if (!sb || sb.updating) return;
+				if (!prefixDone) return; // the scrubbed prefix owns the SourceBuffer until it finishes
+				if (pendingGen >= 0 && pendingGen === gen) return; // one fetch in flight for this generation
+				var t = v.currentTime || 0;
+				var idx = Math.max(0, Math.min(count - 1, Math.floor(t)));
+				// The segment under the playhead plus a LOOK-AHEAD window: a real
+				// player buffers many seconds around its playhead — nothing BEHIND
+				// it. (A +1-only window deadlocks under underrun: with the window
+				// full, timeupdate stops firing once the element stalls, so no
+				// event ever re-arms fill and the chain dies until an external
+				// seek — measured at ~6.3 s per segment during the drive.)
+				for (var k = idx; k <= Math.min(count - 1, idx + 6); k++) {
+					if (!appended[k]) { fetchSeg(k); return; }
+				}
+			}
+			function fetchSeg(k) {
+				var myGen = gen;
+				pendingGen = myGen;
+				fetch('/seekhole/seg-' + k + '.m4s')
+					.then(function (r) { return r.arrayBuffer(); })
+					.then(function (b) {
+						if (pendingGen === myGen) pendingGen = -1;
+						if (myGen !== gen) return; // the seek cancelled this fetch — discard it
+						appended[k] = true;
+						try { sb.appendBuffer(b); } catch (e) {}
+					})
+					.catch(function () { if (pendingGen === myGen) pendingGen = -1; });
+			}
+			// (No artificial network delay here: in a HIDDEN headless page the
+			// fill chain's timers get throttled to ~seconds per segment and the
+			// drive cannot finish inside any sane timeout. The seek-cancel
+			// semantics this fixture exists for are timer-independent.)
+			// The scrubbed prefix: a middle slice only — [0,10) and every gap between
+			// and past the slice stay missing until a drive backfills them.
+			var prefix = [10, 11, 12, 13, 16, 17, 18, 19];
+			function loadPrefix(i) {
+				if (i >= prefix.length) {
+					prefixDone = true;
+					document.documentElement.dataset.scrubbedReady = '1';
+					return;
+				}
+				var k = prefix[i];
+				var myGen = gen;
+				pendingGen = myGen;
+				fetch('/seekhole/seg-' + k + '.m4s')
+					.then(function (r) { return r.arrayBuffer(); })
+					.then(function (b) {
+						if (pendingGen === myGen) pendingGen = -1;
+						appended[k] = true;
+						try { sb.appendBuffer(b); } catch (e) {}
+						sb.addEventListener('updateend', function once() {
+							sb.removeEventListener('updateend', once);
+							loadPrefix(i + 1);
+						});
+					})
+					.catch(function () { if (pendingGen === myGen) pendingGen = -1; loadPrefix(i + 1); });
+			}
+			fetch('/seekhole/info.json').then(function (r) { return r.json(); }).then(function (info) {
+				count = info.count; timeline = info.duration;
+				whenIdle(function () {
+					var ms = new MediaSource();
+					v.src = URL.createObjectURL(ms);
+					ms.addEventListener('sourceopen', function () {
+						try { sb = ms.addSourceBuffer('video/mp4;codecs=avc1.4d001f,mp4a.40.2'); }
+						catch (e) { try { sb = ms.addSourceBuffer('video/mp4'); } catch (e2) {} }
+						try { ms.duration = timeline; } catch (e) {}
+						sb.addEventListener('updateend', fill);
+						v.addEventListener('timeupdate', fill);
+						// A real player cancels in-flight fetches on seek AND restarts
+						// fetching around the new playhead.
+						v.addEventListener('seeking', function () { gen++; fill(); });
+						var myGen = gen;
+						pendingGen = myGen;
+						fetch('/seekhole/init.mp4').then(function (r) { return r.arrayBuffer(); })
+							.then(function (b) {
+								if (pendingGen === myGen) pendingGen = -1;
+								try { sb.appendBuffer(b); } catch (e) {}
+								sb.addEventListener('updateend', function onInit() {
+									sb.removeEventListener('updateend', onInit);
+									loadPrefix(0);
 								});
 							})
 							.catch(function () { if (pendingGen === myGen) pendingGen = -1; });
