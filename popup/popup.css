@@ -566,6 +566,19 @@ button {
 	text-overflow: ellipsis;
 }
 
+/* The row's error line: a failed download shows its reason visibly here
+   (not only as the button's tooltip). Full-width like the other row lines;
+   danger-text marks the error state (DESIGN.md: danger = cancel/error).
+   Long aggregated failure messages wrap (overflow-wrap) — a truncated
+   reason would defeat the point of showing it. */
+.row-error {
+	flex-basis: 100%;
+	font-size: 11px;
+	line-height: 1.4;
+	color: var(--danger-text);
+	overflow-wrap: anywhere;
+}
+
 /* ---------------- download history ----------------
    The 🕘 button in the header swaps the video list for this view:
    a header row (title + search box + Clear / Back), then one line per

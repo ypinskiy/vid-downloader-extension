@@ -249,6 +249,33 @@ export function startServer({ assetsDir, stateFile, port = 0 }) {
 			}
 			if (u.pathname === '/gone') return send(404, 'Not Found', { 'Content-Type': 'text/plain' });
 
+			// CLOUDFLARE INTERACTIVE CHALLENGE: answers the way Cloudflare's
+			// "Just a moment..." gate does — a 403 carrying cf-mitigated:
+			// challenge plus the interstitial body. No request-shaping can
+			// pass it (a fetch() cannot execute the challenge's JavaScript),
+			// so the download must settle with the plain-language
+			// ERR_CLOUDFLARE_CHALLENGE message instead of a cryptic
+			// "HTTP 403" (36-cloudflare-challenge). Hits are logged under
+			// d='cloudflare' like the other gates.
+			if (u.pathname.startsWith('/cloudflare/')) {
+				logGateHit(stateFile, {
+					d: 'cloudflare',
+					p: u.pathname,
+					ref: !!req.headers.referer,
+					tok: false,
+					status: 403,
+				});
+				res.writeHead(403, {
+					'Access-Control-Allow-Origin': '*',
+					'Content-Type': 'text/html; charset=UTF-8',
+					'server': 'cloudflare',
+					'cf-ray': '8f3a1c2d4e5f6070-DUB',
+					'cf-mitigated': 'challenge',
+				});
+				return res.end('<!doctype html><html><head><title>Just a moment...</title></head>'
+					+ '<body><h1>www.example.com</h1><p>Checking your browser before accessing this site...</p></body></html>');
+			}
+
 			// Token-admission endpoints (the 26-token-expiry accumulation
 			// test): a fake admission JWT minted with a short `exp`, a
 			// manifest gated on it, an fMP4 init, and segments that

@@ -884,6 +884,15 @@ function makePages(A) {
 		<h1>Server that refuses (403)</h1>
 		<video id="v1" controls preload="none" src="/denied" width="360"></video>`);
 
+	// The Cloudflare interactive-challenge gate (the server's /cloudflare/
+	// endpoint answers 403 + cf-mitigated: challenge): a gate no request-
+	// shaping can pass, so the row must show the plain-language explanation
+	// instead of a cryptic HTTP 403 (36-cloudflare-challenge).
+	// preload="none" keeps the PLAYER from hitting the gate itself.
+	write('cloudflare.html', 'Cloudflare-protected video', `
+		<h1>Cloudflare-protected video</h1>
+		<video id="v1" controls preload="none" src="/cloudflare/video.mp4" width="360"></video>`);
+
 	// The "short-lived admission token expired mid-download" case: the HLS
 	// stream's SEGMENT urls route through the server's counter-gated /expire
 	// endpoint. preload="none" keeps the PLAYER from fetching the segments

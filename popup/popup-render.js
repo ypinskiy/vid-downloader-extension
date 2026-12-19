@@ -37,7 +37,12 @@ function renderList(videos, filteredCount = 0) {
 		prevStates.set(`${old.dataset.frameId}:${old.dataset.vidId}`, {
 			state: old.dataset.state || '',
 			initiated: !!old.dataset.initiated,
-			title: (btn && btn.title) || ''
+			title: (btn && btn.title) || '',
+			// The Cloudflare marker rides the row's dataset (applyStatusToButton
+			// sets it): the button title carries the TRANSLATED text, which would
+			// lose the raw code — without this a re-rendered Cloudflare row would
+			// wrongly offer Retry again.
+			cf: old.dataset.cf === '1'
 		});
 	}
 	list.innerHTML = '';
@@ -79,7 +84,14 @@ function renderList(videos, filteredCount = 0) {
 			if (btn) {
 				// The settled title (filename / error text) lived on the old
 				// button — carry it so a done/error row keeps its tooltip.
-				applyStatusToButton(btn, { state: snap.state, filename: snap.title, error: snap.title });
+				// A Cloudflare row restores the RAW code (from the dataset
+				// marker), not the translated title — otherwise the restored
+				// button would offer a Retry that can never succeed.
+				applyStatusToButton(btn, {
+					state: snap.state,
+					filename: snap.title,
+					error: snap.cf ? ERR_CLOUDFLARE_CHALLENGE : snap.title,
+				});
 			}
 		}
 	}
@@ -622,10 +634,17 @@ function makeRow(video) {
 	main.className = 'row-main';
 	main.append(head, controls, action);
 
+	// The row's error line (see applyStatusToButton): a failed download
+	// shows its reason HERE, visibly — a button tooltip alone stayed hidden
+	// until hovered. Hidden in every non-error state.
+	const rowError = document.createElement('div');
+	rowError.className = 'row-error';
+	rowError.hidden = true;
+
 	// Simple mode (showAdvanced off): no select checkbox and no rename
 	// editor — the row is thumbnail, title (+ length badge), the
 	// download/pause/cancel line and the progress bar.
-	const children = [selCb, thumb, main, renameWrap, progressMeta, progress].filter(Boolean);
+	const children = [selCb, thumb, main, rowError, renameWrap, progressMeta, progress].filter(Boolean);
 	li.append(...children);
 	applyStatusToButton(btn, video.status);
 	if (video.status && video.status.state === 'downloading') {
@@ -730,6 +749,19 @@ function audioModeFor(btn) {
 	return saveModeFor(btn) === 'audio';
 }
 
+/** The error text a user should SEE (the row's error line and the button's
+    title): most errors are already prose in the user's language (thrown
+    through t()/L()), but a few are machine codes that never are — translate
+    those here (the same ERR_CANCELED/'no-host-permission' principle: the
+    code crosses realms as plain text; the UI layer turns it into prose). */
+function errorDisplayText(err) {
+	const raw = String(err || '');
+	if (raw === ERR_CLOUDFLARE_CHALLENGE) {
+		return L('errCloudflareChallenge', 'This site is protected by Cloudflare\'s browser check, which the extension can\'t complete automatically, so this video can\'t be downloaded.');
+	}
+	return raw;
+}
+
 /** Set the download button from the video's stored status. The status
     lives in the content script's in-memory state, so a download that is
     still running (or finished / failed) while the popup was closed is
@@ -739,9 +771,20 @@ function applyStatusToButton(btn, status) {
 	const row = (btn.closest && btn.closest('.row')) || null;
 	// The pause/resume handle belongs to in-flight rows only.
 	const pauseBtn = row && row.querySelector ? row.querySelector('.pause-toggle') : null;
+	// The row's error line (below the content): EVERY failure shows its
+	// reason visibly — a tooltip alone hid it until hovered. Filled in the
+	// error branch, hidden in every other state (a retry clears it).
+	const errEl = row && row.querySelector ? row.querySelector('.row-error') : null;
+	if (errEl) {
+		errEl.hidden = true;
+		errEl.textContent = '';
+	}
 	btn.classList.remove('done', 'error', 'cancel');
 	btn.disabled = false;
 	btn.title = '';
+	// The Cloudflare marker is re-evaluated in the error branch below; clear
+	// it on every other transition so a stale marker cannot resurrect it.
+	if (row && row.dataset) row.dataset.cf = '';
 	// The mode (video / audio / video+audio) decides the up-front label.
 	btn.textContent = idleButtonLabel(btn);
 	if (pauseBtn) {
@@ -770,9 +813,30 @@ function applyStatusToButton(btn, status) {
 		btn.classList.add('done');
 		btn.title = st.filename || '';
 	} else if (st.state === 'error') {
-		btn.textContent = L('popRetry', 'Retry');
 		btn.classList.add('error');
-		btn.title = st.error || '';
+		// The error text is shown in TWO places: the row's error line (visible
+		// without hovering) and the button's title. Machine codes (a
+		// Cloudflare challenge) are translated here — never shown raw.
+		const msg = errorDisplayText(st.error);
+		btn.title = msg;
+		if (errEl && msg) {
+			errEl.textContent = msg;
+			errEl.hidden = false;
+		}
+		if (st.error === ERR_CLOUDFLARE_CHALLENGE) {
+			// Cloudflare's INTERACTIVE challenge: no retry can EVER pass it
+			// (a fetch() cannot execute the challenge's JavaScript), so an
+			// enabled Retry button would be a promise the product cannot
+			// keep — the button becomes a disabled "Failed" label instead.
+			btn.textContent = L('popFailed', 'Failed');
+			btn.disabled = true;
+			// The marker survives a list re-render (renderList's snapshot
+			// restores the raw code from it — the title alone is translated).
+			if (row && row.dataset) row.dataset.cf = '1';
+		} else {
+			if (row && row.dataset) row.dataset.cf = '';
+			btn.textContent = L('popRetry', 'Retry');
+		}
 	}
 	// Row-level state: the cancel settle guard reads it (see
 	// cancelDownload) so a late "done" always wins over a local "canceled".

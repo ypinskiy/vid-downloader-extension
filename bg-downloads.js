@@ -31,6 +31,11 @@ function isCancelMessage(e) {
 function describeError(error) {
 	const raw = String((error && error.message) || error || '').trim();
 	const F = (s) => s[0].toUpperCase() + s.slice(1);
+	// Cloudflare's interactive browser check: a specific gate no header/cookie
+	// retry can pass — say so plainly instead of the generic "server refused".
+	if (raw === ERR_CLOUDFLARE_CHALLENGE) {
+		return T('errCloudflareChallenge', 'This site is protected by Cloudflare\'s browser check, which the extension can\'t complete automatically, so this video can\'t be downloaded.');
+	}
 	// Chrome downloads API error codes (bare, or embedded in a sentence).
 	// The messages are translated (T); the English text is the fallback.
 	const codes = {

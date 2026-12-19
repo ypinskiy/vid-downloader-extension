@@ -45,6 +45,17 @@ const T = (key, fallback, subs) => {
    English; the UI layer translates what it shows. */
 const ERR_CANCELED = 'Download was canceled.';
 
+/* Cloudflare's INTERACTIVE browser check answered the download request (the
+   "Just a moment..." page, cf-mitigated: challenge). Same category as
+   ERR_CANCELED / 'no-host-permission': a machine-consumed code that stays
+   English as it crosses realms — the UI layer (the popup row and the failure
+   notification) is what translates it into the plain-language explanation.
+   It is distinct from a plain 403: an interactive challenge is satisfied only
+   by executing its JavaScript, so no Referer/Origin/cookie injection can pass
+   it and the download is not salvageable by any strategy — the user must be
+   told so plainly instead of seeing a bare "HTTP 403". */
+const ERR_CLOUDFLARE_CHALLENGE = 'ERR_CLOUDFLARE_CHALLENGE';
+
 const ICON_ON = {
 	16: 'icons/icon-on-16.png', 32: 'icons/icon-on-32.png',
 	48: 'icons/icon-on-48.png', 128: 'icons/icon-on-128.png',

@@ -1643,15 +1643,32 @@ async function nextDnrRuleId() {
     Referer rule matches the ORIGINAL url only — the redirected request
     would carry no injected Referer. Diagnostics must never break the
     download: everything is wrapped and failures are swallowed. */
-async function logRefusalDiagnostics(res, label, readBody) {
+/** True when a refused response is Cloudflare's INTERACTIVE browser check —
+    the "Just a moment..." page a real browser passes by executing the
+    challenge's JavaScript. cf-mitigated is Cloudflare's own "which feature
+    mitigated this" marker; a value containing "challenge" is the interactive
+    check. This is NOT a plain 403: no Referer/Origin/cookie injection
+    satisfies it, because the blocker is the un-executed challenge, not a
+    request header. Detecting it lets the UI say so plainly instead of showing
+    a bare "HTTP 403" the user cannot act on. */
+function cloudflareChallengeFromHeaders(res) {
 	try {
-		if (!res || !res.headers) return;
+		if (!res || !res.headers) return false;
+		return /challenge/i.test(String(res.headers.get('cf-mitigated') || ''));
+	} catch { return false; }
+}
+
+async function logRefusalDiagnostics(res, label, readBody) {
+	let cfChallenge = false;
+	try {
+		if (!res || !res.headers) return false;
 		const bits = [];
 		const server = res.headers.get('server'); if (server) bits.push(`server=${server}`);
 		// Cloudflare edge + mitigation markers: cf-ray identifies the edge,
 		// cf-mitigated (e.g. "challenge") says WHICH Cloudflare feature answered.
 		const ray = res.headers.get('cf-ray'); if (ray) bits.push(`cf-ray=${ray}`);
-		const mitigated = res.headers.get('cf-mitigated'); if (mitigated) bits.push(`cf-mitigated=${mitigated}`);
+		const mitigated = res.headers.get('cf-mitigated');
+		if (mitigated) { bits.push(`cf-mitigated=${mitigated}`); if (/challenge/i.test(mitigated)) cfChallenge = true; }
 		const via = res.headers.get('via'); if (via) bits.push(`via=${via}`);
 		const wa = res.headers.get('www-authenticate'); if (wa) bits.push(`www-authenticate=${wa}`);
 		const allow = res.headers.get('allow'); if (allow) bits.push(`allow=${allow}`);
@@ -1669,12 +1686,16 @@ async function logRefusalDiagnostics(res, label, readBody) {
 					console.warn(`[video-dl bg] ${label} body skipped (content-length ${len})`);
 				} else {
 					const text = String(await res.text()).replace(/\s+/g, ' ');
+					// The interactive-challenge body markers — the backup for a
+					// challenge served WITHOUT the cf-mitigated header.
+					if (/just a moment|cf-chl|challenge-platform|turnstile|checking your browser|cf-browser-verification/i.test(text)) cfChallenge = true;
 					const m = /(?:error\s*(\d{3,4})|cf-error-code[^>]*?value="(\d{3,4})")/i.exec(text);
 					console.warn(`[video-dl bg] ${label} body${m ? ` (Cloudflare Error ${m[1] || m[2]})` : ''}: ${text.slice(0, 400)}`);
 				}
 			} catch { /* body unreadable */ }
 		}
 	} catch { /* diagnostics must never break the download */ }
+	return cfChallenge;
 }
 
 /** The page's cookies for url, as chrome.cookies records them. Read via the
@@ -1895,7 +1916,20 @@ async function backgroundFetchOnce(url, filename, report, audioOnly, alsoAudio, 
 		// headers + any redirect. Without this the only clue in the log was
 		// the caller's generic "Fetch failed: HTTP n". Skipped when the DNR
 		// retry already logged this very response (fetchWithPageReferer).
-		if (!retriedWithRule && (res.status === 403 || res.status === 401)) await logRefusalDiagnostics(res, `background fetch for ${url}`, true);
+		let cfChallenge = cloudflareChallengeFromHeaders(res);
+		if (!retriedWithRule && (res.status === 403 || res.status === 401)) {
+			if (await logRefusalDiagnostics(res, `background fetch for ${url}`, true)) cfChallenge = true;
+		}
+		// Cloudflare's INTERACTIVE browser check: a fetch() cannot execute the
+		// challenge's JavaScript, so NO retry (Referer/Origin/cookie injection)
+		// will ever pass it. Raise the plain-language code instead of a bare
+		// "Fetch failed: HTTP 403" the user cannot act on. A plain 403 from a
+		// non-Cloudflare server carries no cf-mitigated header, so it is
+		// unaffected — it keeps the generic error and the strategy fallbacks.
+		if (cfChallenge) {
+			console.warn(`[video-dl bg] Cloudflare INTERACTIVE challenge on ${url} — no header/cookie retry can satisfy it; surfacing errCloudflareChallenge instead of a bare HTTP ${res.status}`);
+			throw new Error(ERR_CLOUDFLARE_CHALLENGE);
+		}
 		throw new Error(T('errFetchFailed', `Fetch failed: HTTP ${res.status}`, res.status));
 	}
 

@@ -60,6 +60,12 @@ let showAdvanced = false; // OFF: rows show only thumbnail, title, length, downl
 let blockedSites = [];   // hosts where the extension is off (subdomains included)
 let liveMode = false;    // the list keeps growing: new videos are pushed in as they appear
 
+// Cloudflare's interactive-challenge code (raised by the worker / content
+// script — see bg-core.js / content-download.js). Machine-consumed: it crosses
+// realms as plain English; applyStatusToButton is what translates it into the
+// plain-language explanation the user sees.
+const ERR_CLOUDFLARE_CHALLENGE = 'ERR_CLOUDFLARE_CHALLENGE';
+
 /* Small helper so all logs are easy to filter in DevTools */
 const log = (...args) => console.log('[video-dl popup]', ...args);
 const logErr = (...args) => console.error('[video-dl popup]', ...args);
