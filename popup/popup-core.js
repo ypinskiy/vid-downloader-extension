@@ -65,6 +65,8 @@ let liveMode = false;    // the list keeps growing: new videos are pushed in as 
 // realms as plain English; applyStatusToButton is what translates it into the
 // plain-language explanation the user sees.
 const ERR_CLOUDFLARE_CHALLENGE = 'ERR_CLOUDFLARE_CHALLENGE';
+// Bunny Shield's interactive-challenge code (same treatment as above).
+const ERR_SHIELD_CHALLENGE = 'ERR_SHIELD_CHALLENGE';
 
 /* Small helper so all logs are easy to filter in DevTools */
 const log = (...args) => console.log('[video-dl popup]', ...args);

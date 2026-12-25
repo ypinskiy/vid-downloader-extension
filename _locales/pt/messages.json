@@ -30,6 +30,7 @@
 	"errWorkerRestarted": { "message": "A extensão foi reiniciada enquanto este download estava em andamento." },
 	"errFetchFailed": { "message": "Busca falhou: HTTP $1" },
 	"errCloudflareChallenge": { "message": "Este site é protegido pela verificação do navegador da Cloudflare, que a extensão não consegue concluir automaticamente, por isso este vídeo não pode ser baixado." },
+	"errShieldChallenge": { "message": "Este site é protegido por uma verificação antirrobôs do navegador (uma página de verificação que deve ser resolvida no navegador), que a extensão não consegue concluir automaticamente, por isso este vídeo não pode ser baixado." },
 	"errManifestEmpty": { "message": "O manifesto de stream está vazio." },
 	"errNoSegments": { "message": "A playlist de stream não tem segmentos." },
 	"errTokenPaused": { "message": "O token de admissão expirou durante o download — pausado, aguardando uma renovação." },

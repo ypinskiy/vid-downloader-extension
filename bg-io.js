@@ -1659,7 +1659,13 @@ function cloudflareChallengeFromHeaders(res) {
 }
 
 async function logRefusalDiagnostics(res, label, readBody) {
-	let cfChallenge = false;
+	// The interactive-challenge kind detected ('cloudflare' | 'shield' |
+	// null). Bunny Shield's interstitial (the pimpbunny field case) carries
+	// no cf-mitigated header — its tell is the BODY (/.bunny-shield/ assets),
+	// which only the readBody pass can see. Callers that throw the
+	// protocol code must use the return value, not re-guess from headers.
+	let challenge = null;
+	const markChallenge = (kind) => { if (!challenge) challenge = kind; };
 	try {
 		if (!res || !res.headers) return false;
 		const bits = [];
@@ -1668,7 +1674,7 @@ async function logRefusalDiagnostics(res, label, readBody) {
 		// cf-mitigated (e.g. "challenge") says WHICH Cloudflare feature answered.
 		const ray = res.headers.get('cf-ray'); if (ray) bits.push(`cf-ray=${ray}`);
 		const mitigated = res.headers.get('cf-mitigated');
-		if (mitigated) { bits.push(`cf-mitigated=${mitigated}`); if (/challenge/i.test(mitigated)) cfChallenge = true; }
+		if (mitigated) { bits.push(`cf-mitigated=${mitigated}`); if (/challenge/i.test(mitigated)) markChallenge('cloudflare'); }
 		const via = res.headers.get('via'); if (via) bits.push(`via=${via}`);
 		const wa = res.headers.get('www-authenticate'); if (wa) bits.push(`www-authenticate=${wa}`);
 		const allow = res.headers.get('allow'); if (allow) bits.push(`allow=${allow}`);
@@ -1687,15 +1693,19 @@ async function logRefusalDiagnostics(res, label, readBody) {
 				} else {
 					const text = String(await res.text()).replace(/\s+/g, ' ');
 					// The interactive-challenge body markers — the backup for a
-					// challenge served WITHOUT the cf-mitigated header.
-					if (/just a moment|cf-chl|challenge-platform|turnstile|checking your browser|cf-browser-verification/i.test(text)) cfChallenge = true;
+					// challenge served WITHOUT the cf-mitigated header. Cloudflare's
+					// interstitial names itself; Bunny Shield's does too (the
+					// /.bunny-shield/ challenge assets, "Establishing a secure
+					// connection") — a plain 403 body carries neither.
+					if (/just a moment|cf-chl|challenge-platform|turnstile|checking your browser|cf-browser-verification/i.test(text)) markChallenge('cloudflare');
+					else if (/bunny-shield|shield-challenge|establishing a secure connection/i.test(text)) markChallenge('shield');
 					const m = /(?:error\s*(\d{3,4})|cf-error-code[^>]*?value="(\d{3,4})")/i.exec(text);
 					console.warn(`[video-dl bg] ${label} body${m ? ` (Cloudflare Error ${m[1] || m[2]})` : ''}: ${text.slice(0, 400)}`);
 				}
 			} catch { /* body unreadable */ }
 		}
 	} catch { /* diagnostics must never break the download */ }
-	return cfChallenge;
+	return challenge;
 }
 
 /** The page's cookies for url, as chrome.cookies records them. Read via the
@@ -1745,6 +1755,10 @@ async function fetchWithPageReferer(url, pageRef, signal) {
 	fullHdrs.push({ header: 'Sec-Fetch-Site', operation: 'set', value: 'same-origin' });
 	fullHdrs.push({ header: 'Sec-Fetch-Mode', operation: 'set', value: 'no-cors' });
 	fullHdrs.push({ header: 'Sec-Fetch-Dest', operation: 'set', value: 'video' });
+	// The <video> element's Accept — a fetch() sends "*/*" instead. An
+	// anti-bot shield (Bunny Shield) may treat the missing media Accept
+	// as a scraper tell; closing this gap costs nothing.
+	fullHdrs.push({ header: 'Accept', operation: 'set', value: 'video/*,video/x-msvideo,video/x-m4v,video/mp4,video/webm,*/*;q=0.9' });
 	// The minimal rule — the pre-existing behaviour. Tried ONLY if the full
 	// rule is rejected, so one header DNR refuses to override can never
 	// regress us back to zero injection.
@@ -1794,8 +1808,13 @@ async function fetchWithPageReferer(url, pageRef, signal) {
 		// and now ALSO the cookies — the only call that has both.
 		const res = await fetch(url, { credentials: 'include', cache: 'no-store', signal });
 		console.log(`[video-dl bg] referer-rule fetch returned HTTP ${res.status} for ${url}${res.redirected ? ` (redirected to ${res.url})` : ''}`);
-		if (!res.ok) await logRefusalDiagnostics(res, `referer-rule fetch for ${url}`, true);
-		return res;
+		// Read the body HERE (it can be consumed only once) and hand the
+		// challenge detection back to the caller — a body-only shield
+		// (Bunny Shield, no cf-mitigated header) is invisible to the
+		// header-only check the caller can still do.
+		let challenge = null;
+		if (!res.ok) challenge = await logRefusalDiagnostics(res, `referer-rule fetch for ${url}`, true);
+		return { res, challenge };
 	} finally {
 		if (installed) {
 			try { await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [id] }); } catch { /* session rules die with the browser anyway */ }
@@ -1832,6 +1851,8 @@ function makeRefererGate(pageRef) {
 	gateFullHdrs.push({ header: 'Sec-Fetch-Site', operation: 'set', value: 'same-origin' });
 	gateFullHdrs.push({ header: 'Sec-Fetch-Mode', operation: 'set', value: 'no-cors' });
 	gateFullHdrs.push({ header: 'Sec-Fetch-Dest', operation: 'set', value: 'video' });
+	// The <video> element's Accept (see fetchWithPageReferer).
+	gateFullHdrs.push({ header: 'Accept', operation: 'set', value: 'video/*,video/x-msvideo,video/x-m4v,video/mp4,video/webm,*/*;q=0.9' });
 	// The minimal rule — the pre-existing behaviour, tried ONLY if the full
 	// header set is rejected so one header DNR refuses can never regress the
 	// gate back to zero injection.
@@ -1904,11 +1925,14 @@ async function backgroundFetchOnce(url, filename, report, audioOnly, alsoAudio, 
 	// a cancel or a network error is never "re-sent with a Referer".
 	if (res.redirected) console.log(`[video-dl bg] background fetch redirected: ${url} -> ${res.url}`);
 	let retriedWithRule = false;
+	let ruleChallenge = null;
 	if ((res.status === 403 || res.status === 401) && pageRef && dnrAvailable()) {
 		console.log(`[video-dl bg] background fetch refused (HTTP ${res.status}) — retrying with the page's Referer (${pageRef}) via a temporary DNR rule`);
 		await logRefusalDiagnostics(res, 'plain background fetch', false);
 		try { if (res.body && typeof res.body.cancel === 'function') res.body.cancel().catch(() => { }); } catch { /* nothing to cancel */ }
-		res = await fetchWithPageReferer(url, pageRef, signal);
+		const ruleResult = await fetchWithPageReferer(url, pageRef, signal);
+		res = ruleResult.res;
+		ruleChallenge = ruleResult.challenge || null;
 		retriedWithRule = true;
 	}
 	if (!res.ok) {
@@ -1916,19 +1940,26 @@ async function backgroundFetchOnce(url, filename, report, audioOnly, alsoAudio, 
 		// headers + any redirect. Without this the only clue in the log was
 		// the caller's generic "Fetch failed: HTTP n". Skipped when the DNR
 		// retry already logged this very response (fetchWithPageReferer).
-		let cfChallenge = cloudflareChallengeFromHeaders(res);
-		if (!retriedWithRule && (res.status === 403 || res.status === 401)) {
-			if (await logRefusalDiagnostics(res, `background fetch for ${url}`, true)) cfChallenge = true;
+		let challenge = retriedWithRule ? ruleChallenge : null;
+		if (!challenge && cloudflareChallengeFromHeaders(res)) challenge = 'cloudflare';
+		if (!retriedWithRule && !challenge && (res.status === 403 || res.status === 401)) {
+			challenge = await logRefusalDiagnostics(res, `background fetch for ${url}`, true);
 		}
-		// Cloudflare's INTERACTIVE browser check: a fetch() cannot execute the
-		// challenge's JavaScript, so NO retry (Referer/Origin/cookie injection)
-		// will ever pass it. Raise the plain-language code instead of a bare
-		// "Fetch failed: HTTP 403" the user cannot act on. A plain 403 from a
-		// non-Cloudflare server carries no cf-mitigated header, so it is
+		// An INTERACTIVE browser check (Cloudflare's "Just a moment..." or
+		// Bunny Shield's "Establishing a secure connection ..."): a fetch()
+		// cannot execute the challenge's JavaScript, so NO retry
+		// (Referer/Origin/cookie injection) will ever pass it. Raise the
+		// plain-language code instead of a bare "Fetch failed: HTTP 403" the
+		// user cannot act on. A plain 403 from a non-Cloudflare server
+		// carries no cf-mitigated header and no challenge body, so it is
 		// unaffected — it keeps the generic error and the strategy fallbacks.
-		if (cfChallenge) {
+		if (challenge === 'cloudflare') {
 			console.warn(`[video-dl bg] Cloudflare INTERACTIVE challenge on ${url} — no header/cookie retry can satisfy it; surfacing errCloudflareChallenge instead of a bare HTTP ${res.status}`);
 			throw new Error(ERR_CLOUDFLARE_CHALLENGE);
+		}
+		if (challenge === 'shield') {
+			console.warn(`[video-dl bg] Bunny Shield INTERACTIVE challenge on ${url} — no header/cookie retry can satisfy it; surfacing errShieldChallenge instead of a bare HTTP ${res.status}`);
+			throw new Error(ERR_SHIELD_CHALLENGE);
 		}
 		throw new Error(T('errFetchFailed', `Fetch failed: HTTP ${res.status}`, res.status));
 	}

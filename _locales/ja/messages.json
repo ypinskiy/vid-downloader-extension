@@ -30,6 +30,7 @@
 	"errWorkerRestarted": { "message": "このダウンロード実行中に拡張機能が再起動されました。" },
 	"errFetchFailed": { "message": "フェッチ失敗: HTTP $1" },
 	"errCloudflareChallenge": { "message": "このサイトはCloudflareのブラウザチェックで保護されています。拡張機能ではこのチェックを自動で完了できないため、この動画をダウンロードすることはできません。" },
+	"errShieldChallenge": { "message": "このサイトは、ブラウザで解決しなければならない確認ページによるアンチボットチェックで保護されています。拡張機能ではこのチェックを自動で完了できないため、この動画をダウンロードすることはできません。" },
 	"errManifestEmpty": { "message": "ストリームマニフェストが空です。" },
 	"errNoSegments": { "message": "ストリームプレイリストにセグメントがありません。" },
 	"errTokenPaused": { "message": "承認トークンがダウンロードの途中で期限切れになりました — 一時停止中、更新を待っています。" },

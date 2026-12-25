@@ -56,6 +56,17 @@ const ERR_CANCELED = 'Download was canceled.';
    told so plainly instead of seeing a bare "HTTP 403". */
 const ERR_CLOUDFLARE_CHALLENGE = 'ERR_CLOUDFLARE_CHALLENGE';
 
+/* Bunny Shield's (and other anti-bot shields') INTERACTIVE browser check
+   answered the download request — the "Establishing a secure connection ..."
+   interstitial (/.bunny-shield/assets/shield-challenge.js). Same category
+   as ERR_CLOUDFLARE_CHALLENGE: a machine-consumed code that stays English
+   as it crosses realms; the UI layer translates it. It is distinct from a
+   plain 403: the shield is satisfied only by executing its challenge
+   JavaScript in a browser, so no Referer/Origin/cookie injection can pass
+   it — the field case (pimpbunny.com) still 403'd after the DNR retry
+   injected the page's Referer AND its bunny_shield_id cookie. */
+const ERR_SHIELD_CHALLENGE = 'ERR_SHIELD_CHALLENGE';
+
 const ICON_ON = {
 	16: 'icons/icon-on-16.png', 32: 'icons/icon-on-32.png',
 	48: 'icons/icon-on-48.png', 128: 'icons/icon-on-128.png',

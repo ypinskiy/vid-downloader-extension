@@ -1318,6 +1318,13 @@ function makePages(A) {
 		<h1>Cloudflare-protected video</h1>
 		<video id="v1" controls preload="none" src="/cloudflare/video.mp4" width="360"></video>`);
 
+	// The Bunny Shield anti-bot interstitial field case (pimpbunny.com):
+	// the page's < video> plays, but every extension fetch gets the
+	// "Establishing a secure connection ..." challenge page (41).
+	write('bunny-shield.html', 'Bunny Shield-protected video', `
+		<h1>Bunny Shield-protected video</h1>
+		<video id="v1" controls preload="none" src="/bunny-shield/video.mp4" width="360"></video>`);
+
 	// The "short-lived admission token expired mid-download" case: the HLS
 	// stream's SEGMENT urls route through the server's counter-gated /expire
 	// endpoint. preload="none" keeps the PLAYER from fetching the segments

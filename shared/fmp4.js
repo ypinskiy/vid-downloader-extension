@@ -149,10 +149,21 @@
 	         the stats report how much);
 	      4. inside the winner: drop re-appended fragments (same tfdt, equal
 	         bytes) and same-tfdt conflicts (keep the first arrival), then
-	         STABLE-sort by tfdt — within a fragment the moof's sample order
-	         (= decode order) is never touched, so the demuxer downstream
-	         emits packets in proper decode order and the muxer sees a
-	         monotonic timeline;
+	         STABLE-sort by tfdt, then drop near-duplicate windows: a
+	         fragment whose traf starts INSIDE the previous kept
+	         fragment's span for that track (tfdt + summed trun sample
+	         durations, per traf — a muxed moof's trafs have different
+	         timescales, so spans are only ever compared within one
+	         track; a fragment whose span cannot be read is kept) — a
+	         player that re-fetches a window mid-capture appends its
+	         second encoding a few ticks offset from the first (field
+	         case: video windows at 2090 and 2106, audio at 0 and 7),
+	         and exact-tfdt dedupe alone leaves both, so the muxer sees
+	         the second GOP restart near 0 after the first reached ~10 s
+	         and rejects the whole merge. Within a fragment the moof's
+	         sample order (= decode order) is never touched, so the
+	         demuxer downstream emits packets in proper decode order and
+	         the muxer sees a monotonic timeline;
 	      5. reassemble: winner's head + sorted fragments (+ any fragment
 	         whose tfdt could not be parsed, appended last in arrival order).
 
@@ -183,8 +194,8 @@
 		// single-track capture's fragment has exactly one traf; anything else
 		// (multi-traf moof, no tfdt) yields null -> the fragment goes to the
 		// unorderable tail instead of guessing.
-		const firstTfdt = (moov_) => {
-			const traf = byType(boxes(view, u8, moov_.off + 8, moov_.off + moov_.size), 'traf');
+		const firstTfdt = (moof_) => {
+			const traf = byType(boxes(view, u8, moof_.off + 8, moof_.off + moof_.size), 'traf');
 			if (!traf) return null;
 			const tfdt = byType(boxes(view, u8, traf.off + 8, traf.off + traf.size), 'tfdt');
 			if (!tfdt || tfdt.size < 12) return null;
@@ -194,6 +205,55 @@
 				return view.getUint32(tfdt.off + 12, false) * 4294967296 + view.getUint32(tfdt.off + 16, false);
 			}
 			return view.getUint32(tfdt.off + 12, false);
+		};
+		// Per-traf timeline spans of a moof: [{ trackId, dt, end }] where
+		// end = tfdt + the summed sample durations (per-sample trun
+		// fields, in flag order: [duration][size][flags][cto]; a tfhd
+		// default_sample_duration covers a trun without the duration
+		// flag). null when any traf's span cannot be read — the caller
+		// then falls back to the exact-tfdt dedupe only for that
+		// fragment.
+		const trafSpans = (moof_) => {
+			const trafs = boxes(view, u8, moof_.off + 8, moof_.off + moof_.size).filter((b) => b.type === 'traf');
+			if (!trafs.length) return null;
+			const out = [];
+			for (const traf of trafs) {
+				let trackId = null, dt = null, defaultDur = null, dur = 0, seenDur = false;
+				for (const b of boxes(view, u8, traf.off + 8, traf.off + traf.size)) {
+					if (b.type === 'tfhd') {
+						const flags = view.getUint32(b.off + 8, false) & 0xffffff;
+						if (b.size < 16) return null;
+						trackId = view.getUint32(b.off + 12, false);
+						let p = b.off + 16;
+						if (flags & 0x1) p += 4; // base-data-offset
+						if (flags & 0x2) p += 4; // sample-description-index
+						if (flags & 0x10) { if (p + 4 > traf.off + traf.size) return null; defaultDur = view.getUint32(p, false); }
+					} else if (b.type === 'tfdt') {
+						if (u8[b.off + 8] === 1) {
+							if (b.size < 20) return null;
+							dt = view.getUint32(b.off + 12, false) * 4294967296 + view.getUint32(b.off + 16, false);
+						} else if (b.size >= 12) dt = view.getUint32(b.off + 12, false);
+						else return null;
+					} else if (b.type === 'trun') {
+						if (b.size < 16) return null;
+						const flags = view.getUint32(b.off + 8, false) & 0xffffff;
+						const count = view.getUint32(b.off + 12, false);
+						let p = b.off + 16;
+						if (flags & 0x1) p += 4; // data-offset
+						if (flags & 0x4) p += 4; // first-sample-flags (bit 0x4 in this layout, not 0x2)
+						for (let k = 0; k < count; k++) {
+							if (flags & 0x100) { dur += view.getUint32(p, false); p += 4; seenDur = true; }
+							else if (defaultDur != null) dur += defaultDur;
+							if (flags & 0x200) p += 4; // sample-size
+							if (flags & 0x400) p += 4; // sample-flags
+							if (flags & 0x800) p += 4; // sample-composition-time-offset
+						}
+					}
+				}
+				if (trackId == null || dt == null || (!seenDur && defaultDur == null)) return null;
+				out.push({ trackId, dt, end: dt + dur });
+			}
+			return out;
 		};
 		const groups = new Map(); // headIdx (or -1: before any init) -> { frags, bytes }
 		const tail = []; // fragments with no parseable tfdt: arrival order, appended last
@@ -214,7 +274,7 @@
 			let j = i + 1;
 			while (j < top.length && top[j].type === 'mdat') { end = top[j].off + top[j].size; j++; }
 			i = j - 1;
-			const frag = { off: it.off, size: end - it.off, dt: firstTfdt(it) };
+			const frag = { off: it.off, size: end - it.off, dt: firstTfdt(it), spans: trafSpans(it) };
 			if (frag.dt == null) { tail.push(frag); continue; }
 			let g = groups.get(headIdx);
 			if (!g) { g = { frags: [], bytes: 0 }; groups.set(headIdx, g); }
@@ -249,6 +309,29 @@
 			kept.push(f);
 		}
 		kept.sort((a, b) => a.dt - b.dt);
+		// Overlap dedupe: a re-fetched window arrives a few ticks offset
+		// from the first encoding (2090 vs 2106), so its tfdt differs and
+		// the exact-tfdt pass above keeps both — but it re-covers ground
+		// already kept: its traf starts deep inside the previous kept
+		// fragment's span for that track. Drop it (the earlier-tfdt copy
+		// stays). "Deep" is a MAGNITUDE test: a legitimate next window
+		// can start a tick or two before the previous end (duration
+		// rounding — the field audio does exactly that), while a
+		// duplicate re-covers >1% of the previous span, so the cut is
+		// 1% of the span. Only when BOTH fragments' spans were read; a
+		// fragment of unknown span is kept as before.
+		const noOverlap = [];
+		let overlaps = 0;
+		for (const f of kept) {
+			const prev = noOverlap[noOverlap.length - 1];
+			const dup = prev && f.spans && prev.spans && f.spans.some((s) => {
+				const ps = prev.spans.find((q) => q.trackId === s.trackId);
+				return ps && s.dt < ps.end && (ps.end - s.dt) > 0.01 * (ps.end - ps.dt);
+			});
+			if (dup) { overlaps++; continue; }
+			noOverlap.push(f);
+		}
+		kept.length = 0; kept.push(...noOverlap);
 		const head = winKey != null && heads[winKey] ? heads[winKey] : null;
 		const parts = [];
 		if (head) parts.push(u8.subarray(head.off, head.off + head.size));
@@ -258,8 +341,8 @@
 		const bytes = new Uint8Array(total);
 		let off = 0;
 		for (const p of parts) { bytes.set(p, off); off += p.length; }
-		console.log(`[video-dl fmp4] repaired capture fragment order: ${heads.length} init generation(s), kept ${kept.length} unique fragments (${dupes} re-append(s) dropped, ${groups.size - 1} rendition group(s) dropped, ${tail.length} unorderable), ${win ? win.unique : 0} unique timeline positions, ${bytes.length} bytes out`);
-		return { bytes, stats: { heads: heads.length, groups: groups.size, keptFrags: kept.length, dupes, tail: tail.length, droppedGroups: groups.size - 1, winIdx: winKey, outBytes: total } };
+		console.log(`[video-dl fmp4] repaired capture fragment order: ${heads.length} init generation(s), kept ${kept.length} unique fragments (${dupes} re-append(s) dropped, ${overlaps} overlapping duplicate(s) dropped, ${groups.size - 1} rendition group(s) dropped, ${tail.length} unorderable), ${win ? win.unique : 0} unique timeline positions, ${bytes.length} bytes out`);
+		return { bytes, stats: { heads: heads.length, groups: groups.size, keptFrags: kept.length, dupes, overlaps, tail: tail.length, droppedGroups: groups.size - 1, winIdx: winKey, outBytes: total } };
 	}
 
 	globalThis.PageVideoDlFmp4 = { patchDuration, repairFragmentOrder };

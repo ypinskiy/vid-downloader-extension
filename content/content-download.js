@@ -53,6 +53,8 @@ const ERR_CANCELED = 'Download was canceled.';
 // stays English as it crosses realms (same category as ERR_CANCELED).
 const ERR_CLOUDFLARE_CHALLENGE = 'ERR_CLOUDFLARE_CHALLENGE';
 const isCloudflareChallengeError = (e) => String((e && e.message) || e || '') === ERR_CLOUDFLARE_CHALLENGE;
+const ERR_SHIELD_CHALLENGE = 'ERR_SHIELD_CHALLENGE';
+const isShieldChallengeError = (e) => String((e && e.message) || e || '') === ERR_SHIELD_CHALLENGE;
 
 /** True when a failed fetch looks like a TRANSIENT network problem
     (a dropped connection, a timeout) — worth ONE immediate retry
@@ -383,7 +385,11 @@ async function fetchVideo(url, report) {
 			// CORS block on a redirect target. Log both reasons so the field
 			// report names the cause instead of a bare "Failed to fetch".
 			console.warn(`[video-dl content] page fetch threw (no HTTP response): credentialed=[${credErr}] plain=[${(e2 && e2.message) || e2}] for ${url}`);
-			throw e2;
+			// Ride the hint on the thrown message: this error IS the
+			// popup's final aggregate (the content console is not part of
+			// the user's copy). It keeps the "Failed to fetch" wording so
+			// isTransientError still gives the one automatic retry.
+			throw new Error('Failed to fetch (no HTTP response — the site\'s CSP connect-src or a redirect target may block fetch() while the < video> element still plays)');
 		}
 	}
 	if (!res.ok) {
@@ -1584,11 +1590,12 @@ async function performDownload(entry, opts) {
 					if (resp && resp.ok) return withAudioError({ ok: true, source: 'background' }, resp);
 					throw new Error((resp && resp.error) || 'Background download failed');
 				} catch (bgErr) {
-					// A Cloudflare interactive challenge is final: the player's
-					// own requests may pass, but a fetch() cannot execute the
-					// challenge, so NO strategy here can succeed. Surface the
-					// plain-language code instead of the cryptic aggregate.
-					if (isCloudflareChallengeError(bgErr)) throw bgErr;
+					// An interactive browser check (Cloudflare or Bunny Shield)
+					// is final: the player's own requests may pass, but a fetch()
+					// cannot execute the challenge, so NO strategy here can
+					// succeed. Surface the plain-language code instead of the
+					// cryptic aggregate.
+					if (isCloudflareChallengeError(bgErr) || isShieldChallengeError(bgErr)) throw bgErr;
 					// The page-fetch reason rides in the final message (same
 					// blind-spot fix as the video path): the popup log is
 					// what the user copies, and it never sees the content
@@ -1643,10 +1650,11 @@ async function performDownload(entry, opts) {
 				if (resp && resp.ok) return { ok: true, source: 'background' };
 				throw new Error((resp && resp.error) || 'Background download failed');
 			} catch (bgErr) {
-				// A Cloudflare interactive challenge is final: no strategy here
-				// can pass it (a fetch() cannot execute the challenge), so
-				// surface the plain-language code instead of the aggregate.
-				if (isCloudflareChallengeError(bgErr)) throw bgErr;
+				// An interactive browser check (Cloudflare or Bunny Shield) is
+				// final: no strategy here can pass it (a fetch() cannot execute
+				// the challenge), so surface the plain-language code instead of
+				// the aggregate.
+				if (isCloudflareChallengeError(bgErr) || isShieldChallengeError(bgErr)) throw bgErr;
 				// The page-fetch reason RIDES in the final message: this
 				// error is what the popup logs and what the user copies —
 				// the content-script console (where the page-fetch detail

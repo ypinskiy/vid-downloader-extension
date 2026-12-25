@@ -38,11 +38,12 @@ function renderList(videos, filteredCount = 0) {
 			state: old.dataset.state || '',
 			initiated: !!old.dataset.initiated,
 			title: (btn && btn.title) || '',
-			// The Cloudflare marker rides the row's dataset (applyStatusToButton
-			// sets it): the button title carries the TRANSLATED text, which would
-			// lose the raw code — without this a re-rendered Cloudflare row would
-			// wrongly offer Retry again.
-			cf: old.dataset.cf === '1'
+			// The challenge markers ride the row's dataset (applyStatusToButton
+			// sets them): the button title carries the TRANSLATED text, which
+			// would lose the raw code — without this a re-rendered challenge row
+			// would wrongly offer Retry again.
+			cf: old.dataset.cf === '1',
+			shield: old.dataset.shield === '1'
 		});
 	}
 	list.innerHTML = '';
@@ -84,13 +85,13 @@ function renderList(videos, filteredCount = 0) {
 			if (btn) {
 				// The settled title (filename / error text) lived on the old
 				// button — carry it so a done/error row keeps its tooltip.
-				// A Cloudflare row restores the RAW code (from the dataset
+				// A challenge row restores the RAW code (from the dataset
 				// marker), not the translated title — otherwise the restored
 				// button would offer a Retry that can never succeed.
 				applyStatusToButton(btn, {
 					state: snap.state,
 					filename: snap.title,
-					error: snap.cf ? ERR_CLOUDFLARE_CHALLENGE : snap.title,
+					error: snap.cf ? ERR_CLOUDFLARE_CHALLENGE : (snap.shield ? ERR_SHIELD_CHALLENGE : snap.title),
 				});
 			}
 		}
@@ -759,6 +760,9 @@ function errorDisplayText(err) {
 	if (raw === ERR_CLOUDFLARE_CHALLENGE) {
 		return L('errCloudflareChallenge', 'This site is protected by Cloudflare\'s browser check, which the extension can\'t complete automatically, so this video can\'t be downloaded.');
 	}
+	if (raw === ERR_SHIELD_CHALLENGE) {
+		return L('errShieldChallenge', 'This site is protected by an anti-bot browser check (a challenge page that must be solved in the browser), which the extension can\'t complete automatically, so this video can\'t be downloaded.');
+	}
 	return raw;
 }
 
@@ -782,9 +786,9 @@ function applyStatusToButton(btn, status) {
 	btn.classList.remove('done', 'error', 'cancel');
 	btn.disabled = false;
 	btn.title = '';
-	// The Cloudflare marker is re-evaluated in the error branch below; clear
-	// it on every other transition so a stale marker cannot resurrect it.
-	if (row && row.dataset) row.dataset.cf = '';
+	// The challenge markers are re-evaluated in the error branch below; clear
+	// them on every other transition so a stale marker cannot resurrect one.
+	if (row && row.dataset) { row.dataset.cf = ''; row.dataset.shield = ''; }
 	// The mode (video / audio / video+audio) decides the up-front label.
 	btn.textContent = idleButtonLabel(btn);
 	if (pauseBtn) {
@@ -823,18 +827,22 @@ function applyStatusToButton(btn, status) {
 			errEl.textContent = msg;
 			errEl.hidden = false;
 		}
-		if (st.error === ERR_CLOUDFLARE_CHALLENGE) {
-			// Cloudflare's INTERACTIVE challenge: no retry can EVER pass it
-			// (a fetch() cannot execute the challenge's JavaScript), so an
-			// enabled Retry button would be a promise the product cannot
-			// keep — the button becomes a disabled "Failed" label instead.
+		if (st.error === ERR_CLOUDFLARE_CHALLENGE || st.error === ERR_SHIELD_CHALLENGE) {
+			// An INTERACTIVE browser check (Cloudflare or Bunny Shield): no
+			// retry can EVER pass it (a fetch() cannot execute the
+			// challenge's JavaScript), so an enabled Retry button would be a
+			// promise the product cannot keep — the button becomes a
+			// disabled "Failed" label instead.
 			btn.textContent = L('popFailed', 'Failed');
 			btn.disabled = true;
 			// The marker survives a list re-render (renderList's snapshot
 			// restores the raw code from it — the title alone is translated).
-			if (row && row.dataset) row.dataset.cf = '1';
+			if (row && row.dataset) {
+				if (st.error === ERR_CLOUDFLARE_CHALLENGE) row.dataset.cf = '1';
+				else row.dataset.shield = '1';
+			}
 		} else {
-			if (row && row.dataset) row.dataset.cf = '';
+			if (row && row.dataset) { row.dataset.cf = ''; row.dataset.shield = ''; }
 			btn.textContent = L('popRetry', 'Retry');
 		}
 	}

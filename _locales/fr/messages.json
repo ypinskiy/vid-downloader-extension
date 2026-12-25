@@ -30,6 +30,7 @@
 	"errWorkerRestarted": { "message": "L'extension a redémarré alors que ce téléchargement était en cours." },
 	"errFetchFailed": { "message": "Échec de la requête : HTTP $1" },
 	"errCloudflareChallenge": { "message": "Ce site est protégé par la vérification du navigateur Cloudflare, que l'extension ne peut pas effectuer automatiquement : cette vidéo ne peut donc pas être téléchargée." },
+	"errShieldChallenge": { "message": "Ce site est protégé par un contrôle anti-robot du navigateur (une page de vérification qui doit être résolue dans le navigateur), que l'extension ne peut pas effectuer automatiquement : cette vidéo ne peut donc pas être téléchargée." },
 	"errManifestEmpty": { "message": "Le manifeste du flux est vide." },
 	"errNoSegments": { "message": "La liste de diffusion du flux ne contient aucun segment." },
 	"errTokenPaused": { "message": "Le jeton d'admission a expiré en cours de téléchargement — en pause, en attente d'un renouvellement." },

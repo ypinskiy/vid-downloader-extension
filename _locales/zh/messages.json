@@ -30,6 +30,7 @@
 	"errWorkerRestarted": { "message": "此下载运行时扩展已重新启动。" },
 	"errFetchFailed": { "message": "获取失败: HTTP $1" },
 	"errCloudflareChallenge": { "message": "此网站受 Cloudflare 浏览器验证保护，扩展程序无法自动完成该验证，因此无法下载此视频。" },
+	"errShieldChallenge": { "message": "此网站受反机器人浏览器验证保护（需要在浏览器中解决的验证页面），扩展程序无法自动完成该验证，因此无法下载此视频。" },
 	"errManifestEmpty": { "message": "流清单为空。" },
 	"errNoSegments": { "message": "流播放列表没有段。" },
 	"errTokenPaused": { "message": "准入令牌在下载过程中过期 — 已暂停，等待刷新。" },

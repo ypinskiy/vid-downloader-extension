@@ -276,6 +276,31 @@ export function startServer({ assetsDir, stateFile, port = 0 }) {
 					+ '<body><h1>www.example.com</h1><p>Checking your browser before accessing this site...</p></body></html>');
 			}
 
+			// BUNNY SHIELD INTERACTIVE CHALLENGE: answers the way Bunny Shield's
+			// interstitial does — a 403 (server PB-UK1-1312, as in the field
+			// log) with the "Establishing a secure connection ..." body naming
+			// the /.bunny-shield/ challenge assets and NO cf-mitigated header.
+			// Detection must be body-based (41-bunny-shield-challenge). Hits
+			// are logged under d='bunny-shield' like the other gates.
+			if (u.pathname.startsWith('/bunny-shield/')) {
+				logGateHit(stateFile, {
+					d: 'bunny-shield',
+					p: u.pathname,
+					ref: !!req.headers.referer,
+					tok: false,
+					status: 403,
+				});
+				res.writeHead(403, {
+					'Access-Control-Allow-Origin': '*',
+					'Content-Type': 'text/html; charset=UTF-8',
+					'server': 'PB-UK1-1312',
+				});
+				return res.end('<!DOCTYPE html><html><head><title>Establishing a secure connection ...</title>'
+					+ '<link href="/.bunny-shield/assets/challenge-styles.css" rel="stylesheet" />'
+					+ '<script src="/.bunny-shield/assets/shield-challenge.js"></script></head>'
+					+ '<body><p>Establishing a secure connection ...</p></body></html>');
+			}
+
 			// Token-admission endpoints (the 26-token-expiry accumulation
 			// test): a fake admission JWT minted with a short `exp`, a
 			// manifest gated on it, an fMP4 init, and segments that

@@ -36,6 +36,11 @@ function describeError(error) {
 	if (raw === ERR_CLOUDFLARE_CHALLENGE) {
 		return T('errCloudflareChallenge', 'This site is protected by Cloudflare\'s browser check, which the extension can\'t complete automatically, so this video can\'t be downloaded.');
 	}
+	// Bunny Shield's interactive browser check: the same, for the shield's
+	// interstitial (/.bunny-shield/) — no header/cookie retry can pass it.
+	if (raw === ERR_SHIELD_CHALLENGE) {
+		return T('errShieldChallenge', 'This site is protected by an anti-bot browser check (a challenge page that must be solved in the browser), which the extension can\'t complete automatically, so this video can\'t be downloaded.');
+	}
 	// Chrome downloads API error codes (bare, or embedded in a sentence).
 	// The messages are translated (T); the English text is the fallback.
 	const codes = {

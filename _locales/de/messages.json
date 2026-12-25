@@ -30,6 +30,7 @@
 	"errWorkerRestarted": { "message": "Die Extension wurde neu gestartet, während dieser Download lief." },
 	"errFetchFailed": { "message": "Abruf fehlgeschlagen: HTTP $1" },
 	"errCloudflareChallenge": { "message": "Diese Seite ist durch die Browser-Prüfung von Cloudflare geschützt, die die Erweiterung nicht automatisch abschließen kann, daher kann dieses Video nicht heruntergeladen werden." },
+	"errShieldChallenge": { "message": "Diese Seite ist durch eine Anti-Bot-Browserprüfung (eine Verifizierungsseite, die im Browser gelöst werden muss) geschützt, die die Erweiterung nicht automatisch abschließen kann, daher kann dieses Video nicht heruntergeladen werden." },
 	"errManifestEmpty": { "message": "Das Stream-Manifest ist leer." },
 	"errNoSegments": { "message": "Die Stream-Playlist hat keine Segmente." },
 	"errTokenPaused": { "message": "Das Admission-Token ist während des Downloads abgelaufen — pausiert, warte auf Erneuerung." },

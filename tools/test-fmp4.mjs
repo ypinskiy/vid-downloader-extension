@@ -255,8 +255,22 @@ function fragDts(u8) {
 		if (!(size >= 8) || off + size > u8.byteLength) break;
 		const type = String.fromCharCode(u8[off + 4], u8[off + 5], u8[off + 6], u8[off + 7]);
 		if (type === 'moof') {
-			// moof > traf > tfdt: the fixture's only children, at fixed offsets
-			out.push(view.getUint32(off + 8 + 8 + 8 + 4, false));
+			// Walk moof > traf > tfdt (the traf may carry a tfhd first).
+			let p = off + 8;
+			while (p + 8 <= off + size) {
+				const sz = view.getUint32(p, false);
+				const t = String.fromCharCode(u8[p + 4], u8[p + 5], u8[p + 6], u8[p + 7]);
+				if (t === 'traf') {
+					let q = p + 8;
+					while (q + 8 <= p + sz) {
+						const qsz = view.getUint32(q, false);
+						const qt = String.fromCharCode(u8[q + 4], u8[q + 5], u8[q + 6], u8[q + 7]);
+						if (qt === 'tfdt') out.push(view.getUint32(q + 12, false));
+						q += qsz;
+					}
+				}
+				p += sz;
+			}
 		}
 		off += size;
 	}
@@ -336,6 +350,29 @@ function initSeg(brand) { return concat(box('ftyp', ascii(brand)), box('moov', b
 	eq(r.stats.keptFrags, 1, 'tail: the orderable fragment is kept');
 	eq(r.stats.tail, 1, 'tail: the tfdt-less fragment is counted');
 	ok(topTypes(r.bytes).join(',') === 'ftyp,moov,moof,mdat,moof', 'tail: the tfdt-less fragment is appended last');
+}
+
+{
+	// 7. duplicate window offset by a few ticks (the xvideos field case): a
+	//    re-fetched window is appended under the same head with tfdt 7 ticks
+	//    after the first encoding, so exact-tfdt dedupe keeps both and the
+	//    muxer sees the second GOP restart near 0. The overlap pass drops it.
+	const moofDur = (dt, tag, sampleDur, count) => {
+		const tfdt = box('tfdt', new Uint8Array([0, 0, 0, 0]), u32(dt)); // tfdt first (fragDts reads it)
+		const flags = new Uint8Array([0, 0, 1, 1]); // 0x101: data-offset + sample-duration
+		const payload = concat(flags, u32(count), u32(0), ...Array.from({ length: count }, () => u32(sampleDur))); // ver/flags, sample_count, data-offset, durations
+		const tfhd = box('tfhd', new Uint8Array([0, 0, 0, 0]), u32(1)); // ver/flags, track_ID 1
+		return box('moof', box('traf', tfhd, tfdt, box('trun', payload), box('dummy' + tag, new Uint8Array(tag).fill(tag))));
+	};
+	const u8 = concat(initSeg('isom'),
+		moofDur(100, 1, 50, 2), mdatFrag(1), // window 1, first arrival
+		moofDur(7, 2, 50, 2), mdatFrag(2),   // duplicate of window 0, +7 ticks
+		moofDur(0, 3, 50, 2), mdatFrag(3),   // window 0
+		moofDur(200, 4, 50, 2), mdatFrag(4)); // window 2
+	const r = F.repairFragmentOrder(u8);
+	eq(r.stats.keptFrags, 3, 'overlap: one duplicate window dropped, three windows kept');
+	eq(r.stats.overlaps, 1, 'overlap: the +7-tick duplicate is counted as an overlap drop');
+	ok(fragDts(r.bytes).join(',') === '0,100,200', 'overlap: output fragments are contiguous (0,100,200), no restart near 0');
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
